@@ -626,6 +626,32 @@ const blogWarpScript = `
   // 站主的时序：点击立刻播放 → 加载 → 播放完就进入新界面。
   var departing = false;
 
+  // isHomePath answers whether a pathname is the blog's own front page.
+  //
+  // Both spellings count: the templates link to "/blog", and a reader may arrive at "/blog/"
+  // (gin redirects it, but the pathname seen here is still the one with the slash).
+  //
+  // isHomePath 回答一个路径是不是博客首页。
+  //
+  // 两种写法都算：模板里链接的是 "/blog"，而读者也可能落在 "/blog/"
+  //（gin 会重定向它，但这里看到的 pathname 仍带斜杠）。
+  function isHomePath(p) { return p === '/blog' || p === '/blog/'; }
+
+  // playsPass decides whether a move between two pages gets the hand-written pass.
+  //
+  // The owner's rule (2026-12-05): only crossing the home page boundary — entering the site from
+  // its front page, or returning to it. Moves within either side are ordinary navigation and must
+  // happen at once; playing the full pass on every list→article click is what made the site feel
+  // slow. The rule lives here rather than in the click handler so the dock's 回首页/漫游 buttons,
+  // which call fnsWarp directly, obey exactly the same one.
+  //
+  // playsPass 决定两个页面之间的一次移动是否播放手写的那一遍。
+  //
+  // 站主的规则（2026-12-05）：只在跨过首页这条边界时播放——从首页进入站内其它页面，或从其它页面回到首页。
+  // 两侧内部的移动都算普通导航，必须立刻完成；每一次「列表→文章」都播完整一遍，正是站点显得慢的原因。
+  // 规则放在这里而不是点击处理里，使胶囊的「回首页 / 漫游」按钮——它们直接调 fnsWarp——遵守同一条。
+  function playsPass(fromPath, toPath) { return isHomePath(fromPath) !== isHomePath(toPath); }
+
   // openTab opens url in a new tab. true = opened, false = refused outright, null = unknown.
   //
   // The return value alone is not enough to decide. Chrome returns null for a blocked popup, but
@@ -673,8 +699,23 @@ const blogWarpScript = `
 
   function depart(url, newTab) {
     if (!url) { return; }
-    if (!newTab && STILL) { location.href = url; return; }
     if (departing) { return; }
+
+    // The gate. A move that does not cross the home page boundary is handed straight back to the
+    // browser — except a body link, which still gets its own tab because that rule (never replace
+    // the page being read) has nothing to do with the animation.
+    //
+    // 闸门。不跨首页边界的移动直接交回浏览器——正文链接除外，它仍然自己开一个标签，
+    // 因为那条规则（绝不替换读者正在读的页面）与动画无关。
+    var toPath = location.pathname;
+    try { toPath = new URL(url, location.href).pathname; } catch (e) { toPath = ''; }
+    if (!playsPass(location.pathname, toPath)) {
+      if (newTab) { openThen(url); return; }
+      location.href = url;
+      return;
+    }
+
+    if (!newTab && STILL) { location.href = url; return; }
     departing = true;
 
     // A fresh overlay and a fresh clock, so the pass always starts at the first stroke.
@@ -776,13 +817,10 @@ const blogWarpScript = `
     if (a.hasAttribute('download')) { return; }
 
     // A link that already asks for its own tab is the server's decision (every off-site link is
-    // rendered with target="_blank"): let the browser do it, with no overlay in front. The one
-    // exception is a body link that IS the same origin — those are the notes the reader is
-    // jumping between, and the pass is still wanted for them.
+    // rendered with target="_blank"): let the browser do it, with no overlay in front.
     //
     // 已经自带 target 的链接是服务端的决定（每个站外链接都渲染了 target="_blank"）：
-    // 交给浏览器处理，前面不放遮罩。唯一的例外是同源正文链接——那是读者在笔记之间跳转，
-    // 它们仍然要那一段动画。
+    // 交给浏览器处理，前面不放遮罩。
     var wantsNewTab = !!(a.target && a.target !== '_self');
     if (wantsNewTab) { return; }
 

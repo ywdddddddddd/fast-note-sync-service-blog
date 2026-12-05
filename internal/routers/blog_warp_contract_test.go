@@ -19,6 +19,9 @@ import (
 // 第四代（2026-12-05）只翻转了第一条：站主决定「去掉入场，只留离场转场」—— 不透明的入场遮罩
 // 至少挡 2.4 秒，还要等所有非懒加载的图片到齐。手写的那一遍从此只在点击时播放。
 // 另两条原样保留。
+//
+// 第五代（2026-12-05，同日）：站主说「过场动画有点拖沓」，把它的生效范围收窄为只在跨过首页这条边界时
+// 播放——首页 → 其它页面、其它页面 → 首页；两侧内部的移动（列表 → 文章等）立刻完成，不再播那一遍。
 func TestWarpScriptContract(t *testing.T) {
 	js := blogWarpJS()
 
@@ -247,6 +250,45 @@ func TestWarpScriptContract(t *testing.T) {
 	// ⑩ 错误页不装遮罩。
 	if !strings.Contains(js, "location.pathname.indexOf('/blog') !== 0") {
 		t.Error("缺少非博客页守卫：404 前面会挡一层加载画面")
+	}
+
+	// ⑪ 过场只跨首页边界（站主 2026-12-05：「过场动画有点拖沓」，只在首页进出时生效）。
+	//
+	// 失败形态（改之前）：每一次站内导航都播完整一遍 2.4 秒——列表 → 文章、文章 → 列表、
+	// 归档 → 文章，全部都要等一遍播完才起跳。站主读文章时最常做的就是这些移动。
+	//
+	// The failure this forbids: every in-site move played the whole 2.4-second pass — list→article,
+	// article→list, archive→article — and the reader had to wait for it each time.
+	if !strings.Contains(js, "function playsPass(fromPath, toPath) { return isHomePath(fromPath) !== isHomePath(toPath); }") {
+		t.Error("缺少跨首页边界的判定：站内任意两页之间都会播一遍过场")
+	}
+	if !strings.Contains(js, "function isHomePath(p) { return p === '/blog' || p === '/blog/'; }") {
+		t.Error("首页判定不全（应同时认 /blog 与 /blog/）：带斜杠的首页会被当成普通页面")
+	}
+	// 闸门必须放在 depart() 里，而不是点击处理里：胶囊的「回首页 / 漫游」按钮直接调 fnsWarp，
+	// 只在点击处理里拦，那两个按钮就会继续播。
+	//
+	// The gate must sit in depart(), not in the click handler: the dock's 回首页/漫游 buttons call
+	// fnsWarp directly and would keep playing the pass if the check lived only in the handler.
+	gateAt := strings.Index(js, "if (!playsPass(location.pathname, toPath)) {")
+	departAt := strings.Index(js, "function depart(url, newTab) {")
+	startAt := strings.Index(js, "    departing = true;")
+	if gateAt < 0 {
+		t.Error("depart() 里没有跨首页边界的闸门：站内移动仍会播一遍过场")
+	} else if departAt < 0 || departAt > gateAt || gateAt > startAt {
+		t.Error("闸门位置不对：必须在 depart() 内、且早于 departing = true（否则遮罩已经建起来了）")
+	}
+	// 不播过场时必须立刻导航，而不是把点击吞掉。
+	//
+	// A move without the pass must navigate at once, not swallow the click.
+	if !strings.Contains(js, "      if (newTab) { openThen(url); return; }\n      location.href = url;\n      return;") {
+		t.Error("闸门后面没有立刻导航：不播过场时点击会变成「点了没反应」")
+	}
+	// 正文链接仍然新标签打开（与动画偏好、与过场范围都无关）。
+	//
+	// A body link still opens its own tab, regardless of the pass or of reduced motion.
+	if !strings.Contains(js, "if (newTab) { openThen(url); return; }") {
+		t.Error("闸门吞掉了正文链接的新标签规则：读者会丢掉正在读的文章")
 	}
 }
 
