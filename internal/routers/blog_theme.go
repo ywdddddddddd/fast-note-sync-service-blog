@@ -4340,39 +4340,96 @@ body.is-post .rail.is-spring,.graph-panel.is-spring{transition:none!important}
    抬到 6rem 之后两者留出 27px 的空隙。
    注意：861px 以上这个环已被 .read-bar 取代而隐藏，它现在只服务移动端。 */
 /* 阅读进度环（兼回顶）。
-   它必须一直在：显示条件本来就是「往下读到 240px 之后」，若跟着滚动让位就永远不出现。
-   位置与其它浮钮对齐（站主 2026-12-05）：
-     - 水平：贴右边缘 right:1rem，与问答/图谱两颗浮钮同一列，而不是与居中的胶囊同轴——
-       同轴会让两枚圆上下叠在一起，既挡正文又分不清点的是哪一个；
-     - 垂直：底边落在胶囊顶边上方 .6rem（胶囊底部留白 1.05rem + 行高 50px），
-       所以它永远在胶囊上方，胶囊展开到 202px 宽时也只到 x≈296，右边这颗从 x≈326 起，互不接触；
-     - 材质：与 .ask-fab / .graph-fab 同一套（88% 卡面、12px 磨砂、同一个投影半径），
-       48px 的圆比 42px 更好点中。
-   桌面（>860px）没有进度环：回顶由顶栏站名承担，见下方媒体查询。 */
+   ===== 移动端（站主 2026-12-05 定稿）=====
+   居中、48px、半透明、带动效，且「隐藏-唤醒」：下滚退场、上滚或点屏幕底部窄带时唤醒。
+   居中是因为靠右会切掉行尾的几个字；排在胶囊正上方（间隔 0.6rem）所以两者永不接触。
+   半透明用 55% 卡面 + 14px 磨砂：它压着正文，太实会读成一块补丁。
+   唤醒动效与胶囊同一套（见 blogDockAwayJS）：升起带一点过冲，读起来是「被叫回来的」。
+
+   ===== 桌面（>860px）=====
+   进度环隐藏，回顶改由 #fns-top 承担：右下角一枚 40px 的圆钮，同一套材质与让位规则。
+   桌面没有胶囊，所以它的出现条件只看滚动方向（y>600 出现，下滚隐藏，上滚回来）。
+
+   两者共用一个信号：胶囊派发的 fns:dock-away。 */
 .read-prog{
   --rp-size:48px;
   --dock-gap:0.6rem;
-  position:fixed;right:1rem;z-index:62;
+  position:fixed;left:50%;z-index:62;
   bottom:calc(1.05rem + env(safe-area-inset-bottom,0px) + 50px + var(--dock-gap));
   width:var(--rp-size);height:var(--rp-size);border-radius:50%;
   border:1px solid var(--border);
-  background:color-mix(in srgb,var(--card) 88%,transparent);
-  -webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+  /* 半透明：压着正文的一枚圆钮不该读成一块补丁。55% 卡面 + 14px 磨砂，
+     既让下面一行字透出来，也让环本身保持可读。 */
+  background:color-mix(in srgb,var(--card) 55%,transparent);
+  -webkit-backdrop-filter:blur(14px) saturate(1.4);
+  backdrop-filter:blur(14px) saturate(1.4);
   box-shadow:0 6px 24px rgba(0,0,0,.10),inset 0 1px 0 rgba(255,255,255,.45);
   display:flex;align-items:center;justify-content:center;cursor:pointer;
-  color:var(--foreground);opacity:0;transform:translateY(8px);pointer-events:none;
-  transition:opacity .25s ease,transform .25s ease;
+  color:var(--foreground);
+  /* 三件事各有自己的过渡：出现（is-on）、让位（is-away）、唤醒（is-woken）。
+     写在一起而不是拆开，是因为它们永远同时发生，拆开会让某一次只动一半。 */
+  opacity:0;pointer-events:none;
+  transform:translate(-50%,8px) scale(.94);
+  transition:opacity .26s cubic-bezier(.22,1,.36,1),
+             transform .34s cubic-bezier(.22,1,.36,1);
 }
-.read-prog.is-on{opacity:1;transform:none;pointer-events:auto}
+.read-prog.is-on{
+  opacity:1;pointer-events:auto;
+  transform:translate(-50%,0) scale(1);
+}
+/* 让位：往下走，与胶囊同向同距离。居中的圆用 translate(-50%,…) 保留水平居中。 */
+.read-prog.is-away{
+  opacity:0;pointer-events:none;
+  transform:translate(-50%,calc(var(--rp-size) + 1.2rem)) scale(.92);
+}
+/* 唤醒：从下方升起时略微过冲再落定。600ms 一次，不循环——
+   它是「被叫回来了」的一个手势，不是待机动画。 */
+@keyframes readProgWake{
+  0%{opacity:0;transform:translate(-50%,calc(var(--rp-size) + 1.2rem)) scale(.92)}
+  62%{opacity:1;transform:translate(-50%,-6px) scale(1.04)}
+  100%{opacity:1;transform:translate(-50%,0) scale(1)}
+}
+.read-prog.is-woken{animation:readProgWake .6s cubic-bezier(.22,1,.36,1) both}
+/* 胶囊唤醒的同款过冲，作用在胶囊自己身上（博客侧四条模板共用）。 */
+@keyframes dockWake{
+  0%{transform:translateX(-50%) translateY(calc(100% + 1.6rem))}
+  62%{transform:translateX(-50%) translateY(-4px)}
+  100%{transform:translateX(-50%) translateY(0)}
+}
+.dock.is-waking{animation:dockWake .58s cubic-bezier(.22,1,.36,1) both}
 .read-prog svg{position:absolute;inset:0;width:100%;height:100%;transform:rotate(-90deg)}
 .read-prog circle{fill:none;stroke-width:2.5}
 .read-prog .rp-track{stroke:color-mix(in srgb,var(--border) 85%,transparent)}
 .read-prog .rp-bar{stroke:var(--foreground);stroke-linecap:round;transition:stroke-dashoffset .08s linear}
 .read-prog .rp-ico{position:relative;z-index:1;width:15px;height:15px}
-/* 桌面不再有进度球：回顶改由顶栏站名承担（见 theme 脚本）。
-   这条必须排在上面的 .read-prog 规则之后——同权重下后写的才生效，
-   写在前面会被 .read-prog 自己的 display:flex 覆盖回去。 */
-@media (min-width:861px){.read-prog{display:none}}
+
+/* 桌面的回顶按钮。移动端它不出现（那里环已经承担了这个动作）。 */
+.to-top{
+  display:none;
+  position:fixed;right:1.5rem;bottom:4.6rem;z-index:62;
+  width:40px;height:40px;border-radius:50%;
+  border:1px solid var(--border);
+  background:color-mix(in srgb,var(--card) 88%,transparent);
+  -webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+  box-shadow:0 6px 24px rgba(0,0,0,.10),inset 0 1px 0 rgba(255,255,255,.45);
+  align-items:center;justify-content:center;cursor:pointer;color:var(--muted-foreground);
+  opacity:0;pointer-events:none;transform:translateY(10px) scale(.94);
+  transition:opacity .26s cubic-bezier(.22,1,.36,1),transform .32s cubic-bezier(.22,1,.36,1),
+             color .16s ease;
+}
+.to-top:hover{color:var(--foreground)}
+.to-top svg{width:15px;height:15px}
+.to-top.is-on{opacity:1;pointer-events:auto;transform:none}
+@media (min-width:861px){
+  .to-top{display:inline-flex}
+  /* 桌面没有进度环：回顶由上面这枚按钮与顶栏站名共同承担。 */
+  .read-prog{display:none}
+}
+@media (prefers-reduced-motion:reduce){
+  .read-prog,.to-top{transition:opacity .12s linear}
+  .read-prog.is-woken{animation:none}
+  .dock.is-waking{animation:none}
+}
 
 /* TOC read state. The existing diamond marker stays — it is this site's vocabulary, not the
    reference site's 2px bar — but an entry the reader has scrolled past fades, which is what makes

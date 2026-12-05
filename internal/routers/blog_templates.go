@@ -53,6 +53,12 @@ var blogAssetFuncs = template.FuncMap{
 	// （文章页那一排键与页面笔记的不同），而内联脚本调不到 Go 常量。
 	// 列表/归档页与名片页的胶囊从 blogDockAwayJS 拿到同一段文本，四种胶囊因此共用一条规则而不会各走一套。
 	"dockaway": func() template.JS { return template.JS(blogDockAwayJS) },
+	// readprogjs drives the progress ring and the back-to-top button. It must run on every reading
+	// template (article and page note) and it is harmless where neither control exists.
+	//
+	// readprogjs 驱动进度环与回顶按钮。它要在每个阅读模板上运行（文章页与页面笔记），
+	// 两个控件都不存在的页面上它什么也不做。
+	"readprogjs": func() template.JS { return template.JS(blogReadProgJS) },
 	"themejs": func() template.JS {
 		// Both halves travel together: the loader exists only to drive the three-state button that
 		// the first half owns. Splitting them would put a 164 KB downloader on pages that never
@@ -737,6 +743,9 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
   </svg>
   <svg class="rp-ico" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 3.5 3.5 8l.9.9L7.5 5.8V13h1V5.8l3.1 3.1.9-.9Z"/></svg>
 </button>
+<button type="button" class="to-top" id="fns-top" aria-label="回到顶部">
+  <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 3.5 3.5 8l.9.9L7.5 5.8V13h1V5.8l3.1 3.1.9-.9Z"/></svg>
+</button>
 <script>
 /* 目录滚动高亮 —— 渐进增强：脚本不执行时目录链接仍可点击跳转。
 
@@ -752,37 +761,25 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
     if (el) pairs.push({ a: a, el: el });
   });
 
-  // ── 顶栏两态 + 阅读进度环 ─────────────────────────────────────────
+  // ── 顶栏两态 + 目录已读 ──────────────────────────────────────────
   //
-  // 一个滚动监听同时喂三件事：顶栏进入「浮动」态、圆环的进度、目录的已读标记。
-  // 分成三个监听会让同一帧里读三次布局，而且三者的判断阈值必须一致才有意义——
-  // 圆环走到一半、目录却还停在前言，那种不同步比少一个功能更让人分心。
+  // 一个滚动监听同时喂两件事：顶栏进入「浮动」态、目录的已读标记。
+  // 分成两个监听会让同一帧里读两次布局，而且两者的判断阈值必须一致才有意义。
   //
-  // One scroll listener feeds three things: the bar's floating state, the ring's progress and the
-  // outline's read marks. Three listeners would read layout three times per frame, and more to the
-  // point the thresholds have to agree — a ring at halfway with the outline still on the intro is
-  // worse than having no ring at all.
+  // 阅读进度环与回顶按钮不在这里：它们由 blogReadProgJS 统一驱动（含让位与唤醒），
+  // 那份脚本四种页面共用，并且和胶囊吃同一个 fns:dock-away 信号。
+  //
+  // One scroll listener feeds two things: the bar's floating state and the outline's read marks.
+  // Two listeners would read layout twice in one frame, and the thresholds have to agree.
+  //
+  // The progress ring and the back-to-top button are NOT here: blogReadProgJS drives both
+  // (including hide-and-wake), is shared by all four page kinds, and follows the same
+  // fns:dock-away signal the capsule dispatches.
   var bar = document.querySelector('.topbar');
-  var prog = document.getElementById('fns-prog');
-  var barEl = prog ? prog.querySelector('.rp-bar') : null;
-  var R = 18, C = 2 * Math.PI * R;
-  if (barEl) {
-    barEl.style.strokeDasharray = C.toFixed(2);
-    barEl.style.strokeDashoffset = C.toFixed(2);
-  }
 
   function onScroll() {
     var y = window.scrollY || document.documentElement.scrollTop || 0;
     if (bar) { bar.classList.toggle('is-scrolled', y > 8); }
-
-    if (prog) {
-      // The ring only appears once the reader has committed to reading; showing it on the first
-      // screenful puts a control over the title for no reason.
-      prog.classList.toggle('is-on', y > 240);
-      var span = document.documentElement.scrollHeight - window.innerHeight;
-      var p = span > 0 ? Math.min(1, Math.max(0, y / span)) : 0;
-      if (barEl) { barEl.style.strokeDashoffset = (C * (1 - p)).toFixed(2); }
-    }
 
     var probe = y + 130, cur = -1;
     for (var i = 0; i < pairs.length; i++) {
@@ -797,15 +794,9 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
   window.addEventListener('scroll', onScroll, { passive: true });
   window.addEventListener('resize', onScroll, { passive: true });
   onScroll();
-
-  if (prog) {
-    prog.addEventListener('click', function () {
-      var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
-    });
-  }
 })();
 </script>
+<script>{{readprogjs}}</script>
 {{if .AskEnabled}}
 <div id="ask-root"></div>
 <script src="/blog/ask.js?v={{assetVer}}" defer></script>
