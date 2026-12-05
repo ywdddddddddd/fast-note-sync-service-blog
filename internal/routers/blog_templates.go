@@ -265,6 +265,13 @@ type blogPostView struct {
 	Tags       []string
 	AskEnabled bool
 
+	// Prev / Next are the neighbouring articles in the sidebar's own order. Nil at the two ends,
+	// on purpose — see blogNavSiblings.
+	//
+	// Prev / Next 是侧栏顺序里的前后两篇。两端为空是刻意的——见 blogNavSiblings。
+	Prev *blogSibling
+	Next *blogSibling
+
 	// Discovery / SEO. Canonical and FeedURL are absolute URLs; JSONLD is serialised by the
 	// caller so the template performs no encoding of its own.
 	// 发现能力 / SEO。Canonical 与 FeedURL 是绝对地址；JSONLD 由调用方序列化，
@@ -609,6 +616,19 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
         </div>
         <script type="application/json" id="fns-react-cfg">{{.ReactionCfg}}</script>
 
+        {{if or .Prev .Next}}
+        <!-- Neighbouring notes, in the order the sidebar shows them. Two plain links: the
+             departure transition's click interceptor picks them up, so they navigate in place.
+             Rendered only when at least one neighbour exists, so a one-article blog does not
+             carry an empty nav.
+
+             相邻笔记，顺序与侧栏一致。两个普通链接：离场转场的点击拦截会接手，原地跳转。
+             只在至少有一边存在时渲染，只有一篇文章的博客不会拖着一条空的导航。 -->
+        <nav class="post-sib" aria-label="相邻笔记">
+          {{if .Prev}}<a class="sib sib-prev" href="/blog/{{.Prev.Slug}}"><span class="sib-k">上一篇</span><strong class="sib-t">{{.Prev.Title}}</strong></a>{{else}}<span class="sib sib-empty" aria-hidden="true"></span>{{end}}
+          {{if .Next}}<a class="sib sib-next" href="/blog/{{.Next.Slug}}"><span class="sib-k">下一篇</span><strong class="sib-t">{{.Next.Title}}</strong></a>{{else}}<span class="sib sib-empty" aria-hidden="true"></span>{{end}}
+        </nav>
+        {{end}}
         {{if .Quiz}}
         <!-- Chapter-end exercise.
              Only the shell is server-rendered. The questions themselves arrive from

@@ -36,8 +36,27 @@ type Note struct {
 	Ctime                   int64
 	Mtime                   int64
 	UpdatedTimestamp        int64
-	CreatedAt               time.Time
-	UpdatedAt               time.Time
+	// ContentChangedAt is when this note's TEXT last actually changed, in unix milliseconds.
+	//
+	// It exists because Mtime cannot answer that question. Obsidian writes a new mtime on rename,
+	// on move, and sometimes just because a sync ran — measured in this vault: a note renamed from
+	// （4）其它 to （5）其它 kept its old mtime while its created_at jumped two days forward, so
+	// "modified" and "created" disagreed about which change came first.
+	//
+	// It is advanced only where the sync path knows the content hash changed (note_service.go, the
+	// branch that does NOT return early on a hash match). Nothing else writes it.
+	//
+	// ContentChangedAt 是这篇笔记的**正文**最后一次真正变化的时间（unix 毫秒）。
+	//
+	// 它存在是因为 Mtime 回答不了这个问题。Obsidian 在改名、移动时会写新的 mtime，有时一次同步
+	// 本身也会——本仓库实测：一篇从「（4）其它」改名为「（5）其它」的笔记，mtime 停留在旧值，
+	// 而 created_at 往前跳了两天，于是「修改于」与「发布于」对哪次变化更早给出了互相矛盾的说法。
+	//
+	// 它只在同步路径确认内容哈希变化的那一处推进（note_service.go 里那条**没有**因哈希相同而提前
+	// 返回的分支）。别处不写。
+	ContentChangedAt int64
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 
 // CountSizeResult 统计结果

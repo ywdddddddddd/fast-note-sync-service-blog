@@ -1403,6 +1403,22 @@ func (s *shareService) RenderBlogBySlug(ctx context.Context, slug string) (*dto.
 	if !share.CreatedAt.IsZero() {
 		out.CreatedAt = share.CreatedAt.Format("2006-01-02")
 	}
+	// The "modified" date, from the column the sync path advances only on a real content change.
+	//
+	// Two things it is not: it is not mtime (Obsidian rewrites that on rename and move), and it is
+	// not shown when it lands on the same day as the creation date — a reader who sees the same
+	// date twice learns nothing and wonders whether the page is broken.
+	//
+	// 「修改于」的日期，来自同步路径只在正文真的变化时才推进的那一列。
+	//
+	// 它不是两样东西：不是 mtime（Obsidian 在改名与移动时会重写它），也不在它与创建日期同一天时显示——
+	// 同一个日期看两遍学不到任何东西，只会让读者怀疑页面是不是坏了。
+	if note, nerr := s.noteRepo.GetByID(ctx, share.ResID, uid); nerr == nil && note != nil && note.ContentChangedAt > 0 {
+		changed := time.UnixMilli(note.ContentChangedAt).Format("2006-01-02")
+		if changed != out.CreatedAt {
+			out.ChangedAt = changed
+		}
+	}
 	return out, nil
 }
 

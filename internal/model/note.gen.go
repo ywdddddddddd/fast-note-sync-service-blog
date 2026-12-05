@@ -29,8 +29,21 @@ type Note struct {
 	Ctime                   int64      `gorm:"column:ctime;default:0" json:"ctime" form:"ctime"`
 	Mtime                   int64      `gorm:"column:mtime;default:0" json:"mtime" form:"mtime"`
 	UpdatedTimestamp        int64      `gorm:"column:updated_timestamp;index:idx_vault_id_updated_timestamp,priority:2;default:0" json:"updatedTimestamp" form:"updatedTimestamp"`
-	CreatedAt               timex.Time `gorm:"column:created_at;default:NULL;autoCreateTime:false" json:"createdAt" form:"createdAt"`
-	UpdatedAt               timex.Time `gorm:"column:updated_at;index:idx_vault_id_updated_at,priority:2;default:NULL;autoUpdateTime:false" json:"updatedAt" form:"updatedAt"`
+	// ContentChangedAt is hand-added to a generated file on purpose.
+	//
+	// gorm.io/gen has no generator wired into this repo, so a new column means editing this file
+	// directly; it must be kept in step with domain.Note.ContentChangedAt. AutoMigrate adds the
+	// column on startup (default 0), and the domain mapping fills unknown values from mtime when a
+	// note has never had its content changed through this service.
+	//
+	// ContentChangedAt 是在生成文件里手工加的，这是有意的。
+	//
+	// 本仓库没有接入 gorm.io/gen 的生成器，所以新增一列就得直接改这个文件；它必须与
+	// domain.Note.ContentChangedAt 保持一致。AutoMigrate 在启动时补上这一列（默认 0），
+	// 从未经由本服务改过内容的笔记，其值在读取出域时用 mtime 兜底。
+	ContentChangedAt int64      `gorm:"column:content_changed_at;default:0" json:"contentChangedAt" form:"contentChangedAt"`
+	CreatedAt        timex.Time `gorm:"column:created_at;default:NULL;autoCreateTime:false" json:"createdAt" form:"createdAt"`
+	UpdatedAt        timex.Time `gorm:"column:updated_at;index:idx_vault_id_updated_at,priority:2;default:NULL;autoUpdateTime:false" json:"updatedAt" form:"updatedAt"`
 }
 
 // TableName Note's table name

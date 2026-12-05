@@ -450,6 +450,25 @@ func (s *noteService) ModifyOrCreate(ctx context.Context, uid int64, params *dto
 			note.Rename = 0
 			note.Version++ // Increment version on content change // 内容变更时递增版本号
 
+			// This line is only reached when the content hash actually changed — the two branches
+			// above return early for "same hash, same mtime" and "same hash, newer mtime". So this
+			// is the one place in the whole sync path that knows the TEXT changed, and the only
+			// place that may advance ContentChangedAt.
+			//
+			// Why not just use Mtime: Obsidian rewrites mtime on rename and on move. Measured in
+			// this vault, a renamed note kept an old mtime while created_at jumped two days
+			// forward, so a "modified" date taken from mtime would have disagreed with
+			// "published" about which change came first.
+			//
+			// 只有内容哈希真的变了才会走到这一行——上面两个分支分别处理「哈希相同、mtime 相同」
+			// 与「哈希相同、mtime 更新」，都在此前返回了。所以整条同步链路上，这里是唯一知道
+			// **正文**变过的地方，也是唯一可以推进 ContentChangedAt 的地方。
+			//
+			// 为什么不直接用 Mtime：Obsidian 在改名和移动时会重写 mtime。本仓库实测过一篇改名后的笔记
+			// mtime 停在旧值、而 created_at 往前跳了两天，于是从 mtime 取来的「修改于」
+			// 会与「发布于」对哪次变化更早给出互相矛盾的说法。
+			note.ContentChangedAt = timex.Now().UnixMilli()
+
 			updated, err := s.noteRepo.Update(ctx, note, uid)
 			if err != nil {
 				return nil, code.ErrorDBQuery.WithDetails(err.Error())

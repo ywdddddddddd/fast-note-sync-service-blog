@@ -191,8 +191,16 @@ func (r *noteRepository) toDomain(m *model.Note, uid int64) (*domain.Note, error
 		Ctime:                   m.Ctime,
 		Mtime:                   m.Mtime,
 		UpdatedTimestamp:        m.UpdatedTimestamp,
-		CreatedAt:               time.Time(m.CreatedAt),
-		UpdatedAt:               time.Time(m.UpdatedAt),
+		// A note written before this column existed has 0 here. Falling back to Mtime is the
+		// honest choice: for those rows mtime is the only evidence of when the text last changed,
+		// and every row created after the column exists carries its own value.
+		//
+		// 在这一列存在之前写入的笔记，这里会是 0。回退到 Mtime 是诚实的选择：
+		// 对那些行来说，mtime 是「正文最后什么时候变过」的唯一证据；
+		// 而这一列存在之后写入的每一行都有自己的值。
+		ContentChangedAt: contentChangedOr(m.ContentChangedAt, m.Mtime),
+		CreatedAt:        time.Time(m.CreatedAt),
+		UpdatedAt:        time.Time(m.UpdatedAt),
 	}
 	if err := r.fillNoteContent(uid, note); err != nil {
 		return nil, err
@@ -226,6 +234,7 @@ func (r *noteRepository) toModel(note *domain.Note) *model.Note {
 		Ctime:                   note.Ctime,
 		Mtime:                   note.Mtime,
 		UpdatedTimestamp:        note.UpdatedTimestamp,
+		ContentChangedAt:        note.ContentChangedAt,
 		CreatedAt:               timex.Time(note.CreatedAt),
 		UpdatedAt:               timex.Time(note.UpdatedAt),
 	}
@@ -312,6 +321,7 @@ func (r *noteRepository) toDomainMeta(m *model.Note) *domain.Note {
 		Ctime:                   m.Ctime,
 		Mtime:                   m.Mtime,
 		UpdatedTimestamp:        m.UpdatedTimestamp,
+		ContentChangedAt:        contentChangedOr(m.ContentChangedAt, m.Mtime),
 		CreatedAt:               time.Time(m.CreatedAt),
 		UpdatedAt:               time.Time(m.UpdatedAt),
 	}
@@ -497,6 +507,7 @@ func (r *noteRepository) Update(ctx context.Context, note *domain.Note, uid int6
 			u.Size,
 			u.Ctime,
 			u.Mtime,
+			u.ContentChangedAt,
 			u.Version,
 			u.UpdatedAt,
 			u.UpdatedTimestamp,

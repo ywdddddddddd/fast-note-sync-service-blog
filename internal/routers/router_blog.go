@@ -523,9 +523,33 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 			markActiveNav(nav, slug)
 		}
 
+		// Previous / next in the sidebar's own order. GetBlogNav has just been called for the tree,
+		// so the data is already in hand; this only flattens it and looks at the neighbours.
+		// 侧栏顺序里的上一篇 / 下一篇。目录树刚由 GetBlogNav 取到，数据已在手上，
+		// 这里只把它摊平并取邻居。
+		prevPost, nextPost := blogNavSiblings(nav, slug)
+
+		// The meta line under the title: published, and — when the text really changed on another
+		// day — modified.
+		//
+		// Three sources, and each says exactly one thing:
+		//   post.CreatedAt  the share record's date, which is what "published" has always meant here;
+		//   post.ChangedAt  Note.ContentChangedAt, advanced only on a content-hash change, and empty
+		//                   when it falls on the same day as CreatedAt;
+		//   post.Path       the vault path, kept because it tells a reader where the note lives.
+		//
+		// 标题下的那一行：发布于，以及正文确实在另一天变过时的「修改于」。
+		//
+		// 三个来源各说一件事：
+		//   post.CreatedAt  分享记录的日期，也是这里「发布于」一贯的含义；
+		//   post.ChangedAt  Note.ContentChangedAt，只在内容哈希变化时推进，与发布日期同一天时为空；
+		//   post.Path       仓库内路径，留着是因为它告诉读者这篇笔记在哪。
 		meta := []string{}
 		if post.CreatedAt != "" {
-			meta = append(meta, post.CreatedAt)
+			meta = append(meta, "发布于 "+post.CreatedAt)
+		}
+		if post.ChangedAt != "" {
+			meta = append(meta, "修改于 "+post.ChangedAt)
 		}
 		if post.Path != "" {
 			meta = append(meta, post.Path)
@@ -641,6 +665,8 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 			Body:        template.HTML(body), //nolint:gosec // rendered by goldmark from the user's own notes
 			TOC:         toc,
 			AskEnabled:  blogAskEnabled(appContainer),
+			Prev:        prevPost,
+			Next:        nextPost,
 			Quiz:        shareSvc.BlogQuizPreview(post),
 			QuizJS:      template.JS(blogQuizJS()),
 			QuizCSS:     template.CSS(blogQuizCSS),

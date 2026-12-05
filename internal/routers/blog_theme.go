@@ -2341,6 +2341,38 @@ html.fns-arrived .shell{animation:fns-arrive .62s cubic-bezier(.22,1,.36,1) both
   margin:1.8rem 0 0;padding-top:1.1rem;
   border-top:1px solid var(--border);
 }
+
+/* 相邻笔记：两格并排，左「上一篇」右「下一篇」。
+   两格之间有一条竖线，与互动条的上边框一起把这一块收成正文的尾巴。
+   空的一侧保留占位（sib-empty 是不可见的），使只有一边有邻居时另一格不会把唯一的链接拉满整行——
+   整行的一个链接读起来像「继续阅读」的按钮，而不是「相邻笔记」的一条。 */
+.post-sib{
+  display:grid;grid-template-columns:1fr 1fr;gap:0;
+  margin:1.1rem 0 0;
+}
+.sib{
+  display:flex;flex-direction:column;gap:.18rem;
+  padding:.85rem 1rem;min-width:0;
+  border-radius:.6rem;text-decoration:none;
+  transition:background-color .18s ease,color .18s ease;
+}
+.sib-prev{border-right:1px solid var(--border)}
+.sib-next{text-align:right;align-items:flex-end}
+a.sib:hover{background:color-mix(in srgb,var(--muted) 55%,transparent)}
+.sib-k{
+  font-size:.7rem;letter-spacing:.08em;font-weight:600;
+  color:var(--muted-foreground);
+}
+.sib-t{
+  font-size:.875rem;font-weight:600;line-height:1.45;color:var(--foreground);
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+}
+.sib-empty{pointer-events:none}
+@media (max-width:560px){
+  /* 窄屏两格仍然并排，但内边距收紧、标题只留一行：两行标题在两格里都会挤成三行。 */
+  .sib{padding:.7rem .6rem}
+  .sib-t{-webkit-line-clamp:1}
+}
 .react-btn{
   display:inline-flex;align-items:center;gap:.42rem;
   padding:.46rem .78rem;
@@ -3648,14 +3680,23 @@ a.hero-avatar:focus-visible{outline:2px solid var(--foreground);outline-offset:3
 .card-link{display:grid;grid-template-columns:95px minmax(0,1fr);gap:0 1rem;align-items:start;
   position:relative;z-index:1;padding:1.25rem;min-height:168px;text-decoration:none;color:inherit}
 .card-link::after{content:"";position:absolute;inset:0;z-index:0}
+/* 封面不透明度：日间 .60、悬停 .70（站主 2026-12-05 从三版设计稿里选的 A 版）。
+   原来 .42 / .52 把封面压得太淡，读者看不出那是一张图；提到 .60 之后图像的细节回来了，
+   而左侧 30% 起的那条渐隐仍然把文字区留干净。
+   暗色主题单独收紧一档（见下面的 html.dark 规则）：同样的不透明度，暗底上的图片会更抢眼。 */
 .post-card .cover{
   position:absolute;inset-block-start:0;inset-inline-end:0;
-  height:100%;width:60%;object-fit:cover;opacity:.42;border-radius:16px;
+  height:100%;width:60%;object-fit:cover;opacity:.60;border-radius:16px;
   -webkit-mask-image:linear-gradient(90deg,transparent 0,rgba(0,0,0,.15) 30%,#000 72%);
   mask-image:linear-gradient(90deg,transparent 0,rgba(0,0,0,.15) 30%,#000 72%);
   transition:opacity .3s ease;pointer-events:none;
 }
-.post-card:hover .cover{opacity:.52}
+.post-card:hover .cover{opacity:.70}
+/* 暗色下同样一张图会比亮色更亮眼，把这一档调回来一点：.52 / .62。
+   实测截图（cover-previews/A-dark-desktop.png）里 .60 已经让第一张卡的文字行与人物头发相接，
+   .52 保留了提亮带来的细节，又不越过那条线。 */
+html.dark .post-card .cover{opacity:.52}
+html.dark .post-card:hover .cover{opacity:.62}
 /* Cover loading spinner.
    A cover can be a few hundred KB over a slow link, and until it lands the card shows a tinted
    rectangle with nothing in it — which reads as "this card has no cover" rather than "wait".

@@ -46,6 +46,7 @@ func newNote(db *gorm.DB, opts ...gen.DOOption) note {
 	_note.Size = field.NewInt64(tableName, "size")
 	_note.Ctime = field.NewInt64(tableName, "ctime")
 	_note.Mtime = field.NewInt64(tableName, "mtime")
+	_note.ContentChangedAt = field.NewInt64(tableName, "content_changed_at")
 	_note.UpdatedTimestamp = field.NewInt64(tableName, "updated_timestamp")
 	_note.CreatedAt = field.NewField(tableName, "created_at")
 	_note.UpdatedAt = field.NewField(tableName, "updated_at")
@@ -77,6 +78,7 @@ type note struct {
 	Size                    field.Int64
 	Ctime                   field.Int64
 	Mtime                   field.Int64
+	ContentChangedAt        field.Int64
 	UpdatedTimestamp        field.Int64
 	CreatedAt               field.Field
 	UpdatedAt               field.Field
@@ -114,6 +116,7 @@ func (n *note) updateTableName(table string) *note {
 	n.Size = field.NewInt64(table, "size")
 	n.Ctime = field.NewInt64(table, "ctime")
 	n.Mtime = field.NewInt64(table, "mtime")
+	n.ContentChangedAt = field.NewInt64(table, "content_changed_at")
 	n.UpdatedTimestamp = field.NewInt64(table, "updated_timestamp")
 	n.CreatedAt = field.NewField(table, "created_at")
 	n.UpdatedAt = field.NewField(table, "updated_at")
@@ -160,6 +163,7 @@ func (n *note) fillFieldMap() {
 	n.fieldMap["size"] = n.Size
 	n.fieldMap["ctime"] = n.Ctime
 	n.fieldMap["mtime"] = n.Mtime
+	n.fieldMap["content_changed_at"] = n.ContentChangedAt
 	n.fieldMap["updated_timestamp"] = n.UpdatedTimestamp
 	n.fieldMap["created_at"] = n.CreatedAt
 	n.fieldMap["updated_at"] = n.UpdatedAt

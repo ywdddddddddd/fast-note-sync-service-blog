@@ -351,6 +351,19 @@ type BlogPostDTO struct {
 	Path      string `json:"path"`      // Source note path // 来源笔记路径
 	CreatedAt string `json:"createdAt"` // Creation date // 创建日期
 
+	// ChangedAt is the date the note's TEXT last actually changed, or "" when that is unknown or
+	// the same day as CreatedAt (in which case showing both would be noise).
+	//
+	// It comes from Note.ContentChangedAt, which the sync path advances only when the content hash
+	// changes — not from mtime, which Obsidian rewrites on rename and move (see domain.Note).
+	//
+	// ChangedAt 是笔记**正文**最后一次真正变化的日期；未知、或与创建日期是同一天时为空
+	// （同一天还显示两遍只是噪音）。
+	//
+	// 它来自 Note.ContentChangedAt，同步路径只在内容哈希变化时推进它——
+	// 而不是 mtime，那个值在改名与移动时会被 Obsidian 重写（见 domain.Note）。
+	ChangedAt string `json:"changedAt,omitempty"`
+
 	// Cover is the article hero image, or nil.
 	//
 	// Only an absolute http(s) reference is filled in here. A cover that points at a local
