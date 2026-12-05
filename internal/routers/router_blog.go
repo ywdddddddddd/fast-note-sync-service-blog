@@ -326,7 +326,7 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 				Description: homeDesc,
 				FeedURL:     feedURL,
 				JSONLD:      blogHomeJSONLD(siteTitle, homeURL, homeDesc, len(home.Entries)),
-				CSS:         template.CSS(blogCSS),
+				CSS:         template.CSS(blogCSSServed()),
 				Pages:       home.Nav.Pages,
 				HasShelf:    shelfHasBooks(),
 				Sections:    home.Sections,
@@ -607,7 +607,7 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 		//
 		// 每篇文章都有入口；还没有音频时，播放器在首次点击后请求服务端生成。
 		audioView := blogAudioViewForArticle(appContainer, slug)
-		postCSS := blogCSS + blogAudioCSS
+		postCSS := blogCSSServed() + blogAudioCSS
 
 		var pbuf bytes.Buffer
 		if perr := blogPostTmpl.Execute(&pbuf, blogPostView{
@@ -621,6 +621,7 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 			Description: postDesc,
 			FeedURL:     strings.TrimRight(base, "/") + "/blog/rss.xml",
 			JSONLD:      blogPostJSONLD(siteTitle, post.Title, postURL, postDesc, post.CreatedAt),
+			OGImage:     blogShareImage(base, post.Cover),
 			CSS:         template.CSS(postCSS),
 			Nav:         nav,
 			Pages:       pages,
@@ -1010,7 +1011,7 @@ func serveBlogPage(c *gin.Context, appContainer *app.App, shareSvc service.Share
 		Description:     desc,
 		FeedURL:         strings.TrimRight(base, "/") + "/blog/rss.xml",
 		JSONLD:          blogPostJSONLD(siteTitle, pageTitle, pageURL, desc, page.UpdatedAt),
-		CSS:             template.CSS(blogCSS),
+		CSS:             template.CSS(blogCSSServed()),
 		PageTitle:       pageTitle,
 		PageAlias:       page.Alias,
 		Pages:           pages,
@@ -1192,6 +1193,29 @@ func serveBlogWalk(c *gin.Context, appContainer *app.App, shareSvc service.Share
 	c.Redirect(http.StatusFound, "/blog/"+entries[n.Int64()].Slug)
 }
 
+// blogShareImage is the absolute address of the picture a link preview should show for an article,
+// or "" when it has none a preview tool can use.
+//
+// The fetcher is a server somewhere else, given only this string: it resolves a root-relative
+// address against its own origin, so the base is always prepended. Only still images qualify — a
+// video cover has no still behind its address, and a preview tool that receives a video where it
+// asked for a picture shows nothing at all.
+//
+// blogShareImage 是文章在链接预览里应显示的图片的绝对地址；文章没有预览工具可用的图片时为 ""。
+//
+// 取图的是别处的一台服务器，手里只有这个字符串：它会把根相对地址按自己的域名解析，
+// 所以总是要补上基础地址。只有静态图片算数——视频封面的地址背后没有静止画面，
+// 而预览工具在要图片时收到一个视频，就什么也不显示。
+func blogShareImage(base string, cover *dto.BlogCoverDTO) string {
+	if cover == nil || cover.Kind != "image" || cover.URL == "" {
+		return ""
+	}
+	if strings.HasPrefix(cover.URL, "/") {
+		return strings.TrimRight(base, "/") + cover.URL
+	}
+	return cover.URL
+}
+
 // blogBaseURL resolves the externally reachable base address, mirroring getShareBaseUrl.
 // blogBaseURL 解析对外可访问的基础地址，与 getShareBaseUrl 保持一致。
 func blogBaseURL(c *gin.Context, appContainer *app.App) string {
@@ -1226,7 +1250,7 @@ func blogErrorPage(c *gin.Context, appContainer *app.App, status int, crumb, hea
 		ICP:      icp,
 		MPS:      mps,
 		MPSCode:  mpCode,
-		CSS:      template.CSS(blogCSS),
+		CSS:      template.CSS(blogCSSServed()),
 		Code:     status,
 		Heading:  heading,
 		Message:  message,

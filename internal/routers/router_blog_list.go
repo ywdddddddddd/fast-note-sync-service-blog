@@ -100,7 +100,7 @@ func serveBlogList(c *gin.Context, appContainer *app.App, shareSvc service.Share
 			// A section page autodiscovers its own feed: the section feed carries exactly the
 			// articles this page lists, so subscribing here subscribes to the section.
 			FeedURL:     blogFeedURL(base, section),
-			CSS:         template.CSS(blogCSS),
+			CSS:         template.CSS(blogCSSServed()),
 			Pages:       nil,
 			HasShelf:    shelfHasBooks(),
 			Sections:    list.Sections,
@@ -200,7 +200,7 @@ func serveBlogArchives(c *gin.Context, appContainer *app.App, shareSvc service.S
 			Canonical:   canonical,
 			Description: desc,
 			FeedURL:     strings.TrimRight(base, "/") + "/blog/rss.xml",
-			CSS:         template.CSS(blogCSS),
+			CSS:         template.CSS(blogCSSServed()),
 			Pages:       home.Nav.Pages,
 			HasShelf:    shelfHasBooks(),
 			Sections:    home.Sections,

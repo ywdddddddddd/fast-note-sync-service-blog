@@ -37,10 +37,14 @@ const blogWarpScript = `
 
   var STILL = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 
-  // One-shot marker meaning "the pass already played on the page you left; show yourself directly".
-  // It carries no timing, so it cannot accumulate the way a stored phase did.
-  // 一次性标记，意思是「你离开的那一页已经播完了，直接显示自己」。
-  // 它不带任何时间，因此不会像存下来的相位那样累积。
+  // A one-shot marker the previous version set before navigating, meaning "the pass already played
+  // on the page you left; show yourself directly". No page plays an entry pass any more, so nothing
+  // reads it; it is only cleared on arrival, because a tab still running the older script may have
+  // set it right before coming here.
+  //
+  // 旧版本在跳转前设置的一次性标记，意思是「你离开的那一页已经播完了，直接显示自己」。
+  // 现在没有任何页面播入场的那一遍，所以没有代码读它；抵达时只负责清除——
+  // 因为一个仍在跑旧脚本的标签页，可能在跳到这儿之前刚设过它。
   var KEY_QUIET = 'fns:ink-quiet';
 
   // The sample's own base duration, unchanged.
@@ -518,25 +522,16 @@ const blogWarpScript = `
     if (w && w.textContent !== word) { w.textContent = word; }
   }
 
-  function imagesSettled() {
-    var imgs = document.images;
-    for (var i = 0; i < imgs.length; i++) {
-      var img = imgs[i];
-      if (img.complete) { continue; }
-      // A lazy image below the fold has not been asked for; waiting would hold the overlay until the
-      // reader scrolls.
-      // 视口之外的懒加载图还没被请求，等它会把遮罩扣到读者滚动为止。
-      if (img.loading === 'lazy') { continue; }
-      return false;
-    }
-    return true;
-  }
-
-  function documentSettled() {
-    if (document.readyState !== 'complete') { return false; }
-    return imagesSettled();
-  }
-
+  // finish lifts the overlay of the page the reader is staying on — the new-tab path of depart().
+  // It is not an arrival function: an arriving page has no overlay to lift, and calling it there
+  // re-adds fns-arrived, which restarts the .shell arrival fade on a page the reader is already
+  // looking at. That was the "the new page flashes again a couple of seconds later" defect: an
+  // arrival poll used to keep calling finish() until 2.4 s after navigation start.
+  //
+  // finish 撤掉读者仍然停留的那一页上的遮罩 —— depart() 的新标签路径用它。
+  // 它不是抵达函数：抵达的页面没有遮罩可撤，在那里调用它会重新加上 fns-arrived，
+  // 让读者已经在看的页面把 .shell 的抵达渐显重播一遍。这正是「新页面过两秒又闪一下」的缺陷：
+  // 从前有一个抵达轮询，会一直调 finish()，直到导航开始后 2.4 秒。
   function finish() {
     if (finished) { return; }
     finished = true;
@@ -730,7 +725,10 @@ const blogWarpScript = `
         }, 120);
         return;
       }
-      try { sessionStorage.setItem(KEY_QUIET, '1'); } catch (e) {}
+      // The arriving page shows itself unconditionally now (see Entry), so there is no marker to
+      // leave behind for it.
+      //
+      // 抵达的页面现在无条件直接显示自己（见 Entry），所以没有标记需要留给它。
       setTimeout(function () { location.href = url; }, 180);
     }
 
@@ -845,58 +843,52 @@ const blogWarpScript = `
       departing = false;
       return;
     }
-    if (STILL) { return; }
-    // A fresh document: hold the overlay for one whole pass and until the page can be looked at.
-    // 新文档：留住遮罩，直到完整播完一遍、并且页面真的可以被看。
-    revealWhenReady();
+    // Nothing else to do on a fresh document: an arriving page has no overlay (see Entry), so
+    // there is nothing to wait for and nothing to lift.
+    //
+    // 新文档没有别的事要做：抵达的页面没有遮罩（见 Entry），没有可等的，也没有可撤的。
   });
-
-  function revealWhenReady() {
-    var noticed = false;
-    function step() {
-      if (finished) { return; }
-      if (elapsedNow() >= PASS_MS && documentSettled()) {
-        if (!noticed) { noticed = true; setHint('READY'); }
-        finish();
-        return;
-      }
-      requestAnimationFrame(step);
-    }
-    requestAnimationFrame(step);
-  }
 
   // ── Entry ────────────────────────────────────────────────────────────────────────────
   //
-  // Read before the overlay is built, so a page reached through a transition never paints one.
-  // 在构建遮罩之前读，于是经由过渡抵达的页面根本不会画出遮罩。
-  var quiet = false;
-  try {
-    quiet = sessionStorage.getItem(KEY_QUIET) === '1';
-    if (quiet) { sessionStorage.removeItem(KEY_QUIET); }
-  } catch (e) {}
-
-  if (quiet) {
-    document.documentElement.classList.add('fns-arrived');
-    window.setTimeout(function () {
-      document.documentElement.classList.remove('fns-arrived');
-    }, 700);
-  } else {
-    start();
-  }
+  // An arriving page shows itself. Until 2026-12-05 a first visit painted the hand-written
+  // overlay here and held it for one whole pass plus until every non-lazy image had loaded — on a
+  // slow link that was seconds of an opaque screen in front of a page that was already rendered.
+  // The blog owner then chose "no entry animation, keep the departure transition", so the pass is
+  // now played only when the reader clicks (depart). What stays on arrival is the .shell fade-in
+  // that used to follow the overlay: fns-arrived is added here, in <head>, before the first painted
+  // frame — added any later, the page would paint once and then blink to transparent.
+  //
+  // 抵达的页面直接显示自己。2026-12-05 之前，首访会在这里铺上手写遮罩，按住整整一遍，
+  // 还要等所有非懒加载的图片到齐——在慢速链路上，那是在一张早已渲染好的页面前面挡上好几秒的不透明屏幕。
+  // 站主随后决定「去掉入场动画，只留离场转场」，于是这一遍只在读者点击时播放（depart）。
+  // 抵达时留下的只有原来跟在遮罩之后的 .shell 渐显：fns-arrived 在这里加上——在 <head> 里、
+  // 在第一个被绘制的帧之前。晚于这一刻再加，页面会先画出来一次，再闪回透明。
+  //
+  // The old one-shot "do not replay" marker is cleared rather than honoured: nothing reads it any
+  // more, but an older tab could still have set it before navigating here.
+  //
+  // 旧的一次性「不要重播」标记只清除、不使用：已经没有代码读它，但更早的标签页可能在跳到这儿之前设过它。
+  try { sessionStorage.removeItem(KEY_QUIET); } catch (e) {}
+  document.documentElement.classList.add('fns-arrived');
+  window.setTimeout(function () {
+    document.documentElement.classList.remove('fns-arrived');
+  }, 700);
 })();
 
 `
 
-// blogWarpJS returns the loading-overlay script.
+// blogWarpJS returns the transition script: the hand-written departure pass, plus the page fade-in
+// on arrival.
 //
-// Injected from <head>, not at the end of <body>: the overlay has to exist before the first painted
-// frame, otherwise the reader sees the bare page and then a loading screen — the ordering the owner
-// reported as "no loading animation on entry".
+// It is still injected from <head>, for one reason: the fade-in class has to be on <html> before the
+// first painted frame. The overlay itself is built on click, long after the page is on screen, so
+// it no longer depends on this position.
 //
-// blogWarpJS 返回加载遮罩脚本。
+// blogWarpJS 返回转场脚本：手写的离场那一遍，加上抵达时页面的渐显。
 //
-// 从 <head> 注入，而不是 body 末尾：遮罩必须在第一个被绘制的帧之前就存在，
-// 否则读者先看到光秃秃的页面、再看到加载画面 —— 那正是站主报的「入站时没有加载动画」。
+// 它仍然从 <head> 注入，只为一个理由：渐显用的类必须在第一个被绘制的帧之前就挂在 <html> 上。
+// 遮罩本身是在点击时才构建的，那时页面早已在屏幕上，不再依赖这个位置。
 func blogWarpJS() string {
 	return blogWarpScript
 }

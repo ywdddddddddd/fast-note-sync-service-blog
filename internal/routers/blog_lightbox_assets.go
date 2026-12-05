@@ -544,4 +544,15 @@ const blogLightboxScript = `(function () {
     if (!open || scale > 1.01) return;
     flyToTarget();
   });
+
+  // Body images below the first wait for the reader to scroll towards them, and the printed page
+  // does not scroll. Fetching them before the page goes to paper is what keeps a printed copy
+  // complete; an image that is already loaded is left alone.
+  //
+  // 首图之后的正文图等到读者滚向它们才取，而打印出来的页面不会滚动。
+  // 在页面送去打印前把它们取回来，纸上的副本才是完整的；已经加载的图片不受影响。
+  window.addEventListener('beforeprint', function () {
+    var waiting = document.querySelectorAll('.post-body img[loading="lazy"]');
+    for (var i = 0; i < waiting.length; i++) waiting[i].loading = 'eager';
+  });
 })();`

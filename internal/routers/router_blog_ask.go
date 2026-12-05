@@ -47,7 +47,7 @@ func registerBlogAskRoutes(r *gin.Engine, appContainer *app.App) {
 		}
 		_ = cfg
 		c.Header("Content-Type", "application/javascript; charset=utf-8")
-		c.Header("Cache-Control", "no-cache")
+		c.Header("Cache-Control", blogAssetCacheControl)
 		c.String(http.StatusOK, blogAskScript)
 	})
 
@@ -61,7 +61,7 @@ func registerBlogAskRoutes(r *gin.Engine, appContainer *app.App) {
 			return
 		}
 		c.Header("Content-Type", "application/javascript; charset=utf-8")
-		c.Header("Cache-Control", "no-cache")
+		c.Header("Cache-Control", blogAssetCacheControl)
 		c.String(http.StatusOK, blogCodeJS())
 	})
 
@@ -74,14 +74,15 @@ func registerBlogAskRoutes(r *gin.Engine, appContainer *app.App) {
 			return
 		}
 		c.Header("Content-Type", "application/javascript; charset=utf-8")
-		// Short cache instead of a versioned URL: the templates are plain string literals, and
-		// splicing a version into them would mean cutting the literal apart at two places for a
-		// benefit max-age already delivers. Five minutes matches ask.js and bounds how long a
-		// stale viewer can survive a deploy.
-		// 用短缓存而不是版本化 URL：模板是纯字符串字面量，为拼版本号得在两处把字面量割开，
-		// 而 max-age 已经给到同样的效果。五分钟与 ask.js 一致，也界定了部署后旧查看器
-		// 最长能存活多久。
-		c.Header("Cache-Control", "no-cache")
+		// Every script tag carries ?v=<process start> (blogAssetVer), and the bytes live in the
+		// binary, so a year of immutable freshness never strands a reader on yesterday's viewer —
+		// see blogAssetCacheControl. It used to be no-cache "because splicing a version into the
+		// template literal was awkward", which cost a full re-download on every page view.
+		//
+		// 每个脚本标签都带 ?v=<进程启动时刻>（blogAssetVer），字节又在二进制里，
+		// 所以缓存一年也不会让读者停在昨天的查看器上——见 blogAssetCacheControl。
+		// 从前用 no-cache 的理由是「往模板字面量里拼版本号太别扭」，代价是每次页面浏览都整份重下。
+		c.Header("Cache-Control", blogAssetCacheControl)
 		c.String(http.StatusOK, blogLightboxScript)
 	})
 
@@ -96,7 +97,7 @@ func registerBlogAskRoutes(r *gin.Engine, appContainer *app.App) {
 			return
 		}
 		c.Header("Content-Type", "application/javascript; charset=utf-8")
-		c.Header("Cache-Control", "no-cache")
+		c.Header("Cache-Control", blogAssetCacheControl)
 		c.String(http.StatusOK, blogFeedScript)
 	})
 
@@ -111,7 +112,7 @@ func registerBlogAskRoutes(r *gin.Engine, appContainer *app.App) {
 			return
 		}
 		c.Header("Content-Type", "application/javascript; charset=utf-8")
-		c.Header("Cache-Control", "no-cache")
+		c.Header("Cache-Control", blogAssetCacheControl)
 		c.String(http.StatusOK, blogViewsScript)
 	})
 
@@ -126,7 +127,7 @@ func registerBlogAskRoutes(r *gin.Engine, appContainer *app.App) {
 			return
 		}
 		c.Header("Content-Type", "application/javascript; charset=utf-8")
-		c.Header("Cache-Control", "no-cache")
+		c.Header("Cache-Control", blogAssetCacheControl)
 		c.String(http.StatusOK, blogSheetScript)
 	})
 

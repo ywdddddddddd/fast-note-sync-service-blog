@@ -180,6 +180,13 @@ type ShareService interface {
 	// 选项决定版块、时间窗与条数上限——见 BlogFeedOptions。
 	GetBlogFeed(ctx context.Context, uid int64, baseURL string, opts BlogFeedOptions) ([]*BlogFeedEntry, error)
 
+	// GetBlogSitemap lists every address a search engine may send a reader to — the site's pages,
+	// the section lists, the page notes and the articles — with each note's modification date.
+	// Nothing is rendered; see BlogSitemapEntry.
+	// GetBlogSitemap 列出搜索引擎可以把读者带去的每一个地址——站点页面、栏目列表、页面笔记与文章——
+	// 并带上每篇笔记的修改日期。不渲染任何东西；见 BlogSitemapEntry。
+	GetBlogSitemap(ctx context.Context, uid int64, baseURL string) ([]BlogSitemapEntry, error)
+
 	// GetBlogReactions returns the like/dislike tallies and the run-total visit count.
 	// GetBlogReactions 返回赞/踩计数与累计访问次数。
 	GetBlogReactions() *dto.BlogReactionsDTO
@@ -338,6 +345,14 @@ type shareService struct {
 	// blogSrc 记住博客页面赖以构建的已发布笔记来源清单。逐字段构造的服务（单元测试）里它为 nil，
 	// 于是直接读穿——在两次调用之间改了笔记的测试必须看到变化。
 	blogSrc *blogSourceCache
+
+	// bodyImages remembers the pixel size of the images embedded in page bodies, so that giving an
+	// <img> its width and height costs a stat rather than a database row and a file header on every
+	// render. Zero-value usable; see blog_body_images.go.
+	//
+	// bodyImages 记住页面正文里嵌入图片的像素尺寸，这样给 <img> 补宽高在每次渲染时只花一次 stat，
+	// 而不是一行数据库记录加一个文件头。零值即可用；见 blog_body_images.go。
+	bodyImages bodyImageCache
 
 	// Statistics buffer
 	// 统计缓冲区
@@ -1348,6 +1363,7 @@ func (s *shareService) RenderBlogBySlug(ctx context.Context, slug string) (*dto.
 	if err != nil {
 		return nil, err
 	}
+	html = s.tuneBodyImages(ctx, uid, html)
 
 	out := &dto.BlogPostDTO{
 		Slug:  s.BuildLocalShortLink(uid, sid),
@@ -1833,6 +1849,7 @@ func (s *shareService) RenderBlogPage(ctx context.Context, uid int64, alias stri
 	if err != nil {
 		return nil, err
 	}
+	html = s.tuneBodyImages(ctx, uid, html)
 
 	out := &dto.BlogPageDTO{
 		Alias: alias,

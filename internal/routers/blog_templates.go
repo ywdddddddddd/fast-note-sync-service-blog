@@ -14,11 +14,23 @@ import (
 
 // 静态脚本的版本号：进程启动时刻，36 进制。
 //
-// 为什么必须让 URL 变化：/blog/ask.js 与 /blog/lightbox.js 走的是「no-cache + 无验证器」，
-// 按规范浏览器每次都要重新请求，但微信的 webview（以及部分代理）并不总遵守这一点，
-// 部署之后客户端仍在跑旧脚本 —— 表现就是「明明改好了，页面上一点变化都没有」。
-// URL 一变，任何缓存层都绕不过去。代价只是每次重启多发一个 query。
+// 为什么必须让 URL 变化：脚本编译在二进制里，字节只在部署时才会变，而部署必然重启进程，
+// 所以「进程启动时刻」恰好对应一份固定的字节。URL 带上它，响应就能按 immutable 缓存
+// （见 blogAssetCacheControl），任何缓存层都绕不过去——包括并不总遵守响应头的微信 webview：
+// 部署之后 URL 一变，谁也不会继续跑旧脚本。代价只是每次重启多发一个 query。
 var blogAssetVer = strconv.FormatInt(time.Now().Unix(), 36)
+
+// blogAssetCacheControl is what every /blog/*.js handler sends. These scripts are compiled into
+// the binary, so their bytes change only with a deploy — and a deploy restarts the process, which
+// changes blogAssetVer, which changes the URL. The versioned URL is what makes a year of freshness
+// safe. Until 2026-12-05 the same URLs were sent with no-cache and no validator, which the spec
+// turns into a full re-download on every page view: about 41 KB gzip in five requests.
+//
+// blogAssetCacheControl 是每个 /blog/*.js 处理函数发出的缓存头。这些脚本编译在二进制里，
+// 字节只随部署变化——而部署会重启进程，blogAssetVer 随之改变，URL 也随之改变。
+// 有了带版本的 URL，缓存一年才是安全的。2026-12-05 之前，同样的 URL 发的是 no-cache 且没有验证器，
+// 按规范等于每次页面浏览都整份重下：五个请求、约 41 KB gzip。
+const blogAssetCacheControl = "public, max-age=31536000, immutable"
 
 // blogAssetFuncs 供模板把版本号拼进 src 属性。
 var blogAssetFuncs = template.FuncMap{
@@ -245,6 +257,11 @@ type blogPostView struct {
 	Description string
 	FeedURL     string
 	JSONLD      template.JS
+	// OGImage is the absolute address of the picture a link preview shows, or empty when the
+	// article has none a preview tool can use. See blogShareImage.
+	//
+	// OGImage 是链接预览所示图片的绝对地址；文章没有预览工具可用的图片时为空。见 blogShareImage。
+	OGImage string
 
 	// HasMath is true when the rendered body contains a formula. MathJax is a ~200 KB script,
 	// so it is only referenced from articles that actually need it.
@@ -482,7 +499,7 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
 <head>
 <meta charset="utf-8">
 <link rel="icon" type="image/svg+xml" href="/blog/icon.svg">
-<link rel="apple-touch-icon" href="/blog/icon.svg">
+<link rel="apple-touch-icon" sizes="180x180" href="/blog/apple-touch-icon.png">
 <script>{{themejs}}</script>
 <script>{{inkjs}}</script>
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -497,7 +514,8 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
 <meta property="og:description" content="{{.Description}}">
 <meta property="og:type" content="article">
 {{if .Canonical}}<meta property="og:url" content="{{.Canonical}}">{{end}}
-<meta name="twitter:card" content="summary">
+{{if .OGImage}}<meta property="og:image" content="{{.OGImage}}">{{end}}
+<meta name="twitter:card" content="{{if .OGImage}}summary_large_image{{else}}summary{{end}}">
 <meta name="twitter:title" content="{{.PostTitle}}">
 <meta name="twitter:description" content="{{.Description}}">
 {{if .JSONLD}}<script type="application/ld+json">{{.JSONLD}}</script>{{end}}
@@ -1168,7 +1186,7 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
 <head>
 <meta charset="utf-8">
 <link rel="icon" type="image/svg+xml" href="/blog/icon.svg">
-<link rel="apple-touch-icon" href="/blog/icon.svg">
+<link rel="apple-touch-icon" sizes="180x180" href="/blog/apple-touch-icon.png">
 <script>{{themejs}}</script>
 <script>{{inkjs}}</script>
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1767,7 +1785,7 @@ var blogErrorTmpl = template.Must(template.New("blog-error").Funcs(blogAssetFunc
 <head>
 <meta charset="utf-8">
 <link rel="icon" type="image/svg+xml" href="/blog/icon.svg">
-<link rel="apple-touch-icon" href="/blog/icon.svg">
+<link rel="apple-touch-icon" sizes="180x180" href="/blog/apple-touch-icon.png">
 <script>{{themejs}}</script>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{.Title}}</title>

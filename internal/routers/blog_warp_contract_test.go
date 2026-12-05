@@ -15,6 +15,10 @@ import (
 //
 // 第三代是站主用录屏退回三次具体失败之后写的，因此这里的断言直接对应那三条：
 // 入站要有动画、返回不能全白、动画播完不能还在读条。
+//
+// 第四代（2026-12-05）只翻转了第一条：站主决定「去掉入场，只留离场转场」—— 不透明的入场遮罩
+// 至少挡 2.4 秒，还要等所有非懒加载的图片到齐。手写的那一遍从此只在点击时播放。
+// 另两条原样保留。
 func TestWarpScriptContract(t *testing.T) {
 	js := blogWarpJS()
 
@@ -101,23 +105,45 @@ func TestWarpScriptContract(t *testing.T) {
 
 	// ── 以下四条对应站主三次退回的具体失败 ──────────────────────────────
 
-	// ⑤ 入站必须有动画：首访（没有「不要播放」标记）无条件 start()。
+	// ⑤ 入站不播遮罩（站主 2026-12-04 的决定：去掉入场，只留离场转场）。
 	//
-	// 失败形态：首访没有标记 → 没有遮罩 → 读者先看白页再看站点。
-	if !strings.Contains(js, "  } else {\n    start();\n  }") {
-		t.Error("没有在文档一加载就调用 start()：入站不会有动画")
-	}
-	// 但经由过渡抵达的页面不播 —— 动画已经在出发页播完了。
+	// 抵达时留下的只有 .shell 的渐显：fns-arrived 由 <head> 里的脚本在第一个被绘制的帧之前
+	// 加上，700 ms 后摘掉。晚于首帧再加，页面会先画出来一次、再闪回透明。
 	//
-	// 失败形态：两页各播一遍，等待翻倍，限速下实测 2.9s + 2.9s，慢链路抵达那遍拉到 5s。
-	if !strings.Contains(js, "KEY_QUIET") {
-		t.Error("缺少「不要播放」标记：抵达页会重播一遍，等待翻倍")
+	// No entry overlay (the owner's 2026-12-04 decision: no entry, keep the departure transition).
+	// What remains on arrival is the .shell fade-in: fns-arrived is added from <head>, before the
+	// first painted frame, and removed 700 ms later.
+	if !strings.Contains(js, "document.documentElement.classList.add('fns-arrived');\n  window.setTimeout(function () {\n    document.documentElement.classList.remove('fns-arrived');\n  }, 700);") {
+		t.Error("抵达渐显缺失：fns-arrived 没有在 <head> 里加上、700 ms 后摘掉")
 	}
-	if !strings.Contains(js, "if (quiet) { sessionStorage.removeItem(KEY_QUIET); }") {
-		t.Error("标记不是一次性的：之后的首访也会被静音")
+	// 失败形态（2026-12-05 修掉，站主原话「过一段时间在新界面重刷新」）：抵达页上仍留着入场轮询，
+	// 导航开始 2.4 秒后调用 finish()，把 fns-arrived 重新加回去 —— 读者已经在看的整页淡出再淡入。
+	//
+	// The failure this forbids (fixed 2026-12-05): an arrival poll outlived the entry overlay and
+	// called finish() 2.4 s after navigation start, re-adding fns-arrived — the whole page the reader
+	// was already looking at faded out and back in.
+	for _, leftover := range []string{"revealWhenReady", "function documentSettled", "function imagesSettled"} {
+		if strings.Contains(js, leftover) {
+			t.Errorf("入场轮询回来了（%s）：抵达页会在 2.4 秒后把抵达渐显重播一遍", leftover)
+		}
+	}
+	// start() 只属于 depart()。入口处再调用它，入场遮罩就回来了。
+	//
+	// start() belongs to depart() alone; called from the entry, the entry overlay is back.
+	if strings.Contains(js, "  } else {\n    start();\n  }") {
+		t.Error("入口处仍在调用 start()：入场遮罩回来了（站主已决定去掉）")
+	}
+	if n := strings.Count(js, "\n    start();\n"); n != 1 {
+		t.Errorf("start() 应只在 depart() 里调用一次，实际 %d 次", n)
+	}
+	// 旧的「不要播放」标记已经没有读者，不得再写。
+	//
+	// The old "do not replay" marker has no reader left and must not be written any more.
+	if strings.Contains(js, "sessionStorage.setItem(KEY_QUIET") {
+		t.Error("仍在写「不要播放」标记：已经没有代码读它")
 	}
 	if strings.Contains(js, "if (arrived)") {
-		t.Error("仍以 sessionStorage 标记作为创建遮罩的条件：首访没有动画")
+		t.Error("仍以 sessionStorage 标记作为创建遮罩的条件")
 	}
 
 	// ⑥ 每一次导航播完整的一遍，且不继承相位。
@@ -131,8 +157,14 @@ func TestWarpScriptContract(t *testing.T) {
 	if strings.Contains(js, "fns:ink-phase") {
 		t.Error("仍有跨文档相位交接：多次导航后动画会从半途开始")
 	}
-	// 播完整的一遍才起跳。
-	if !strings.Contains(js, "elapsedNow() >= PASS_MS") {
+	// 播完整的一遍才起跳。（断言看的是 watch() 里的真实条件：此前匹配的 "elapsedNow() >= PASS_MS"
+	// 其实只出现在入场轮询里，靠它过关是巧合——那段轮询 2026-12-05 删掉了。）
+	//
+	// Leave only after one whole pass. The assertion names watch()'s real condition: the string it
+	// used to match, "elapsedNow() >= PASS_MS", only ever occurred in the entry poll, so passing was
+	// a coincidence — that poll was removed on 2026-12-05.
+	if !strings.Contains(js, "var el = elapsedNow();") ||
+		!strings.Contains(js, "if (el >= PASS_MS && (ready || el >= PASS_MS + GRACE_MS)) { leave(); return; }") {
 		t.Error("起跳条件没有要求播完一整遍：笔会被从字母中间拽走")
 	}
 	// 且必须同时等到目标页落地（或播完后再给一小段宽限）。
@@ -173,15 +205,14 @@ func TestWarpScriptContract(t *testing.T) {
 		}
 	}
 
-	// ⑧ 就绪判定要覆盖图片，而不只是文档。
+	// ⑧ 出发时要预热目标页，并且等图片，而不只是发起请求。
 	//
-	// 失败形态：栏目页十几张封面每张约 700ms，只等文档会让读者看笔写完之后继续看转圈。
-	if !strings.Contains(js, "function documentSettled") {
-		t.Error("缺少就绪判定：遮罩会在内容到达之前抬起")
-	}
-	if !strings.Contains(js, "var imgs = document.images") {
-		t.Error("没有等图片落定：封面还会在遮罩抬起之后继续加载")
-	}
+	// 失败形态：栏目页十几张封面每张约 700ms，只等文档会让读者进了下一页还在看转圈。
+	// （抵达页的「就绪判定」随入场遮罩一起删除了——没有遮罩可等，见 ⑤。）
+	//
+	// The departure warms the destination up and waits for its images, not just for the document:
+	// a section page carries a dozen covers at roughly 700 ms each. (The arriving page's own
+	// readiness check went away with the entry overlay — nothing left to wait for; see ⑤.)
 	if !strings.Contains(js, "warmDestination") {
 		t.Error("缺少目标页预热：出发时不会预取下一屏的封面")
 	}
@@ -219,10 +250,13 @@ func TestWarpScriptContract(t *testing.T) {
 	}
 }
 
-// TestInkScriptIsInHead 守一条站主直接报过的缺陷。
+// TestInkScriptIsInHead 守一条站主直接报过的缺陷，理由在 2026-12-05 换了一次。
 //
-// 遮罩必须由 <head> 里的脚本创建。注入到 </body> 之前时，浏览器已经把光秃秃的页面画出来了，
-// 动画存在但晚了一拍才出现 —— 站主的原话是「入站时没有加载动画」。
+// 当先是遮罩必须由 <head> 里的脚本创建，否则页面先画出来、加载画面晚一拍才出现
+// —— 站主的原话是「入站时没有加载动画」。
+//
+// 现在入站没有遮罩了，但脚本仍必须在 <head>：抵达渐显的 fns-arrived 要在第一个被绘制的帧之前
+// 就挂在 <html> 上，晚一步页面就会先画出来、再闪回透明。
 //
 // 这条测试断言的是模板接线，而不是脚本内容：五个阅读模板的 head 里都要有 inkjs，
 // 且没有任何一处仍在 body 末尾塞 WarpJS。
@@ -248,7 +282,7 @@ func TestInkScriptIsInHead(t *testing.T) {
 		// 把动作变成 "{{inkjs | ...escaper}}"。所以整串匹配在单独跑时通过，
 		// 一旦别的测试渲染过这个模板就失败 —— 之前正是这样。
 		if !strings.Contains(c.src, "{{inkjs") {
-			t.Errorf("%s 的 head 没有注入 inkjs：这一页的入站动画会缺席", c.name)
+			t.Errorf("%s 的 head 没有注入 inkjs：这一页的抵达渐显会晚于首帧（先画出来再闪回透明）", c.name)
 		}
 	}
 

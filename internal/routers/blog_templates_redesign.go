@@ -21,7 +21,7 @@ var blogChromePartials = `
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{.Title}}</title>
 <link rel="icon" type="image/svg+xml" href="/blog/icon.svg">
-<link rel="apple-touch-icon" href="/blog/icon.svg">
+<link rel="apple-touch-icon" sizes="180x180" href="/blog/apple-touch-icon.png">
 {{if not .Indexable}}<meta name="robots" content="noindex, nofollow">{{end}}
 <meta name="theme-color" content="#eae9e3">
 <meta name="description" content="{{.Description}}">
@@ -32,7 +32,8 @@ var blogChromePartials = `
 <meta property="og:description" content="{{.Description}}">
 <meta property="og:type" content="website">
 {{if .Canonical}}<meta property="og:url" content="{{.Canonical}}">{{end}}
-<meta name="twitter:card" content="summary">
+{{if .OGImage}}<meta property="og:image" content="{{.OGImage}}">{{end}}
+<meta name="twitter:card" content="{{if .OGImage}}summary_large_image{{else}}summary{{end}}">
 <meta name="twitter:title" content="{{.SiteName}}">
 <meta name="twitter:description" content="{{.Description}}">
 {{if .JSONLD}}<script type="application/ld+json">{{.JSONLD}}</script>{{end}}

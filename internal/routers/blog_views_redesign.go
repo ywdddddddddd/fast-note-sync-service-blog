@@ -31,6 +31,11 @@ type blogChrome struct {
 	FeedURL     string
 	JSONLD      template.JS
 	CSS         template.CSS
+	// OGImage is the absolute address of the picture a link preview shows. Empty leaves the
+	// preview without one, which is what every page sharing this shell has today.
+	//
+	// OGImage 是链接预览所示图片的绝对地址。为空时预览不带图——共用这层外壳的每个页面目前都是如此。
+	OGImage string
 
 	// Pages are the page-note entries ("关于" / "资料") rather than the pager.
 	// Pages 是页面笔记入口（「关于」「资料」），不是分页器。

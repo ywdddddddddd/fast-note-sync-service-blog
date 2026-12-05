@@ -105,6 +105,16 @@ func (m *MockShareService) GetBlogFeed(ctx context.Context, uid int64, baseURL s
 	return nil, args.Error(1)
 }
 
+// GetBlogSitemap lists the crawlable addresses with their modification dates.
+// GetBlogSitemap 列出可抓取的地址及其修改日期。
+func (m *MockShareService) GetBlogSitemap(ctx context.Context, uid int64, baseURL string) ([]service.BlogSitemapEntry, error) {
+	args := m.Called(ctx, uid, baseURL)
+	if v := args.Get(0); v != nil {
+		return v.([]service.BlogSitemapEntry), args.Error(1)
+	}
+	return nil, args.Error(1)
+}
+
 // GetLinkPreviews returns hover-card metadata for internal links.
 // GetLinkPreviews 返回内部链接的悬停卡片元数据。
 func (m *MockShareService) GetLinkPreviews(ctx context.Context, uid int64, slugs []string) (map[string]*dto.BlogPreviewDTO, error) {

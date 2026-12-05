@@ -203,17 +203,20 @@ func blogAudioReady(appContainer *app.App, slug string) *blogAudioStatusResponse
 func registerBlogAudioRoutes(r *gin.RouterGroup, appContainer *app.App, shareSvc service.ShareService) {
 	gen := newBlogAudioGen(appContainer)
 
-	// The player bundle. no-cache for the same reason as ask.js: the asset ver query is only
-	// a cache-buster when the version actually changes, and a stale player is harder to debug
-	// than one extra request.
+	// The player bundle. Immutable like the other /blog/*.js files: the tag carries
+	// ?v=<process start> and the bundle is compiled into the binary, so a deploy changes the URL
+	// and nobody keeps yesterday's player. (no-cache bought nothing here: the response had no
+	// validator, so every page re-downloaded the bundle.)
 	//
-	// 播放器脚本。与 ask.js 相同，使用 no-cache。
+	// 播放器脚本。与其余 /blog/*.js 一样按 immutable 缓存：标签带 ?v=<进程启动时刻>，
+	// 而脚本编译在二进制里，部署后 URL 就变了，没人会继续用昨天的播放器。
+	// （no-cache 在这里什么都换不来：响应没有验证器，每个页面都要重下整份脚本。）
 	r.GET("/blog/audio.js", func(c *gin.Context) {
 		if _, ok := blogEnabled(c, appContainer); !ok {
 			return
 		}
 		c.Header("Content-Type", "application/javascript; charset=utf-8")
-		c.Header("Cache-Control", "no-cache")
+		c.Header("Cache-Control", blogAssetCacheControl)
 		c.String(http.StatusOK, blogAudioScript)
 	})
 

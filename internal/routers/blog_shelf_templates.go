@@ -89,7 +89,7 @@ const blogShelfPage = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <link rel="icon" type="image/svg+xml" href="/blog/icon.svg">
-<link rel="apple-touch-icon" href="/blog/icon.svg">
+<link rel="apple-touch-icon" sizes="180x180" href="/blog/apple-touch-icon.png">
 <script>{{themejs}}</script>
 <script>{{inkjs}}</script>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -181,7 +181,7 @@ const blogReaderPage = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <link rel="icon" type="image/svg+xml" href="/blog/icon.svg">
-<link rel="apple-touch-icon" href="/blog/icon.svg">
+<link rel="apple-touch-icon" sizes="180x180" href="/blog/apple-touch-icon.png">
 <script>{{themejs}}</script>
 <script>{{inkjs}}</script>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">

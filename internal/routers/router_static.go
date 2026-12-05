@@ -232,6 +232,12 @@ func registerShareRoutes(r *gin.Engine, frontendFiles embed.FS, appContainer *ap
 	// 内置博客（blog.enabled = true）：服务端渲染、可被收录的页面。
 	registerBlogRoutes(r, appContainer)
 
+	// Sitemap and robots.txt live at the domain root, outside the blog's own prefix, so they are
+	// mounted on the engine beside the blog group rather than inside it.
+	//
+	// sitemap 与 robots.txt 位于域名根下、在博客自己的前缀之外，所以挂在 engine 上、与博客分组并列，而不是在它里面。
+	registerBlogCrawlerRoutes(r, appContainer)
+
 	// The embedded portrait for the card page. Gated by the same switch as the blog itself.
 	// 名片页的内嵌头像。与博客本身受同一个开关约束。
 	registerBlogAvatarRoute(r, appContainer)

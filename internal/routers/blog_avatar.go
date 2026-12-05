@@ -41,8 +41,21 @@ var blogIconSVG []byte
 //go:embed assets/icon-mark.svg
 var blogMarkSVG []byte
 
+// The home-screen icon is a PNG because iOS ignores an SVG here: "Add to Home Screen" falls back
+// to a screenshot of the page. It is the same artwork as icon.svg, rasterised once at 180 × 180 —
+// the size an iPhone uses for a 60 pt icon at 3x — on an opaque white plate, because iOS composites
+// the icon onto the home screen and a transparent one comes out black.
+//
+// 主屏幕图标是 PNG，因为 iOS 在这里不认 SVG：「添加到主屏幕」会退化成一张页面截图。
+// 它与 icon.svg 是同一张图案，按 180 × 180（iPhone 上 60 pt 图标在 3x 下的大小）栅格化一次，
+// 底板是不透明的白色，因为 iOS 会把图标合成到主屏幕上，透明的会显成黑色。
+//
+//go:embed assets/apple-touch-icon.png
+var blogTouchIconPNG []byte
+
 const blogIconURL = "/blog/icon.svg"
 const blogMarkURL = "/blog/icon-mark.svg"
+const blogTouchIconURL = "/blog/apple-touch-icon.png"
 
 // registerBlogIconRoute serves the embedded icon.
 // registerBlogIconRoute 提供内嵌站点图标。
@@ -60,6 +73,19 @@ func registerBlogIconRoute(r *gin.Engine, appContainer *app.App) {
 		}
 		c.Header("Cache-Control", "public, max-age=604800")
 		c.Data(http.StatusOK, "image/svg+xml", blogMarkSVG)
+	})
+	// A month, for the same reason the portrait gets a day rather than a year: the address carries
+	// no fingerprint, so the cache must not outlive a decision to change the artwork.
+	//
+	// 一个月，理由与头像拿一天而不是一年相同：这个地址不带指纹，
+	// 缓存不能活过一次「换图案」的决定。
+	r.GET(blogTouchIconURL, func(c *gin.Context) {
+		if !blogOn(appContainer) {
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+		c.Header("Cache-Control", "public, max-age=2592000")
+		c.Data(http.StatusOK, "image/png", blogTouchIconPNG)
 	})
 	// Browsers still ask for /favicon.ico unprompted, and a 404 there leaves a blank tab icon in
 	// clients that ignore the <link> element. Redirecting is enough: they follow it once.

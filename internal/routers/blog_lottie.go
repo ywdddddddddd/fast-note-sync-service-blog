@@ -100,6 +100,12 @@ func serveLottieIcon(c *gin.Context) {
 // player has actually drawn a frame, so a page that never loads this file still shows the right
 // symbol, and a reader on a slow link does not see the button go blank in the meantime.
 //
+// When the player is fetched is part of the same decision. It used to be requested as soon as the
+// page was interactive, which put 49 KB (gzipped) and four requests in front of the fonts and the
+// first image on every first visit — for two icons that were already on screen as static SVG. It
+// is now requested after the load event, when the browser is idle; a press on either control
+// fetches it at once, and a press made while it is still arriving is played when it gets there.
+//
 // blogThemeLottieJS 把三个动画接到主题按钮上。
 //
 // 它由 blogThemeScript 在找到主题按钮之后才注入，因此没有该按钮的页面——文章页把整条顶栏都藏了——
@@ -107,7 +113,12 @@ func serveLottieIcon(c *gin.Context) {
 // 四个模板文件里的六个 head 每个都得记得引入它，而漏掉的那一个会安静地停在静态图标上。
 //
 // 静态 SVG 留在标记里作为基线。动画只在播放器真的画出一帧之后才取代它，
-// 于是从不加载这个文件的页面仍然显示正确的符号，而慢链路上的读者也不会看到按钮中途变空。
+// 于是从不加载这个文件的页面仍然显示正确符号，而慢链路上的读者也不会看到按钮中途变空。
+//
+// 什么时候取播放器，是同一个决定的一部分。过去页面一可交互就请求，
+// 于是每次首访都有 49 KB（gzip 后）加四个请求排在字体与首图前面——而那两个图标早以静态 SVG 显示在屏幕上了。
+// 现在改为 load 事件之后、浏览器空闲时才请求；按下任一控件会立刻去取，
+// 而播放器还在路上时按下的那一下，会在它到达时补播。
 const blogThemeLottieJS = `
 (function () {
   var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -120,17 +131,25 @@ const blogThemeLottieJS = `
   // 两个各自独立、抢着插入同一个 script 标签的加载器，是最显然的那种 bug。
   var state = 0;           // 0 未请求 / 1 正在加载 / 2 就绪 / 3 失败
   var queue = [];
-  function withPlayer(cb) {
-    if (window.lottie) { cb(true); return; }
-    if (state === 3) { cb(false); return; }
-    queue.push(cb);
-    if (state === 1) { return; }
+  var asked = false;       // 下载已经开始：或是空闲时刻到了，或是读者提前碰了控件
+  var backstop = 0;
+
+  function flush(ok) {
+    var list = queue;
+    queue = [];
+    for (var i = 0; i < list.length; i++) { list[i](ok); }
+  }
+
+  // fetchPlayer starts the download. Every path that can want the player comes through here, so
+  // it runs once however many of them fire.
+  //
+  // fetchPlayer 开始下载。所有可能需要播放器的路径都经过这里，所以无论它们触发多少次，它只跑一次。
+  function fetchPlayer() {
+    if (asked) { return; }
+    asked = true;
+    window.clearTimeout(backstop);
+    if (window.lottie) { state = 2; flush(true); return; }
     state = 1;
-    function flush(ok) {
-      var list = queue;
-      queue = [];
-      for (var i = 0; i < list.length; i++) { list[i](ok); }
-    }
     var s = document.createElement('script');
     s.src = '/blog/lottie.js';
     s.defer = true;
@@ -142,6 +161,50 @@ const blogThemeLottieJS = `
     document.head.appendChild(s);
   }
 
+  function withPlayer(cb) {
+    if (window.lottie) { cb(true); return; }
+    if (state === 3) { cb(false); return; }
+    queue.push(cb);
+    // Nothing starts the download here. The page is still assembling when this is first called,
+    // and a decorative runtime is not what a reader on a slow link should be waiting behind.
+    //
+    // 下载不在这里开始。这里第一次被调用时页面还在装配，
+    // 而慢链路上的读者不该排在一个装饰性运行时的后面。
+  }
+
+  // ── when the player is fetched ──────────────────────────────────────
+  //
+  // Nothing on the page waits for this file: the theme button and the orb both show a static icon
+  // until a frame has been drawn. So the download is not started while the page is still loading.
+  // It starts once the load event has fired and the browser then has a moment to spare.
+  //
+  // A reader who reaches for either control before that starts it at once (see the pointer
+  // listener below): their press matters more than a clean resource timeline. And a page whose
+  // load event is held up by one slow resource is not left without its animations for good —
+  // after fifteen seconds the player is fetched whatever the page is doing.
+  //
+  // 页面上没有任何东西在等这个文件：主题按钮与收起球在画出一帧之前都显示静态图标。
+  // 所以页面还在加载时不开始下载，而是等到 load 事件触发、浏览器随后有空闲的那一刻。
+  //
+  // 读者在那之前就碰了这两个控件之一，则立刻开始（见下面的 pointer 监听）：
+  // 他们那一下比一条干净的资源时间线更重要。而 load 事件被某个慢资源拖住的页面，
+  // 也不会永远没有动画——十五秒后无论页面在做什么都开始取。
+  function idleLoad() {
+    var go = function () {
+      if ('requestIdleCallback' in window) {
+        window.requestIdleCallback(fetchPlayer, { timeout: 4000 });
+      } else {
+        window.setTimeout(fetchPlayer, 2000);
+      }
+    };
+    if (document.readyState === 'complete') {
+      go();
+    } else {
+      window.addEventListener('load', go, { once: true });
+    }
+    backstop = window.setTimeout(fetchPlayer, 15000);
+  }
+
   // ── theme button ────────────────────────────────────────────────────
   function bootTheme() {
     var btn = document.getElementById('fns-theme');
@@ -149,21 +212,43 @@ const blogThemeLottieJS = `
     var els = btn.querySelectorAll('.tl');
     if (!els.length) { return; }
 
+    var anims = {};
+    var pressedAt = 0;      // a press that landed before there was anything to play it on
+
+    // The theme script switches data-mode in its own click handler. Which of the two handlers runs
+    // first is an accident of load order, so the icon is chosen a tick later, when both have run.
+    //
+    // 主题脚本在它自己的点击处理里切换 data-mode。两个处理谁先运行取决于加载顺序，
+    // 所以推迟一拍再选图标，那时两者都已运行完。
+    btn.addEventListener('click', function () {
+      if (still) { return; }
+      fetchPlayer();
+      window.setTimeout(function () {
+        var a = anims[btn.getAttribute('data-mode')];
+        if (a) { a.goToAndPlay(0, true); } else { pressedAt = Date.now(); }
+      }, 0);
+    });
+
     withPlayer(function (ok) {
       if (!ok) { btn.setAttribute('data-lottie', 'off'); return; }
-      var anims = {};
       var waiting = els.length;
 
       function done() {
         waiting--;
         if (waiting > 0) { return; }
         btn.classList.add('has-lottie');
+        var cur = anims[btn.getAttribute('data-mode')];
+        if (!cur) { return; }
         // Freeze on the first frame of the state the page loaded in: the animation answers a
-        // press, it is not an idle loop.
+        // press, it is not an idle loop. Unless a press is waiting for it — one made while the
+        // player was still arriving plays as soon as there is something to play it on, so long as
+        // it is still recent enough to feel like an answer.
         //
         // 停在页面载入时那个状态的第一帧：动画是回应一次按压的，不是待机循环。
-        var cur = anims[btn.getAttribute('data-mode')];
-        if (cur) { cur.goToAndStop(0, true); }
+        // 除非有一次按压正在等它——播放器还在路上时按下的那一下，一旦有东西可播就立刻播，
+        // 只要它还近得像一次回应。
+        if (!still && Date.now() - pressedAt < 900) { cur.goToAndPlay(0, true); }
+        else { cur.goToAndStop(0, true); }
       }
 
       for (var i = 0; i < els.length; i++) {
@@ -188,18 +273,6 @@ const blogThemeLottieJS = `
           anims[st] = a;
         })(els[i]);
       }
-
-      // The theme script's own click handler runs first and has already written the new data-mode
-      // by the time this one fires, so the state read here is the state the reader just switched
-      // to - the icon that plays is the one the button now shows.
-      //
-      // 主题脚本自己的点击处理先运行，在这个处理被触发时已经把新的 data-mode 写好了，
-      // 因此这里读到的正是读者刚切到的那个状态 - 播放的就是按钮此刻显示的那一枚。
-      btn.addEventListener('click', function () {
-        if (still) { return; }
-        var a = anims[btn.getAttribute('data-mode')];
-        if (a) { a.goToAndPlay(0, true); }
-      });
     });
   }
 
@@ -279,7 +352,20 @@ const blogThemeLottieJS = `
     });
   }
 
-  function init() { bootTheme(); bootOrb(); }
+  function init() {
+    bootTheme();
+    bootOrb();
+    // Only a page that has something to animate pays for the player; queue is empty otherwise.
+    // 只有确实有东西要动的页面才为播放器付出代价；否则队列是空的。
+    if (queue.length) { idleLoad(); }
+
+    // Reaching for either control is a better reason to fetch the player than any timer.
+    // 碰到这两个控件之一，是比任何定时器都更好的取播放器的理由。
+    document.addEventListener('pointerdown', function (e) {
+      var t = e.target;
+      if (t && t.closest && (t.closest('#fns-theme') || t.closest('.dock-orb'))) { fetchPlayer(); }
+    }, true);
+  }
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init);
