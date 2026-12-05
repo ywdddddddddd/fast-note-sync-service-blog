@@ -652,7 +652,7 @@ func pageNote(sources []*blogHomeSource, alias string) (*blogHomeSource, int) {
 // publishedOnly 把知识图谱限制在「本身已发布」的笔记上。这是默认行为，因为博客是公开页面：
 // 若绘制整个仓库，会泄露用户并未选择公开的笔记标题。
 func (s *shareService) GetBlogHome(ctx context.Context, uid int64, baseURL string, publishedOnly bool, maxNodes int) (*dto.BlogHomeDTO, error) {
-	all, tagCount, err := s.loadBlogSources(ctx, uid)
+	all, tagCount, err := s.blogSources(ctx, uid)
 	if err != nil {
 		return nil, err
 	}
@@ -1027,7 +1027,7 @@ func (s *shareService) GetBlogHome(ctx context.Context, uid int64, baseURL strin
 // 完整的首页组装：两轮 N+1 查询（笔记查找与逐篇出链）、力导向布局、热力图与标签云；
 // 并且即使该页根本不显示图谱，也会为未发布笔记创建匿名节点。
 func (s *shareService) GetBlogNav(ctx context.Context, uid int64) (*dto.BlogNavDTO, error) {
-	all, _, err := s.loadBlogSources(ctx, uid)
+	all, _, err := s.blogSources(ctx, uid)
 	if err != nil {
 		return nil, err
 	}

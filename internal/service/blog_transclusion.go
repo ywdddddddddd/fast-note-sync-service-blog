@@ -220,7 +220,7 @@ func filepathExt(p string) string {
 // 它复用与首页相同的「已发布笔记」解析逻辑，因此「什么可以被嵌入」与「什么出现在索引里」
 // 不可能产生分歧。
 func (s *shareService) loadTransclusionSources(ctx context.Context, uid int64) (map[string]*transclusionSource, error) {
-	sources, _, err := s.loadBlogSources(ctx, uid)
+	sources, _, err := s.blogSources(ctx, uid)
 	if err != nil {
 		return nil, err
 	}

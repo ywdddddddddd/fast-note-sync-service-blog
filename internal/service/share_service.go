@@ -331,6 +331,14 @@ type shareService struct {
 	// 上限为何存在、以及为何绝不能覆盖生成阶段，见 blog_ask_guard.go。
 	askRetrievalSem chan struct{}
 
+	// blogSrc remembers the published-note source list the blog pages are built from. It is nil in
+	// a service built field by field (the unit tests), which then reads straight through — a test
+	// that changes a note between two calls has to see the change.
+	//
+	// blogSrc 记住博客页面赖以构建的已发布笔记来源清单。逐字段构造的服务（单元测试）里它为 nil，
+	// 于是直接读穿——在两次调用之间改了笔记的测试必须看到变化。
+	blogSrc *blogSourceCache
+
 	// Statistics buffer
 	// 统计缓冲区
 	bufferMu    sync.Mutex          // Buffer mutex // 缓冲区互斥锁
@@ -371,6 +379,7 @@ func NewShareService(repo domain.UserShareRepository, tokenManager pkgapp.TokenM
 		// 会是那个永远没人会设成不同值的配置项。
 		blogReactions: newBlogReactionLog(blogDataDir(config), logger),
 		blogQuiz:      newBlogQuizLog(blogDataDir(config), logger),
+		blogSrc:       newBlogSourceCache(blogSourceCacheTTL),
 		noteRepo:      noteRepo,
 		noteLinkRepo:  noteLinkRepo,
 		fileRepo:      fileRepo,
@@ -1773,7 +1782,7 @@ func blogTrustedExternalURL(raw string) bool {
 }
 
 func (s *shareService) RenderBlogPage(ctx context.Context, uid int64, alias string) (*dto.BlogPageDTO, error) {
-	sources, _, err := s.loadBlogSources(ctx, uid)
+	sources, _, err := s.blogSources(ctx, uid)
 	if err != nil {
 		return nil, err
 	}
@@ -1871,7 +1880,7 @@ func (s *shareService) RenderBlogPage(ctx context.Context, uid int64, alias stri
 // 它就消失，调用方各自回退到默认值。正文从不渲染——只解码 frontmatter——因为文章页与名片页
 // 每次浏览都会调用它，而每页多跑一遍 goldmark 是它们负担不起的。
 func (s *shareService) GetBlogSiteInfo(ctx context.Context, uid int64) (*dto.BlogSiteInfoDTO, error) {
-	sources, _, err := s.loadBlogSources(ctx, uid)
+	sources, _, err := s.blogSources(ctx, uid)
 	if err != nil {
 		return nil, err
 	}

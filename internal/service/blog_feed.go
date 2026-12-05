@@ -247,7 +247,7 @@ type BlogFeedOptions struct {
 // 正文渲染失败的笔记仍然发布，只是只有摘要。丢弃该条目等于隐藏一篇站点本身能打开的文章，
 // 而因为一篇畸形笔记让整个订阅源失败，会把其余每一篇都一起拖下水。
 func (s *shareService) GetBlogFeed(ctx context.Context, uid int64, baseURL string, opts BlogFeedOptions) ([]*BlogFeedEntry, error) {
-	all, _, err := s.loadBlogSources(ctx, uid)
+	all, _, err := s.blogSources(ctx, uid)
 	if err != nil {
 		return nil, err
 	}
