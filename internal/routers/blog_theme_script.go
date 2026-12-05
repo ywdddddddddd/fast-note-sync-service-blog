@@ -29,26 +29,37 @@ const blogThemeScript = `
     else if (m === 'light') { h.classList.add('light'); }
     // The page's own background, written inline on <html> the moment this script runs.
     //
-    // Why it cannot wait for the stylesheet: this script sits in <head> BEFORE
-    // <style>{{.CSS}}</style>. Between the document committing and that sheet being parsed the
+    // Why it cannot wait for the stylesheet: this script sits in the head BEFORE the stylesheet
+    // element that follows it. Between the document committing and that sheet being parsed the
     // browser paints one frame with its own defaults — a white page. On an in-site navigation that
     // frame is what the reader sees the instant the departure overlay goes away: the old document
-    // is gone and the new one has no background yet. Measured on /blog → /blog/all: about 200 ms
-    // of plain white, in both themes.
+    // is gone and the new one has no background yet.
     //
     // The two values are the stylesheet's own --background (#fff / #1a1a1a); the second line below
     // is what keeps them from drifting: the sheet's value wins the moment it is parsed, and this
     // only has to cover the gap before that.
     //
-    // 页面自己的底色，在这个脚本运行的那一刻内联写到 <html> 上。
+    // 页面自己的底色，在这个脚本运行的那一刻内联写到 html 元素上。
     //
-    // 为什么不能等样式表：这段脚本在 <head> 里、位于 <style>{{.CSS}}</style> 之前。
+    // 为什么不能等样式表：这段脚本在 head 里、位于后面那个样式表元素之前。
     // 从文档提交到那张表被解析之间，浏览器会用自身默认样式画一帧——一张白页。站内跳转时，
-    // 读者看到的正是这一帧：旧文档已经没了，新文档还没有底色。在 /blog → /blog/all 上实测
-    // 约 200 ms 纯白，两套主题都一样。
+    // 读者看到的正是这一帧：旧文档已经没了，新文档还没有底色。
     //
     // 两个值是样式表自己的 --background（#fff / #1a1a1a）；样式表一被解析就接管，
     // 这里只负责盖住它之前的那段空隙。
+    //
+    // NOTE: this comment must never spell out a literal closing tag. The whole block is a Go raw
+    // string injected inside a script element, and while an HTML parser ends a script only at a
+    // script closer, it takes an earlier stylesheet closer elsewhere in the document as ending the
+    // page's stylesheet — measured on 2026-12-05: writing one here made the browser swallow the
+    // following 178 KB of JavaScript as CSS, because the real style element then ran to the next
+    // closer it could find. Keep tag names in prose, never as markup.
+    //
+    // 注意：这段注释里绝不能写出一个真实的结束标签。整块是注入在 script 元素里的 Go 原始字符串，
+    // HTML 解析器只在 script 结束标记处结束脚本，但会把文档别处更早出现的样式表结束标记当作
+    // 页面样式表的结尾——2026-12-05 实测：在这里写出一个，浏览器就把后面 178 KB 的 JavaScript
+    // 当 CSS 吃掉了，因为真正的样式元素一路延伸到它能找到的下一个结束标记。
+    // 标签名只写在说明里，不写成标记。
     h.style.backgroundColor = darkNow(m) ? '#1a1a1a' : '#fff';
     var meta = document.querySelector('meta[name="theme-color"]');
     if (meta) { meta.setAttribute('content', darkNow(m) ? '#1a1a1a' : '#eae9e3'); }
