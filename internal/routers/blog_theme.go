@@ -2289,9 +2289,17 @@ html.ask-inline .ask-fab{display:none}
 html.fns-warping{overflow:hidden}
 html.fns-warping .shell{transform:scale(1.015);transition:transform 1s cubic-bezier(.4,0,.9,.4)}
 
-/* 抵达：内容渐显。从略淡的状态浮上来，与遮罩抬起方向相对，读起来像一次接续。 */
-@keyframes fns-arrive-fade{from{opacity:0}to{opacity:1}}
-html.fns-arrived .shell{animation:fns-arrive-fade .55s cubic-bezier(.22,1,.36,1) both}
+/* 抵达：内容从下方浮上来。
+   旧版是一条纯 opacity 的 0.55 秒淡入（fns-arrive-fade）——在暗色主题下几乎看不出变化，
+   站主 2026-12-05 的说法是「首次进入首页的动画没了」。所以保留一点透明变化，
+   但主要靠位移与轻微缩放给出「到了」的感觉：12px 上浮 + 0.985→1。
+   起点定在 0.55 而不是 0：从全透明开始，亮色主题上就是先露半秒白底，那正是白闪的来源；
+   0.55 的起点在任何主题下都还是「内容」，只是稍淡。 */
+@keyframes fns-arrive{
+  from{opacity:.55;transform:translateY(12px) scale(.985)}
+  to{opacity:1;transform:translateY(0) scale(1)}
+}
+html.fns-arrived .shell{animation:fns-arrive .62s cubic-bezier(.22,1,.36,1) both}
 
 @media (prefers-reduced-motion:reduce){
   .fns-ink-dot{animation:none}

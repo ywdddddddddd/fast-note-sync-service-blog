@@ -912,6 +912,66 @@ const blogWarpScript = `
   window.setTimeout(function () {
     document.documentElement.classList.remove('fns-arrived');
   }, 700);
+
+  // ── 首次进站：播一遍手写的艺术字 ─────────────────────────────────────────────────────
+  //
+  // 站主 2026-12-05：「首次进入有艺术字的动画啊，就是首页切换到其它页和其它页切回的」
+  // ——那段钢笔手写遮罩不只在首页进出时播，读者第一次打开站点落到首页时也该看到一遍。
+  //
+  // 判定用 PerformanceNavigationTiming：
+  //   nav.type === 'navigate' 且 document.referrer 为空 → 这是一次「进站」，不是站内跳转。
+  // 站内跳转的 referrer 一定是我们自己的域名，两个条件同时成立才是首次进入。
+  //
+  // 只在首页（/blog 或 /blog/）播：从搜索直接点进一篇文章同样不该被 2.4 秒遮罩挡住——
+  // 那正是 2026-12-04 去掉入场遮罩时抱怨的东西。首页是门面，播一遍是「到了」。
+  //
+  // 一次性：sessionStorage 按标签页记住，同一个标签页里再回首页走的是离场转场，不重播。
+  //
+  // The owner, 2026-12-05: "the first visit has the hand-written animation — the one that plays
+  // when the home page goes to another page and back". So the pen overlay also plays once when a
+  // reader first opens the site on the home page. It is keyed on a real entry (type navigate, no
+  // referrer), on the home page only, and once per tab.
+  (function () {
+    if (STILL || view || finished) { return; }
+    if (location.pathname !== '/blog' && location.pathname !== '/blog/') { return; }
+
+    var firstVisit = false;
+    try {
+      var nav = performance.getEntriesByType('navigation')[0];
+      firstVisit = !!nav && nav.type === 'navigate' && !document.referrer;
+    } catch (e) { firstVisit = false; }
+    if (!firstVisit) { return; }
+
+    var KEY_ENTERED = 'fns:ink-entered';
+    try {
+      if (sessionStorage.getItem(KEY_ENTERED)) { return; }
+      sessionStorage.setItem(KEY_ENTERED, '1');
+    } catch (e) {}
+
+    // One pass, then lift. The overlay is opaque, so it must not wait for anything: the images keep
+    // loading underneath, exactly as they do after a click.
+    //
+    // The lift runs on setTimeout, not requestAnimationFrame. rAF is throttled — and in a
+    // backgrounded or unfocused tab, suspended — so a rAF-driven lift can leave an opaque overlay
+    // on screen long after the pass finished (measured: still up at 4.2 s, and the pass had already
+    // looped once). A timer fires on schedule whether or not anything is being painted, and the
+    // kind of tab that gets throttled is exactly the kind a reader leaves open in the background
+    // and comes back to.
+    //
+    // 一遍就走。遮罩不透明，不能等任何东西：图片在底下继续加载，与点击跳转时相同。
+    //
+    // 撤离用 setTimeout 而不是 requestAnimationFrame。rAF 会被节流——在后台或失焦的标签页里甚至暂停——
+    // 于是由 rAF 驱动的撤离可能让一张不透明遮罩在播完之后很久还留在屏幕上
+    // （实测 4.2 秒还在，而且那一遍已经循环过一次）。定时器不管有没有在画都按时触发，
+    // 而会被节流的正是读者丢在后台、过一会儿才回来看的那种标签页。
+    start();
+    startedAt = performance.now ? performance.now() : Date.now();
+    if (render) { render(0); }
+    setHint('LOADING');
+
+    window.setTimeout(function () { setHint('READY'); }, PASS_MS - 220);
+    window.setTimeout(finish, PASS_MS + 60);
+  })();
 })();
 
 `

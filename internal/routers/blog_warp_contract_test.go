@@ -130,14 +130,26 @@ func TestWarpScriptContract(t *testing.T) {
 			t.Errorf("入场轮询回来了（%s）：抵达页会在 2.4 秒后把抵达渐显重播一遍", leftover)
 		}
 	}
-	// start() 只属于 depart()。入口处再调用它，入场遮罩就回来了。
+	// start() 有两个合法调用点：离场（depart）与首次进站（Entry 的首页首访）。
+	// 多了说明有第三处偷偷播；少了说明首次进站那一段被删了。
 	//
-	// start() belongs to depart() alone; called from the entry, the entry overlay is back.
-	if strings.Contains(js, "  } else {\n    start();\n  }") {
-		t.Error("入口处仍在调用 start()：入场遮罩回来了（站主已决定去掉）")
+	// start() has exactly two legal call sites: departure (depart) and the first visit of the home
+	// page (Entry). More means a third place plays it; fewer means the first-visit pass is gone.
+	if n := strings.Count(js, "\n    start();\n"); n != 2 {
+		t.Errorf("start() 应在 depart() 与首次进站各调用一次（共 2 次），实际 %d 次", n)
 	}
-	if n := strings.Count(js, "\n    start();\n"); n != 1 {
-		t.Errorf("start() 应只在 depart() 里调用一次，实际 %d 次", n)
+	// 首次进站那一段必须按「真实进站」判定，而不是只看路径：
+	// 从搜索点进文章、站内跳转都不该被 2.4 秒遮罩挡住。
+	//
+	// The first-visit block must key on a real entry, not just the path.
+	for _, want := range []string{
+		"nav.type === 'navigate' && !document.referrer",
+		"location.pathname !== '/blog' && location.pathname !== '/blog/'",
+		"fns:ink-entered",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("首次进站的判定缺少 %q（会把站内跳转或文章直达也挡上遮罩）", want)
+		}
 	}
 	// 旧的「不要播放」标记已经没有读者，不得再写。
 	//
