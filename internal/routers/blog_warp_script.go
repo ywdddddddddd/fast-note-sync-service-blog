@@ -969,8 +969,54 @@ const blogWarpScript = `
     if (render) { render(0); }
     setHint('LOADING');
 
-    window.setTimeout(function () { setHint('READY'); }, PASS_MS - 220);
-    window.setTimeout(finish, PASS_MS + 60);
+    // Leave as soon as the page can be shown, but never before a short readable pass and never
+    // after the full one.
+    //
+    // Why not just the fixed pass: the pass is 2.4 s, but this page is usually interactive in a few
+    // hundred milliseconds. Making every first visitor sit through the full flourish is exactly the
+    // "first visit is slow" the owner reported on 2026-12-05 — on a fast link the pen was still
+    // writing long after everything had arrived.
+    //
+    // Three bounds, and each one earns its place:
+    //   MIN_MS   a floor, so the flourish is never a flicker on a fast link;
+    //   ready    the page's own load event — what the reader is actually waiting for;
+    //   PASS_MS  a ceiling, so a page with one slow image does not hold the overlay hostage.
+    //
+    // 页面能显示就走，但不短于一段能看清的书写、也不长于完整一遍。
+    //
+    // 为什么不是固定那一遍：一遍是 2.4 秒，而这一页通常几百毫秒就能用。让每个首访读者坐等整段花体，
+    // 正是站主 2026-12-05 报的「首次进入很慢」——快链路上所有东西早就到齐了，笔还在写。
+    //
+    // 三个边界，各有各的用处：
+    //   MIN_MS   下限，快链路上不让这一遍变成一闪；
+    //   ready    页面自己的 load 事件——读者真正在等的东西；
+    //   PASS_MS  上限，一张慢图不该把遮罩扣作人质。
+    var MIN_MS = 900;
+    var left = false;
+    function lift() {
+      if (left || finished) { return; }
+      left = true;
+      setHint('READY');
+      window.setTimeout(finish, 180);
+    }
+
+    // The ceiling, on a timer rather than rAF: rAF is throttled or suspended in a background tab,
+    // and a suspended lift leaves an opaque overlay on screen indefinitely.
+    // 上限用定时器而不是 rAF：rAF 在后台标签页会被节流甚至暂停，暂停的撤离会让不透明遮罩无限期留在屏幕上。
+    window.setTimeout(lift, PASS_MS);
+
+    var ready = document.readyState === 'complete';
+    function maybeLift() {
+      if (!ready) { return; }
+      if (elapsedNow() >= MIN_MS) { lift(); return; }
+      window.setTimeout(maybeLift, MIN_MS - elapsedNow() + 20);
+    }
+    if (ready) {
+      maybeLift();
+    } else {
+      window.addEventListener('load', function () { ready = true; maybeLift(); }, { once: true });
+    }
+    window.setTimeout(function () { setHint('READY'); }, PASS_MS - 240);
   })();
 })();
 
