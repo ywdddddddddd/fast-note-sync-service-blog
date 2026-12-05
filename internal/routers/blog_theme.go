@@ -75,6 +75,13 @@ const blogCSS = `
    使读者的选择压过操作系统，而这正是那个控件的意义：机器在暗色模式、但想读亮色页面的人，
    必须能表达这件事。 */
 html.dark{
+  /* color-scheme tells the browser to draw its own furniture dark: the scrollbar, the caret, the
+     date picker, a focused select. Without it a dark page keeps a light scrollbar, which on this
+     design is a bright bar down the right edge of a night-coloured page.
+     移到 html.dark 而不是写在 body 上：滚动条属于视口，读的是根元素的 color-scheme。
+     The form controls inside the question panel and the friends form are the same renderer
+     controls, so they follow this too — checked in §8.12. */
+  color-scheme:dark;
   --background:#1a1a1a;--foreground:#ededed;--card:#222220;
   --muted:#2a2a28;--muted-foreground:#a1a1a1;--border:#ffffff1f;
   --primary:#ededed;--primary-foreground:#1a1a1a;--accent:#2a2a28;
@@ -84,6 +91,10 @@ html.dark{
   --shadow-md:0 1px 3px 0px #0000004d,0 2px 4px -1px #0000004d;
 }
 html.light{
+  /* The explicit light class needs the declaration too: a reader whose system is dark chooses
+     light mode, and without this the scrollbar would stay dark on a light page.
+     显式的亮色类也要这一行：系统是暗色、读者手动选了亮色的情况下，不写它滚动条会留在暗色。 */
+  color-scheme:light;
   --background:#fff;--foreground:#34322d;--card:#fff;
   --muted:#f3f3f3;--muted-foreground:#858481;--border:#0000001f;
   --primary:#34322d;--primary-foreground:#fff;--accent:#f3f3f3;
@@ -770,6 +781,36 @@ html.wheel-open,html.wheel-open body{overflow:hidden}
 .post-body a[href^="http"]{border-bottom:1px solid var(--border)}
 .post-body a[href^="http"]:hover{border-bottom-color:var(--c3)}
 
+/* ── 触控热区 ≥ 44px ───────────────────────────────
+   手指的目标不是眼睛看到的那块像素。实测这些控件的盒子只有 21–32 px 高：
+   页脚链接 21 px、关于卡的「更多」23 px、顶栏链接约 28 px、主题键 32 px。
+   44 px 是 Apple 与 WCAG 2.5.5 共同的下界。
+
+   只扩大命中区，不改布局：伪元素从盒子里向外撑出一圈，inset 按「差到 44px」算，
+   上下各补一半。伪元素是透明的、不占布局，所以视觉零变化。
+   三个前提逐条查过（§8.12.2）：
+     1. 祖先没有 overflow:hidden —— 顶栏的 .topbar / .topbar-inner 都没有，页脚也没有；
+     2. 相邻项不重叠 —— 顶栏项之间 gap .15rem + 内边距，外扩 8 px 后仍不接触；
+        换行的页脚链接上下留了 0.35rem 行距，外扩后最高处相接而不交叉；
+     3. 不吞掉别的控件 —— 每个 ::after 只挂在自身链接上，z-index 不提升，
+        因此顶栏主题键、下拉触发器的命中区不受影响。 */
+.topnav a,.topnav-feed,.dd-sum,.theme-btn,.footer a,.sec-more,.pill,.brand-mark{
+  position:relative;
+}
+.topnav a::after,.topnav-feed::after,.dd-sum::after,.theme-btn::after,
+.footer a::after,.sec-more::after,.pill::after,.brand-mark::after{
+  content:"";position:absolute;
+  /* 上下各撑到 44px：这些控件都比 44 矮，用同一个公式即可；
+     横向再向外扩 6px，让窄的文字链接不只是竖向变大。 */
+  left:-6px;right:-6px;top:50%;height:44px;transform:translateY(-50%);
+}
+/* 主题键在顶栏右端，向右扩 6 px 会碰到视口边缘；下拉触发器紧挨着它，向左扩会压到「博客」二字。
+   两处各收一侧，44 px 的高度不变。 */
+.theme-btn::after{right:0}
+.dd-sum::after{left:0}
+/* 品牌区是 34px 的方块，本身就是返回首页的入口；扩到 44 就够，不再横向扩。 */
+.brand-mark::after{left:0;right:0}
+
 /* ── 页脚 ─────────────────────────────────────────────────────────── */
 .footer{
   border-top:1px solid var(--border);background:color-mix(in srgb,var(--muted) 35%,transparent);
@@ -982,6 +1023,19 @@ svg:not(.graph-svg) .g-node:hover text{opacity:1}
        而滑块永远只有一块。 */
     --slot:0;
     --slot-w:38px;
+    /* 下滚让位：往下读文章时它退到屏幕外，手指往上带或回到顶部时再出来。
+       过渡只覆盖 translateY，left:50% 的 translateX 必须原样带上，
+       否则一移动就会横向跳到屏幕左边缘。 */
+    transition:transform .32s cubic-bezier(.22,1,.36,1),opacity .24s ease;
+  }
+  /* 隐藏态只由 blogDockJS 按滚动方向切换，没有任何定时器。
+     pointer-events:none 一并去掉：藏起来的控件不该还能被点中。 */
+  .dock.is-away{
+    transform:translateX(-50%) translateY(calc(100% + 1.6rem));
+    opacity:0;pointer-events:none;
+  }
+  @media (prefers-reduced-motion:reduce){
+    .dock.is-away{transition:opacity .12s linear}
   }
   .dock-thumb{
     position:absolute;top:5px;left:5px;
@@ -1535,6 +1589,21 @@ mjx-container[display="true"]{margin:.9rem 0}
 .ask-fab:hover{transform:translateY(-2px);background:var(--card);
   box-shadow:0 14px 40px rgba(0,0,0,.16)}
 .ask-fab:active{transform:translateY(0) scale(.97)}
+/* 与底部胶囊同一套让位规则（见 blogDockJS）：下滚退场，上滚或接近顶部回来。
+   这里不用剧场的 translateY(140%) —— 它在屏幕上没有底边可退，用同方向的位移加淡出即可。
+   已有的 hover/active 也用 transform，所以隐藏态必须比它们更靠后声明。 */
+.ask-fab.is-away{
+  transform:translateY(calc(100% + 1.4rem));
+  opacity:0;pointer-events:none;
+  transition:transform .3s cubic-bezier(.22,1,.36,1),opacity .2s ease;
+}
+/* 图谱入口与问答入口同一角、同一让位规则。两者都是压在正文上的浮钮，
+   一个退一个不退会读成「还卡着一个东西没走」。 */
+.graph-fab.is-away{
+  transform:translateY(calc(100% + 1.4rem));
+  opacity:0;pointer-events:none;
+  transition:transform .3s cubic-bezier(.22,1,.36,1),opacity .2s ease;
+}
 .ask-fab-ico{display:inline-flex;width:1.15rem;height:1.15rem;color:var(--primary)}
 .ask-fab-ico svg{width:100%;height:100%}
 #ask-root.ask-on .ask-fab{opacity:0;pointer-events:none;transform:scale(.9) translateY(6px)}
@@ -4270,11 +4339,26 @@ body.is-post .rail.is-spring,.graph-panel.is-spring{transition:none!important}
    叠了 3px，且环的 z-index 62 压在入口的 41 之上，于是那个入口的上沿被一条白边盖住。
    抬到 6rem 之后两者留出 27px 的空隙。
    注意：861px 以上这个环已被 .read-bar 取代而隐藏，它现在只服务移动端。 */
+/* 阅读进度环（兼回顶）。
+   它必须一直在：显示条件本来就是「往下读到 240px 之后」，若跟着滚动让位就永远不出现。
+   位置与其它浮钮对齐（站主 2026-12-05）：
+     - 水平：贴右边缘 right:1rem，与问答/图谱两颗浮钮同一列，而不是与居中的胶囊同轴——
+       同轴会让两枚圆上下叠在一起，既挡正文又分不清点的是哪一个；
+     - 垂直：底边落在胶囊顶边上方 .6rem（胶囊底部留白 1.05rem + 行高 50px），
+       所以它永远在胶囊上方，胶囊展开到 202px 宽时也只到 x≈296，右边这颗从 x≈326 起，互不接触；
+     - 材质：与 .ask-fab / .graph-fab 同一套（88% 卡面、12px 磨砂、同一个投影半径），
+       48px 的圆比 42px 更好点中。
+   桌面（>860px）没有进度环：回顶由顶栏站名承担，见下方媒体查询。 */
 .read-prog{
-  position:fixed;right:1.15rem;bottom:6rem;z-index:62;
-  width:42px;height:42px;border-radius:50%;border:1px solid var(--border);
-  background:color-mix(in srgb,var(--card) 86%,transparent);
-  -webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);
+  --rp-size:48px;
+  --dock-gap:0.6rem;
+  position:fixed;right:1rem;z-index:62;
+  bottom:calc(1.05rem + env(safe-area-inset-bottom,0px) + 50px + var(--dock-gap));
+  width:var(--rp-size);height:var(--rp-size);border-radius:50%;
+  border:1px solid var(--border);
+  background:color-mix(in srgb,var(--card) 88%,transparent);
+  -webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+  box-shadow:0 6px 24px rgba(0,0,0,.10),inset 0 1px 0 rgba(255,255,255,.45);
   display:flex;align-items:center;justify-content:center;cursor:pointer;
   color:var(--foreground);opacity:0;transform:translateY(8px);pointer-events:none;
   transition:opacity .25s ease,transform .25s ease;
@@ -4284,7 +4368,7 @@ body.is-post .rail.is-spring,.graph-panel.is-spring{transition:none!important}
 .read-prog circle{fill:none;stroke-width:2.5}
 .read-prog .rp-track{stroke:color-mix(in srgb,var(--border) 85%,transparent)}
 .read-prog .rp-bar{stroke:var(--foreground);stroke-linecap:round;transition:stroke-dashoffset .08s linear}
-.read-prog .rp-ico{position:relative;z-index:1;width:13px;height:13px}
+.read-prog .rp-ico{position:relative;z-index:1;width:15px;height:15px}
 /* 桌面不再有进度球：回顶改由顶栏站名承担（见 theme 脚本）。
    这条必须排在上面的 .read-prog 规则之后——同权重下后写的才生效，
    写在前面会被 .read-prog 自己的 display:flex 覆盖回去。 */

@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
+	"github.com/haierkeys/fast-note-sync-service/internal/dto"
 	"github.com/haierkeys/fast-note-sync-service/internal/service"
 )
 
@@ -85,6 +86,25 @@ func serveBlogList(c *gin.Context, appContainer *app.App, shareSvc service.Share
 	}
 	desc := fmt.Sprintf("%s — %d 篇笔记。", list.Kicker, list.Total)
 
+	// The page-note entries (关于 / 资料 …) in the top bar. The archive page has always shown them
+	// and the list pages did not, so the same bar carried different links depending on which of the
+	// two you were on — the reader had to go back to the card page to reach 关于.
+	//
+	// GetBlogNav rather than GetBlogHome: this needs the folder tree shaped for pages plus the page
+	// links, not the graph layout, the heat map or the tag cloud. It reads the same cached source
+	// list (batch 1), so the extra call is a map copy, not another pass over the notes.
+	//
+	// 顶栏里的页面笔记入口（关于 / 资料 …）。归档页一直有，列表页没有，于是同一条顶栏在不同页面上
+	// 带着不同的链接——读者想进「关于」得先回名片页。
+	//
+	// 用 GetBlogNav 而不是 GetBlogHome：这里要的是给页面用的目录树与页面链接，
+	// 不是图谱布局、热力图或标签云。它读同一份缓存好的来源清单（批次 1），多这一次调用是一次映射拷贝，
+	// 而不是又扫一遍笔记。
+	pages, nav := []dto.BlogNavPageDTO(nil), []dto.BlogNavNode(nil)
+	if n, nerr := shareSvc.GetBlogNav(c.Request.Context(), uid); nerr == nil && n != nil {
+		pages = n.Pages
+	}
+
 	var buf bytes.Buffer
 	if err := blogListTmpl.Execute(&buf, blogListView{
 		blogChrome: blogChrome{
@@ -101,10 +121,10 @@ func serveBlogList(c *gin.Context, appContainer *app.App, shareSvc service.Share
 			// articles this page lists, so subscribing here subscribes to the section.
 			FeedURL:     blogFeedURL(base, section),
 			CSS:         template.CSS(blogCSSServed()),
-			Pages:       nil,
+			Pages:       pages,
 			HasShelf:    shelfHasBooks(),
 			Sections:    list.Sections,
-			Nav:         nil,
+			Nav:         nav,
 			TintJS:      template.JS(blogTintJS()),
 			WarpJS:      "", // 已改由 head 的 inkjs 注入；字段留下只为不惊动五个 view 结构体。
 		},

@@ -7,6 +7,88 @@ package routers
 // 名片页的两个脚本放在这里而不是模板里，是为了让标记保持可读：
 // 单是胶囊接线就有一百行状态机，内联它会把页面模板推到 HTML 无法扫读的长度。
 
+// blogDockAwayJS is the scroll-away rule shared by both capsule variants.
+//
+// The row sits over the lines a phone reader is reading. On the way down it gets out of the way;
+// on the way up, or near the top, it comes back. Pure state, no timer: the hidden state changes
+// only through the three cases below, which is what keeps it from "popping back after a moment".
+// Both callers append it, so the list/archive capsule and the card capsule cannot drift apart.
+//
+// blogDockAwayJS 是两种胶囊共用的一条滚动让位规则。
+//
+// 手机屏幕上这排键压着的正是读者在读的那几行。往下读时它退场，往上带或靠近顶部时回来。
+// 纯状态、没有定时器：隐藏态只由下面三种情况之一改变，这才使它不会「过一会儿自己弹回来」。
+// 两种胶囊都附加它，列表页/归档页与名片页因此不会各走一套。
+const blogDockAwayJS = `
+  (function () {
+    var lastY = window.scrollY || window.pageYOffset || 0;
+    var away = false;
+    function hide(on) {
+      if (on === away) { return; }
+      away = on;
+      dock.classList.toggle('is-away', on);
+      // Every floating control in the bottom corner(s) goes with the row. The graph and question
+      // keys sit over the same lines; one leaving while the other stays reads as a stuck control.
+      //
+      // 底部角落里的每个浮钮都跟着这一排走。图谱与问答压在同样的那几行上，
+      // 一个退场另一个留着，读起来像一个卡住的控件。
+      var floats = document.querySelectorAll('.ask-fab, .graph-fab');
+      for (var i = 0; i < floats.length; i++) { floats[i].classList.toggle('is-away', on); }
+    }
+    function onScroll() {
+      // iOS 的橡皮筋会把 scrollY 拉成负数：按 0 处理，否则顶部附近会被当成「在上滚」。
+      // iOS rubber-banding makes scrollY negative; clamp it or the top of the page reads as
+      // "scrolling up".
+      var y = Math.max(0, window.scrollY || window.pageYOffset || 0);
+      if (dock.classList.contains('is-open') || y < 80) {
+        hide(false);              // 抽屉打开、或靠近顶部：一定出现
+      } else if (y > lastY + 6 && y > 160) {
+        hide(true);               // 明确在下滚，且已离开首屏
+      } else if (y < lastY - 6) {
+        hide(false);              // 明确在上滚
+      }
+      lastY = y;
+    }
+    // passive 是硬要求：这个监听从不阻止默认行为，但浏览器不知道；
+    // 非 passive 的滚动监听会让移动端滚动卡顿（Chrome 会警告 non-passive listener）。
+    window.addEventListener('scroll', onScroll, { passive: true });
+    document.addEventListener('fns:panel-open', onScroll);
+
+    // 打开的那一刻必须回来。只靠 scroll 事件不够：胶囊在收起态是 pointer-events:none，
+    // 读者碰不到它；而一旦它被打开（键盘、脚本、或以别的方式），再等一次滚动才显示
+    // 会留下「点了却什么都没发生」的一段空窗。
+    // 用 MutationObserver 盯 is-open 而不是在 setOpen 里回调：四个模板各有一份打开逻辑
+    // （列表/归档、名片页、文章页、页面笔记），逐个改等于给同一条规则留四个漏点。
+    //
+    // Coming back on open cannot wait for a scroll event: the collapsed capsule is
+    // pointer-events:none, and whatever opens it (keyboard, script) must see it appear at once.
+    // Watching the class rather than hooking setOpen covers all four templates at once.
+    try {
+      new MutationObserver(function () {
+        if (dock.classList.contains('is-open')) { hide(false); }
+      }).observe(dock, { attributes: true, attributeFilter: ['class'] });
+    } catch (e) {}
+
+    // 藏起来之后怎么再拿到它：在屏幕底部那一条上碰一下。
+    // 上下滚都能叫回，但读者在文章深处往往既不想滚、也不想找——一条贴着屏幕底边的
+    // 窄带（含胶囊自己原来的位置）是最省事的召回动作，而且它不影响正文的点击：
+    // 只认「这一下从底部 96px 内开始、且没落在任何链接/按钮/浮钮上」的触摸。
+    //
+    // Getting the row back once it is away: touch the strip along the bottom edge. A reader deep
+    // in an article often does not want to scroll or hunt; a narrow band along the bottom
+    // (including where the capsule itself used to sit) is the cheapest recall, and it does not
+    // steal body clicks: it only counts a touch that starts within 96px of the bottom edge and
+    // lands on no link, button or floating control.
+    document.addEventListener('pointerdown', function (ev) {
+      if (!away) { return; }
+      if (ev.clientY < window.innerHeight - 96) { return; }
+      var t = ev.target;
+      if (t && t.closest && t.closest('a,button,.ask-fab,.graph-fab,.read-prog')) { return; }
+      hide(false);
+    }, { passive: true });
+  })();
+`
+
 // blogNavDockJS is the capsule used on the list and archive pages.
 //
 // Those pages have no sheets to open — the folder tree, the recommendations and the heat map all
@@ -102,7 +184,7 @@ func blogNavDockJS() string {
       img.addEventListener('error', done);
     }
   });
-})();`
+` + blogDockAwayJS + `})();`
 }
 
 // blogDockJS wires the three-key capsule on the card page.
@@ -285,7 +367,7 @@ func blogDockJS() string {
   Array.prototype.forEach.call(sheet, function (a) {
     a.addEventListener('click', function () { close(); });
   });
-})();`
+` + blogDockAwayJS + `})();`
 }
 
 // blogTintJS paints each card's hover tint from its own cover.

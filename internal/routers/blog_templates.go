@@ -43,6 +43,16 @@ var blogAssetFuncs = template.FuncMap{
 	// 主题脚本做成模板函数而不是每个 view 的字段：四个文件里有六个独立 <head>，
 	// 加字段意味着改六个 view 结构体——而其中任何一个都可能被漏掉，
 	// 那一页就会在读者选了暗色之后依然停在亮色。
+	// dockaway is the scroll-away rule for the reading pages' capsule. It is a template function
+	// because those two templates carry their capsule script inline (the article page's row has a
+	// different set of keys from the page-note one), and an inline script cannot call a Go constant.
+	// The list/archive and card capsules get the same text from blogDockAwayJS, so all four
+	// variants share one rule instead of drifting.
+	//
+	// dockaway 是阅读页胶囊的滚动让位规则。做成模板函数，是因为那两个模板把胶囊脚本内联在自己身上
+	// （文章页那一排键与页面笔记的不同），而内联脚本调不到 Go 常量。
+	// 列表/归档页与名片页的胶囊从 blogDockAwayJS 拿到同一段文本，四种胶囊因此共用一条规则而不会各走一套。
+	"dockaway": func() template.JS { return template.JS(blogDockAwayJS) },
 	"themejs": func() template.JS {
 		// Both halves travel together: the loader exists only to drive the three-state button that
 		// the first half owns. Splitting them would put a 164 KB downloader on pages that never
@@ -902,6 +912,7 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
     b.addEventListener('click', function () { setOpen(false); });
   });
 })();
+{{dockaway}}
     var tabToc = document.getElementById('dock-toc');
     var scrim = document.getElementById('fns-scrim');
     if (!dock || !tabToc || !scrim) return;
@@ -1650,6 +1661,7 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
     b.addEventListener('click', function () { setOpen(false); });
   });
 })();
+{{dockaway}}
     var SLIDE = 300;
     // 跨页进来时让胶囊自己重组一次：读者因此知道这一条的顺序与上一页不同。
     // 只在站内导航时播；首屏进入网站不播，那会显得页面一直在加载。
