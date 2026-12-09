@@ -64,6 +64,16 @@ const blogCSS = `
      focused node; kept as its own token so it can be tuned without touching the
      warm-grey palette. */
   --graph-accent:#4b7a43;
+  /* 栏目色板：全站唯一一份。
+     六个顶层栏目各一种色，其余一种中性色。图谱页、错题本、栏目药丸都读这里 ——
+     同一个栏目在站点各处必须是同一种颜色，否则读者得记住两套图例。
+
+     这三个值组（浅色 / 显式深色 / 跟随系统）与下面的 --background 等令牌同轨，
+     顺序也一致：:root 是浅色，html.dark 与 html.light 把选择钉死，
+     @media 里的 html:not(.light) 负责「读者从没点过主题键」的绝大多数人。
+     只写 html.dark 的组件级覆盖对那批读者永远不生效，这是本文件最容易复发的 bug。 */
+  --gsec-0:#5f8f8b;--gsec-1:#6f9b5e;--gsec-2:#b07a4e;
+  --gsec-3:#5c7ba0;--gsec-4:#8f6b8e;--gsec-5:#b8913c;--gsec-other:#9a9a9a;
 }
 /* Manual theme override.
    The system state adds neither class — the media query below decides. Dark and light pin the
@@ -87,6 +97,9 @@ html.dark{
   --primary:#ededed;--primary-foreground:#1a1a1a;--accent:#2a2a28;
   --sidebar:#1e1e1c;--dot:#333;
   --graph-accent:#7aa870;
+  /* 栏目色板，夜间同色相提亮：深墨底上必须彼此可分，这一条比「好看」重要。 */
+  --gsec-0:#7fb3ae;--gsec-1:#8fbd7e;--gsec-2:#d09a6e;
+  --gsec-3:#7c9bc0;--gsec-4:#b08bae;--gsec-5:#d8b15c;--gsec-other:#8c8c8c;
   --shadow-sm:0 1px 3px 0px #0000004d,0 1px 2px -1px #0000004d;
   --shadow-md:0 1px 3px 0px #0000004d,0 2px 4px -1px #0000004d;
 }
@@ -100,6 +113,9 @@ html.light{
   --primary:#34322d;--primary-foreground:#fff;--accent:#f3f3f3;
   --sidebar:#fbfbfb;--dot:#d1d1d1;
   --graph-accent:#4b7a43;
+  /* 显式亮色也要写：系统是暗色、读者手动选了亮色时，不写这一组会拿到暗色值。 */
+  --gsec-0:#5f8f8b;--gsec-1:#6f9b5e;--gsec-2:#b07a4e;
+  --gsec-3:#5c7ba0;--gsec-4:#8f6b8e;--gsec-5:#b8913c;--gsec-other:#9a9a9a;
 }
 @media (prefers-color-scheme:dark){
   html:not(.light){
@@ -110,6 +126,9 @@ html.light{
     /* Knowledge-graph accent, lifted for contrast against #1a1a1a: the reference
        component's #4b7a43 is too dark to read on a dark background. */
     --graph-accent:#7aa870;
+    /* 跟随系统的暗色：绝大多数读者从不点主题键，根元素上没有任何类，只走这一条轨道。 */
+    --gsec-0:#7fb3ae;--gsec-1:#8fbd7e;--gsec-2:#d09a6e;
+    --gsec-3:#7c9bc0;--gsec-4:#b08bae;--gsec-5:#d8b15c;--gsec-other:#8c8c8c;
     --shadow-sm:0 1px 3px 0px #0000004d,0 1px 2px -1px #0000004d;
     --shadow-md:0 1px 3px 0px #0000004d,0 2px 4px -1px #0000004d;
   }
@@ -134,7 +153,7 @@ body{
   -webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;
 }
 a{color:inherit;text-decoration:none;transition:color .18s ease,opacity .18s ease}
-img{max-width:100%;height:auto;border-radius:.5rem}
+img{max-width:100%;height:auto;border-radius:.6rem}
 :focus-visible{outline:2px solid var(--primary);outline-offset:2px;border-radius:3px}
 
 /* ── 点阵背景（沿用登录页的 dot grid，20px 间距）─────────────────────────
@@ -995,13 +1014,13 @@ html.wheel-open,html.wheel-open body{overflow:hidden}
   position:fixed;inset:0;z-index:230;
   display:flex;align-items:center;justify-content:center;
   padding:2vh 3vw;
-  background:color-mix(in srgb,#141310 62%,transparent);
+  background:color-mix(in srgb,var(--foreground) 38%,transparent);
   -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);
 }
 .table-full-layer[hidden]{display:none}
 .table-full-panel{
   display:flex;flex-direction:column;
-  width:94vw;height:88dvh;max-height:88vh;
+  width:94vw;height:88dvh;max-height:88dvh;
   border:1px solid var(--border);border-radius:1rem;
   background:var(--card);box-shadow:0 24px 64px #00000040;
   overflow:hidden;
@@ -1084,11 +1103,13 @@ html.table-full-open{overflow:hidden}
         换行的页脚链接上下留了 0.35rem 行距，外扩后最高处相接而不交叉；
      3. 不吞掉别的控件 —— 每个 ::after 只挂在自身链接上，z-index 不提升，
         因此顶栏主题键、下拉触发器的命中区不受影响。 */
-.topnav a,.topnav-feed,.dd-sum,.theme-btn,.footer a,.sec-more,.pill,.brand-mark{
+.topnav a,.topnav-feed,.dd-sum,.theme-btn,.footer a,.sec-more,.pill,.brand-mark,
+.nav-search-btn{
   position:relative;
 }
 .topnav a::after,.topnav-feed::after,.dd-sum::after,.theme-btn::after,
-.footer a::after,.sec-more::after,.pill::after,.brand-mark::after{
+.footer a::after,.sec-more::after,.pill::after,.brand-mark::after,
+.nav-search-btn::after{
   content:"";position:absolute;
   /* 上下各撑到 44px：这些控件都比 44 矮，用同一个公式即可；
      横向再向外扩 6px，让窄的文字链接不只是竖向变大。 */
@@ -1969,7 +1990,10 @@ html.ask-inline .ask-fab{display:none}
   box-shadow:0 0 0 0 color-mix(in srgb,var(--primary) 55%,transparent);animation:ask-pulse 2.4s ease-out infinite}
 @keyframes ask-pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--primary) 50%,transparent)}
   70%{box-shadow:0 0 0 .55rem transparent}100%{box-shadow:0 0 0 0 transparent}}
-.ask-close{margin-left:auto;display:inline-flex;width:1.9rem;height:1.9rem;align-items:center;justify-content:center;
+/* position:relative 是给「新对话」那个 ::after 热区让路的：
+   它的热区向右扩 7px，而两枚按钮之间只有 .2rem，重叠的那几像素必须归关闭钮。
+   两个都是定位元素时，DOM 中靠后的关闭钮画在上面，命中区也就归它。 */
+.ask-close{position:relative;margin-left:auto;display:inline-flex;width:1.9rem;height:1.9rem;align-items:center;justify-content:center;
   border:0;border-radius:.55rem;background:transparent;color:var(--muted-foreground);cursor:pointer;
   transition:background .18s ease,color .18s ease}
 .ask-close:hover{background:var(--accent);color:var(--foreground)}
@@ -2297,7 +2321,8 @@ html.ask-inline .ask-fab{display:none}
 @media (prefers-reduced-motion:reduce){
   .graph-fab,.graph-panel,.graph-backdrop,
   .ask-fab,.ask-panel,.ask-backdrop,.ask-msg,.ask-chip,.ask-src-list,.ask-src-list a,
-  .ask-src-list li,.ask-src-toggle,.ask-step,.ask-cite,.ask-cite-card,.ask-send,.ask-blk{
+  .ask-src-list li,.ask-src-toggle,.ask-step,.ask-cite,.ask-cite-card,.ask-send,.ask-blk,
+  .ask-new{
     transition:none;animation:none}
   .ask-answer:empty::after{animation:none}
   .ask-dot{animation:none}
@@ -2338,10 +2363,13 @@ html.ask-inline .ask-fab{display:none}
    桌面给一个轻量图标加 ⌘K 提示；窄屏只留图标，热区 44px。 */
 .nav-search-btn{
   display:inline-flex;align-items:center;gap:.4rem;
-  margin:0 0 0 .15rem;padding:.34rem .5rem;
-  border:1px solid transparent;border-radius:.55rem;
+  /* 32px 高、8px 圆角、.8125rem 字号：与相邻的 .theme-btn（32px / 8px）和
+     .topnav a（.8125rem）严丝合缝。原来是 28px / 8.8px / 12px，
+     顶栏右侧因此出现「搜索 28 / 主题 32 / 汉堡 36」三级阶梯。 */
+  margin:0 0 0 .15rem;padding:.34rem .55rem;min-height:32px;
+  border:1px solid transparent;border-radius:8px;
   background:transparent;color:var(--muted-foreground);cursor:pointer;
-  font-family:inherit;font-size:.75rem;line-height:1;
+  font-family:inherit;font-size:.8125rem;line-height:1;
   -webkit-appearance:none;appearance:none;
   transition:color .16s ease,background-color .16s ease,border-color .16s ease;
 }
@@ -4001,6 +4029,13 @@ a.hero-avatar:focus-visible{outline:2px solid var(--foreground);outline-offset:3
    .52 保留了提亮带来的细节，又不越过那条线。 */
 html.dark .post-card .cover{opacity:.52}
 html.dark .post-card:hover .cover{opacity:.62}
+/* 同一档必须再写一遍「跟随系统」：读者不点主题键时 <html> 上没有 dark 类，
+   只写 html.dark 的话，这批人看到的仍是亮色版的 .60 —— 正是上面注释判定为
+   越过那条线的那一档。 */
+@media (prefers-color-scheme:dark){
+  html:not(.light) .post-card .cover{opacity:.52}
+  html:not(.light) .post-card:hover .cover{opacity:.62}
+}
 /* Cover loading spinner.
    A cover can be a few hundred KB over a slow link, and until it lands the card shows a tinted
    rectangle with nothing in it — which reads as "this card has no cover" rather than "wait".
@@ -4083,12 +4118,20 @@ html.dark .post-card:hover .cover{opacity:.62}
   border:1px solid color-mix(in srgb,var(--primary) 22%,transparent);
   background:color-mix(in srgb,var(--primary) 7%,transparent);
   color:color-mix(in srgb,var(--primary) 78%,var(--muted-foreground));
-  font-size:.6875rem;font-weight:600;letter-spacing:.06em;line-height:1.6;
+  font-size:.6875rem;font-weight:600;letter-spacing:.08em;line-height:1.6;
   pointer-events:none;
 }
 html.dark .card-pin{
   border-color:color-mix(in srgb,var(--primary) 26%,transparent);
   background:color-mix(in srgb,var(--primary) 12%,transparent);
+}
+/* 跟随系统的暗色：同一枚印章，同一条第三轨。少了它，夜间读者看到的是一枚
+   22% / 7% 的淡章，与「置顶」这个语义不匹配。 */
+@media (prefers-color-scheme:dark){
+  html:not(.light) .card-pin{
+    border-color:color-mix(in srgb,var(--primary) 26%,transparent);
+    background:color-mix(in srgb,var(--primary) 12%,transparent);
+  }
 }
 
 .pager{display:flex;flex-wrap:wrap;justify-content:center;gap:4px;margin:2rem 0 0}
@@ -4568,7 +4611,7 @@ body.is-post .rail.is-spring,.graph-panel.is-spring{transition:none!important}
 }
 @media (max-width:860px){
   .hero-cover{max-width:none;margin-bottom:1.2rem}
-  .hero-img{border-radius:12px}
+  .hero-img{border-radius:16px}
   .hero-blur{border-radius:18px;filter:blur(16px);opacity:.45}
 }
 
@@ -4807,6 +4850,10 @@ body.is-post .rail.is-spring,.graph-panel.is-spring{transition:none!important}
    a long outline readable as "where I have been" rather than a flat list. */
 .toc a.readed{color:var(--muted-foreground);opacity:.6}
 .toc a.readed::before{opacity:.22}
+/* h4 自己带 .92，与 .6 叠乘后是 .552 —— 已读的四级标题淡到几乎看不见。
+   这里给叠加态一个下限，而不是去掉 h4 的 .92：那会让未读的 h4 与 h3 一样重，
+   层级就消失了。 */
+.toc a.readed.toc-h4{opacity:.75}
 
 /* Top bar after scrolling: the glass gains a hairline highlight and a shadow, and the inner row
    loses a little height. Both are the same idea as the reference site's two-state header — the
@@ -4823,6 +4870,10 @@ body.is-post .rail.is-spring,.graph-panel.is-spring{transition:none!important}
   [data-anim]{animation:none}
   .card-sheet{transition:none}
   .post-card,.post-card .cover,.pill{transition:none}
+  /* 收尾总闸。这几处都只有 .16s–.22s 的颜色/透明度过渡，但本仓库的既有标准是
+     连 .15s 的 .pill 都降级；漏掉它们，减少动效的读者会在同一页里遇到两种行为。 */
+  .post-crumbs a,.nav-search-btn,.table-wrap-outer::before,.table-wrap-outer::after,
+  .table-full{transition:none;animation:none}
 }
 
 /* ── 移动端触控热区 ≥ 44×44（放在文件最末尾）────────────────────────────

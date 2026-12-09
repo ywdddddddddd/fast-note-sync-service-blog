@@ -452,28 +452,15 @@ func serveGraphPage(c *gin.Context, appContainer *app.App, cfg *blogRuntimeConfi
 // 而这些规则只在画满屏图谱的地方才需要。这里的一切都以 gs-（graph standalone）为前缀，
 // 因此不可能与已有规则撞名。
 const blogGraphPageCSS = `
-/* ── 栏目调色板 ────────────────────────────────────────────────────────
+/* ── 栏目调色板：只消费，不定义 ─────────────────────────────────────────
    六个顶层栏目各一种色，其余一种中性色。日间是宣纸底上的青瓷/竹绿/赭石/黛蓝/绛紫/琥珀，
    夜间同色相提亮，使它们在深墨底上仍然彼此可分——这一条比「好看」重要：
-   图谱的全部意义就是让人一眼分出栏目。 */
-:root{
-  --gsec-0:#5f8f8b;--gsec-1:#6f9b5e;--gsec-2:#b07a4e;
-  --gsec-3:#5c7ba0;--gsec-4:#8f6b8e;--gsec-5:#b8913c;--gsec-other:#9a9a9a;
-}
-html.dark{
-  --gsec-0:#7fb3ae;--gsec-1:#8fbd7e;--gsec-2:#d09a6e;
-  --gsec-3:#7c9bc0;--gsec-4:#b08bae;--gsec-5:#d8b15c;--gsec-other:#8c8c8c;
-}
-html.light{
-  --gsec-0:#5f8f8b;--gsec-1:#6f9b5e;--gsec-2:#b07a4e;
-  --gsec-3:#5c7ba0;--gsec-4:#8f6b8e;--gsec-5:#b8913c;--gsec-other:#9a9a9a;
-}
-@media (prefers-color-scheme:dark){
-  html:not(.light){
-    --gsec-0:#7fb3ae;--gsec-1:#8fbd7e;--gsec-2:#d09a6e;
-    --gsec-3:#7c9bc0;--gsec-4:#b08bae;--gsec-5:#d8b15c;--gsec-other:#8c8c8c;
-  }
-}
+   图谱的全部意义就是让人一眼分出栏目。
+
+   这一段曾经把同一组颜色又写了一遍（:root / html.dark / html.light / @media 四轨），
+   于是同一份真相有了两个副本：主题里改一处，图谱页仍是旧色，而错题本里还有第三份。
+   现在 --gsec-0..5 与 --gsec-other 只由 blog_theme.go 的三轨定义一次，这里只引用。
+   本文件里再出现任何 --gsec-* 的字面值，都是那次复制又长回来了。 */
 
 /* 舞台。高度用 dvh 而不是 vh：移动端浏览器地址栏收起时 vh 不变，舞台会在底部留一条空白。 */
 .gs-wrap{flex:1;width:100%;max-width:1440px;margin:0 auto;padding:1.4rem var(--layout-pad) 2.5rem;
@@ -484,9 +471,11 @@ html.light{
 .gs-sub b{font-variant-numeric:tabular-nums;color:var(--foreground);font-weight:600}
 
 /* 工具栏：半透明 + 毛玻璃，压在舞台上沿而不是浮在图中间——
-   浮在中间会盖住顶部节点的圆点与标签，这个坑在停靠卡片上已经踩过一次。 */
+   浮在中间会盖住顶部节点的圆点与标签，这个坑在停靠卡片上已经踩过一次。
+   圆角 1.15rem 而不是 999px：栏目多时 flex-wrap 会把这行折成两行，
+   而一个两行高的 999px 盒子两侧会变成半圆。1.15rem 与 .graph-panel 同档。 */
 .gs-bar{position:relative;z-index:2;display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;
-  padding:.45rem .6rem;margin:0 0 .7rem;border:1px solid var(--border);border-radius:999px;
+  padding:.45rem .6rem;margin:0 0 .7rem;border:1px solid var(--border);border-radius:1.15rem;
   background:color-mix(in srgb,var(--card) 82%,transparent);
   backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
   box-shadow:var(--shadow-sm)}
@@ -499,7 +488,10 @@ html.light{
 .gs-pill:hover,.gs-all:hover{background:color-mix(in srgb,var(--foreground) 6%,transparent);color:var(--foreground)}
 .gs-pill[data-on="1"],.gs-all[data-on="1"]{color:var(--foreground);border-color:color-mix(in srgb,var(--foreground) 26%,transparent);
   background:color-mix(in srgb,var(--card) 90%,transparent);box-shadow:var(--shadow-sm)}
-.gs-pill[data-on="0"]{opacity:.45}
+/* 关掉的栏目：透明度 .72 + 虚线边框。
+   曾经是 opacity:.45 —— 带文字的药丸被压到 45%，--muted-foreground 在 #fff 上本来只有 3.74:1，
+   再乘 0.45 约 1.6:1，暗底上几乎看不见。主题只在纯图标上做低透明度，从不这样对待文字。 */
+.gs-pill[data-on="0"]{opacity:.72;border-style:dashed}
 .gs-pill b{font-variant-numeric:tabular-nums;font-weight:600;opacity:.6}
 .gs-pill-dot{width:.5rem;height:.5rem;border-radius:50%;flex:0 0 .5rem;background:var(--gsec-other)}
 .gs-pill-dot[data-gsec="0"]{background:var(--gsec-0)}
@@ -516,9 +508,13 @@ html.light{
 .gs-input{font:inherit;font-size:.8125rem;width:11rem;padding:.5rem .7rem;border-radius:999px;
   border:1px solid var(--border);background:transparent;color:inherit;min-height:2.75rem}
 .gs-input::placeholder{color:var(--muted-foreground)}
+/* 下拉与主题的 .dd-body 同一套语言：12px 圆角、92% 卡片底 + 12px 毛玻璃、令牌阴影。
+   它此前是第二套下拉（不透明底 + 一次性大阴影），同一个控件在站内长出两种材质。 */
 .gs-suggest{position:absolute;top:calc(100% + .35rem);left:0;right:0;z-index:5;
-  display:flex;flex-direction:column;padding:.25rem;border:1px solid var(--border);border-radius:.75rem;
-  background:var(--card);box-shadow:0 18px 44px -12px #00000040;max-height:16rem;overflow:auto}
+  display:flex;flex-direction:column;padding:.25rem;border:1px solid var(--border);border-radius:12px;
+  background:color-mix(in srgb,var(--card) 92%,transparent);
+  backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+  box-shadow:var(--shadow-md);max-height:16rem;overflow:auto}
 .gs-suggest[hidden]{display:none}
 .gs-sug{appearance:none;display:flex;align-items:center;gap:.45rem;font:inherit;font-size:.8125rem;
   text-align:left;padding:.55rem .6rem;border:0;border-radius:.5rem;background:transparent;
@@ -530,7 +526,9 @@ html.light{
 .gs-stage{position:relative;flex:1;min-height:min(72dvh,44rem);
   border:1px solid var(--border);border-radius:1rem;overflow:hidden;
   background:color-mix(in srgb,var(--background) 96%,var(--muted));
-  box-shadow:var(--shadow-md)}
+  /* 与 .graphlayer-panel 同一层阴影。--shadow-md 是给 1px 小卡片的一档，
+     配在 min-height:72dvh 的舞台上几乎不可见。 */
+  box-shadow:0 24px 64px -12px #00000040,0 4px 16px -4px #00000026}
 .gs-stage .graph-svg{display:block;width:100%;height:100%;touch-action:none;user-select:none;-webkit-user-select:none}
 .gs-stage svg:not(.graph-svg){display:block;width:100%;height:auto}
 .gs-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;
@@ -542,13 +540,16 @@ html.light{
 .gs-note{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;
   font-size:.75rem;color:var(--muted-foreground);margin:.6rem .2rem 0;line-height:1.6}
 
-/* 选中卡片。移动端是唯一的出口——轻点只选中，不跳转——因此它必须够大、够近、够明确。 */
-.gs-card{position:fixed;left:50%;bottom:1.1rem;transform:translateX(-50%);
+/* 选中卡片。移动端是唯一的出口——轻点只选中，不跳转——因此它必须够大、够近、够明确。
+   bottom 抬到 4.6rem（与 --fab-stack-2 同档）并让开安全区：本页目前不渲染底部胶囊，
+   但卡片与 .dock 在同一条水平中线上，任何一天有人把胶囊加回来，1.1rem 会让两者完全重叠；
+   而 1.1rem 也不够 iPhone 的 home indicator 高度。 */
+.gs-card{position:fixed;left:50%;bottom:calc(4.6rem + env(safe-area-inset-bottom,0px));transform:translateX(-50%);
   z-index:35;width:min(92vw,26rem);
   display:flex;align-items:center;gap:.7rem;padding:.7rem .8rem;
   border:1px solid var(--border);border-radius:1rem;background:var(--card);
   box-shadow:0 22px 60px -14px #00000059;
-  animation:gs-card-in .26s cubic-bezier(.22,1,.36,1) both}
+  animation:gs-card-in .34s cubic-bezier(.22,1,.36,1) both}
 .gs-card[hidden]{display:none}
 @keyframes gs-card-in{from{opacity:0;translate:0 10px}to{opacity:1;translate:0 0}}
 .gs-card-dot{width:.6rem;height:.6rem;border-radius:50%;flex:0 0 .6rem;background:var(--gsec-other)}
@@ -562,7 +563,8 @@ html.light{
 .gs-card-title{font-size:.875rem;font-weight:600;line-height:1.35;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .gs-card-meta{font-size:.75rem;color:var(--muted-foreground);font-variant-numeric:tabular-nums}
-.gs-card-go,.gs-card-close{appearance:none;font:inherit;border-radius:.7rem;cursor:pointer;
+/* .55rem 与主题的关闭钮同一刻度（.ask-close / .graphlayer-close / .table-full-close）。 */
+.gs-card-go,.gs-card-close{appearance:none;font:inherit;border-radius:.55rem;cursor:pointer;
   display:inline-flex;align-items:center;justify-content:center;min-height:2.75rem}
 .gs-card-go{padding:0 .9rem;font-size:.8125rem;font-weight:600;border:1px solid color-mix(in srgb,var(--foreground) 22%,transparent);
   background:color-mix(in srgb,var(--foreground) 7%,transparent);color:var(--foreground);white-space:nowrap}
@@ -576,10 +578,10 @@ html.light{
   .gs-h1{font-size:1.25rem}
   .gs-input{width:8rem}
   .gs-stage{min-height:min(66dvh,30rem)}
-  .gs-bar{border-radius:.9rem}
 }
 @media (prefers-reduced-motion:reduce){
   .gs-card{animation:none}
+  .gs-pill,.gs-all,.gs-sug,.gs-card-go,.gs-card-close{transition:none;animation:none}
 }
 @media print{.gs-bar,.gs-card,.gs-note{display:none}}
 `

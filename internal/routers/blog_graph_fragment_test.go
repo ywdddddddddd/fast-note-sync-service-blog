@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -461,5 +464,119 @@ func TestGraphPageTopBarMatchesEveryOtherPage(t *testing.T) {
 	pills := html[pillsStart : pillsStart+pillsEnd]
 	if strings.Contains(pills, "卿本自然") {
 		t.Error("the pill row picked up a column with no nodes in the graph")
+	}
+}
+
+// ── theme wiring ─────────────────────────────────────────────────────
+
+// TestGraphPageCSSInheritsTheSectionPalette: the six column colours are defined once, in
+// blog_theme.go's three tracks. This page used to carry a byte-identical second copy — and the
+// wrong-book page a third — which is two truths about one palette: edit the theme and the graph
+// page keeps the old colours, silently, because nothing compares the copies.
+//
+// The check is deliberately two-sided. Absence alone would also pass if the palette vanished
+// altogether, which is the other way this page can lose its colours.
+//
+// TestGraphPageCSSInheritsTheSectionPalette：六个栏目色只定义一次，在 blog_theme.go 的三轨里。
+// 本页曾经带着一份逐字节相同的副本——错题本里还有第三份——那是一个色板的两份真相：
+// 改了主题，图谱页仍然用旧色，而且没有任何提示，因为没有任何东西在比对这两份。
+//
+// 检查刻意做成两面。只查「不存在」的话，色板整个消失也会通过，而那是本页丢失颜色的另一种方式。
+func TestGraphPageCSSInheritsTheSectionPalette(t *testing.T) {
+	tokens := []string{
+		"--gsec-0", "--gsec-1", "--gsec-2", "--gsec-3", "--gsec-4", "--gsec-5",
+		"--gsec-other",
+	}
+	for _, tok := range tokens {
+		if strings.Contains(blogGraphPageCSS, tok+":") {
+			t.Errorf("blogGraphPageCSS declares %s again; the palette belongs to blog_theme.go", tok)
+		}
+		if !strings.Contains(blogGraphPageCSS, "var("+tok) {
+			t.Errorf("blogGraphPageCSS never consumes %s, so the palette is not reaching the page", tok)
+		}
+	}
+}
+
+// TestGraphEngineFollowsThemeChanges pins the fix for this page's worst defect: every colour was
+// resolved once at mount and written into the SVG, so pressing the theme key turned the page dark
+// and left the nodes in the light palette — the dark values of --gsec-* were never used at all.
+//
+// All three signals are required, because the theme can change three ways: the theme script's own
+// broadcast (a button press), the OS flipping day/night under a reader who pressed nothing, and
+// the class on <html> changing by any other route.
+//
+// TestGraphEngineFollowsThemeChanges 钉住本页最严重缺陷的修法：颜色过去只在挂载时解析一次并写进 SVG，
+// 于是按下主题键后页面变暗、节点还停在亮色板里——--gsec-* 的暗色值从未被用上。
+//
+// 三种信号缺一不可，因为主题可以三种方式改变：主题脚本自己的广播（按下按钮）、
+// 读者没按任何东西时操作系统自己日夜切换、以及 <html> 上的 class 被任何其他途径改掉。
+func TestGraphEngineFollowsThemeChanges(t *testing.T) {
+	js := string(graphEngineJS())
+
+	for _, want := range []string{
+		"addEventListener('fns:theme'", // the theme script's own broadcast
+		"prefers-color-scheme: dark",   // the OS flipping under a reader who pressed nothing
+		"MutationObserver",             // the backstop on the <html> class
+		"refreshThemeColors",           // the one function that re-reads and repaints
+		"--gsec-",                      // the column palette is read, not baked in
+		"sectionFill",                  // and handed to the dots as a live reference
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("the graph engine is missing %q", want)
+		}
+	}
+
+	// A colour resolved at mount and never re-read is the defect itself. These are the names the
+	// old code used; their return would be a regression, not a refactor.
+	// 挂载时解析一次、此后再不重读的颜色就是那个缺陷本身。这些是旧代码用的名字；
+	// 它们回来意味着缺陷复发，而不是一次重构。
+	for _, gone := range []string{"COLOR_MAIN", "COLOR_EDGE", "SECTION_COLORS", "SECTION_OTHER"} {
+		if strings.Contains(js, gone) {
+			t.Errorf("the graph engine still carries %q, a colour frozen at mount time", gone)
+		}
+	}
+}
+
+// TestGraphEngineJSSyntax runs the served module through node's parser.
+//
+// The engine is a Go raw string, so neither the compiler nor the template engine ever looks at it
+// as JavaScript: a stray brace compiles the server, renders the page, and leaves a graph that
+// never mounts. node --check is the only thing standing between that and production.
+//
+// TestGraphEngineJSSyntax 让 node 的解析器过一遍实际下发的模块。
+//
+// 引擎是一段 Go 原始字符串，编译器和模板引擎都不把它当 JavaScript 看：一个多余的括号照样能编译、
+// 渲染页面，然后留下一张永远挂载不上的图。node --check 是这件事与生产之间唯一的一道关。
+func TestGraphEngineJSSyntax(t *testing.T) {
+	nodeCheckModule(t, "blogGraphEngineJS", string(graphEngineJS()))
+}
+
+// nodeCheckModule is nodeCheck for an ES module.
+//
+// It exists because node decides module type by file extension: the shared helper writes .js,
+// which node parses as CommonJS, and this script opens with an import — so the same code that
+// passes as a module would be rejected as a script. Teaching the shared helper a second extension
+// would mean editing the wrong-book test file, which belongs to another workstream.
+//
+// nodeCheckModule 是给 ES 模块用的 nodeCheck。
+//
+// 它存在是因为 node 按扩展名判定模块类型：共用助手写 .js，node 按 CommonJS 解析，
+// 而这段脚本以 import 开头——同一段代码作为模块能过，作为脚本会被拒。
+// 让共用助手学会第二种扩展名，意味着改错题本的测试文件，而它属于另一条工作线。
+func nodeCheckModule(t *testing.T, name, src string) {
+	t.Helper()
+	if strings.TrimSpace(src) == "" {
+		t.Fatalf("%s is empty", name)
+	}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skipf("node is not on PATH; skipping the syntax check of %s", name)
+	}
+	file := filepath.Join(t.TempDir(), name+".mjs")
+	if err := os.WriteFile(file, []byte(src), 0o600); err != nil {
+		t.Fatalf("write %s: %v", name, err)
+	}
+	if out, err := exec.Command(node, "--check", file).CombinedOutput(); err != nil {
+		t.Fatalf("%s does not parse: %v\n%s", name, err, out)
 	}
 }

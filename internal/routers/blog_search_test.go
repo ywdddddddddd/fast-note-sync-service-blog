@@ -483,6 +483,166 @@ func TestBlogSearchRoutesTolerateServiceWithoutSearch(t *testing.T) {
 	}
 }
 
+// TestSearchPageInlinesItsOwnStylesheet is the wiring guard for the one page in the site that
+// still had a flash of unstyled content.
+//
+// The failure it pins was a pure wiring mistake with a visible cost: `.search-form`,
+// `.search-chip`, `.search-hit*` and `.search-empty*` are all defined in blogSearchCSS, whose only
+// delivery path was the panel script injecting a <style> element at runtime. So every visit to
+// /blog/search painted one frame of a bare <ul> with blue underlined links before the cards
+// appeared — and with JavaScript off, blocked, or blocked by CSP, that page never got styled at
+// all. blogWrongBook.go and blog_graph_fragment.go already inlined their page CSS with the theme;
+// search was the only one of the three new pages that forgot.
+//
+// The assertion is on the rendered HTML rather than on the Go expression because that is what the
+// reader's browser actually receives: a future refactor may reach the same result another way, and
+// this test should not care how.
+//
+// TestSearchPageInlinesItsOwnStylesheet 是「全站唯一还有 FOUC 的那一页」的接线守卫。
+//
+// 它钉住的失败是一次纯接线错误，代价却看得见：`.search-form`、`.search-chip`、`.search-hit*`
+// 与 `.search-empty*` 全部定义在 blogSearchCSS 里，而它唯一的投递路径是浮窗脚本在运行时注入
+// 一个 <style>。因此每次打开 /blog/search 都先画出一帧裸 <ul> 与蓝色下划线链接，卡片随后才
+// 突然出现——而关掉 JavaScript、脚本被拦或被 CSP 挡住时，那一页永远没有样式。
+// blogWrongBook.go 与 blog_graph_fragment.go 早就把页面 CSS 与主题一起内联了，搜索页是三个
+// 新增页里唯一漏掉的那个。
+//
+// 断言落在渲染出的 HTML 上而不是 Go 表达式上，因为那才是读者浏览器真正收到的东西：
+// 将来若有别的写法能达到同样结果，这条测试不该在意方式。
+func TestSearchPageInlinesItsOwnStylesheet(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	stub := &searchStub{MockShareService: new(mocks.MockShareService)}
+	container := newSearchTestApp(stub)
+
+	r := gin.New()
+	registerBlogSearchRoutes(r, container)
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/blog/search", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+
+	// The rules must be inside the page's own <style>, i.e. present in the first paint. Their
+	// presence anywhere in the body would not be enough: the script's copy arrives later.
+	//
+	// 这些规则必须在页面自己的 <style> 里，也就是首屏就在；只出现在 body 的某处不够——
+	// 脚本那一份是后来才到的。
+	styleAt := strings.Index(body, "<style>")
+	styleEnd := strings.Index(body, "</style>")
+	if styleAt < 0 || styleEnd < styleAt {
+		t.Fatal("the page has no inlined <style> block")
+	}
+	inlined := body[styleAt:styleEnd]
+	for _, sel := range []string{".search-hit-link", ".search-form", ".search-chip", ".search-empty"} {
+		if !strings.Contains(inlined, sel) {
+			t.Errorf("the inlined stylesheet is missing %s; the page will paint one unstyled frame", sel)
+		}
+	}
+
+	// And the script must not be asked for under the process-start token: search.js carries a
+	// hand-bumped one precisely so its year-long immutable cache survives restarts.
+	//
+	// 且脚本不能用进程启动时刻那个令牌请求：search.js 携带手工递增的令牌，正是为了让那一年
+	// 的 immutable 缓存活过重启。
+	if !strings.Contains(body, "/blog/search.js?v="+blogSearchAssetVer) {
+		t.Errorf("the page does not request /blog/search.js?v=%s", blogSearchAssetVer)
+	}
+}
+
+// TestSearchStylesheetKeepsTheThemeSemantics pins the three colour decisions in blogSearchCSS that
+// a later edit is most likely to undo, because each one looks locally reasonable:
+//
+//  1. the scrim is mixed from --foreground, never from black. A black veil at 34% over #1a1a1a is
+//     about #111 — indistinguishable from the page, so a night reader sees the panel floating on
+//     the text with no scrim at all;
+//  2. <mark> is the theme's one warm yellow, in all three dark tracks. A single `html.dark` rule
+//     would leave every reader who follows the OS in the light-mode highlight;
+//  3. no literal palette. The variables are what make day/night switching free.
+//
+// TestSearchStylesheetKeepsTheThemeSemantics 钉住 blogSearchCSS 里三个最容易被后续修改推翻的
+// 颜色决定，因为每一个单看都很合理：
+//
+//  1. 遮罩由 --foreground 混合，绝不用黑色。#000 34% 叠在 #1a1a1a 上约等于 #111——与页面
+//     底色不可分，夜间读者看到的是浮窗直接浮在正文上，根本没有遮罩；
+//  2. <mark> 是主题那唯一一支暖黄，且三条暗色路径都要写。只写 `html.dark` 会让每个「跟随
+//     系统」的读者停在亮色高亮上；
+//  3. 不写死调色板。变量正是日夜切换免费的原因。
+func TestSearchStylesheetKeepsTheThemeSemantics(t *testing.T) {
+	css := blogSearchCSS
+
+	// 1. The scrim.
+	if strings.Contains(css, "#000") {
+		t.Error("blogSearchCSS hard-codes a black scrim; it must mix from var(--foreground)")
+	}
+	if !strings.Contains(css, ".sp-veil{position:absolute;inset:0;background:color-mix(in srgb,var(--foreground) 34%,transparent)") {
+		t.Error("the Spotlight scrim is not color-mix(in srgb,var(--foreground) 34%,transparent)")
+	}
+
+	// 2. <mark>, in all three tracks.
+	if !strings.Contains(css, ".search-hit-snip mark,.sp-hit-snip mark{") {
+		t.Error("the highlight rule does not cover both the page and the panel")
+	}
+	if strings.Contains(css, ".search-panel") {
+		t.Error("blogSearchCSS still carries the dead .search-panel selector")
+	}
+	for track, want := range map[string]string{
+		"html.dark":                         "html.dark .search-hit-snip mark",
+		"html.light":                        "html.light .search-hit-snip mark",
+		"@media(prefers-color-scheme:dark)": "html:not(.light) .search-hit-snip mark",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("the %s track of the <mark> override is missing (%q)", track, want)
+		}
+	}
+	if !strings.Contains(css, "#f5d76e") {
+		t.Error("the highlight does not reuse the theme's warm yellow")
+	}
+
+	// 3. Component language, not a parallel one.
+	for _, want := range []string{
+		"border-radius:1rem",    // the card scale, not the 8px control scale
+		"border-radius:1.15rem", // the floating-panel scale, shared with .graph-panel / .ask-panel
+		"background:var(--card)",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("blogSearchCSS is missing %q", want)
+		}
+	}
+	// The fourth glass recipe and the one-off 14px radius are gone.
+	if strings.Contains(css, "backdrop-filter:blur(18px)") {
+		t.Error("the panel still carries its own backdrop-filter; .ask-panel and .graph-panel have none")
+	}
+	if strings.Contains(css, "border-radius:14px") {
+		t.Error("the panel still uses 14px, which is on no step of the radius scale")
+	}
+	// The selected chip is a tint, not a solid block.
+	if strings.Contains(css, ".search-chip.is-on{background:var(--primary)") {
+		t.Error("the selected chip is still a solid fill; every other 'selected' in the theme is a tint")
+	}
+}
+
+// TestSearchAssetsHaveNoBackticks guards the mistake this package has made four times: a backtick
+// inside a Go raw string truncates the constant, and the compiler reports it as an unrelated syntax
+// error far from the real line. blog_search_assets.go splices its stylesheet into a JavaScript
+// template literal, so the temptation to write one is real.
+//
+// TestSearchAssetsHaveNoBackticks 守住这个包已经犯过四次的错误：Go 原始字符串里的一个反引号会
+// 截断常量，而编译器会在离真正那一行很远的地方报一个不相干的语法错误。
+// blog_search_assets.go 要把样式表拼进一个 JavaScript 模板字面量，因此写下反引号的诱惑是真实的。
+func TestSearchAssetsHaveNoBackticks(t *testing.T) {
+	for name, src := range map[string]string{
+		"blogSearchCSS":        blogSearchCSS,
+		"blogSearchScriptHead": blogSearchScriptHead,
+		"blogSearchScriptTail": blogSearchScriptTail,
+	} {
+		if strings.Contains(src, "`") {
+			t.Errorf("%s contains a backtick", name)
+		}
+	}
+}
+
 // TestSearchAssetVerIsTheSingleSourceOfTruth is the guard for the cache hazard this constant was
 // created to close: three templates used to pin `?v=s1` by hand, so bumping blogSearchAssetVer
 // would have left every one of them pointing at a year-long immutable cache for the old bytes.

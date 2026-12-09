@@ -167,7 +167,10 @@ var blogSearchPageTmpl = template.Must(template.New("blog-search").Funcs(blogAss
 {{if .DockJS}}<script>{{.DockJS}}</script>{{end}}
 <script src="/blog/feed.js?v={{assetVer}}" defer></script>
 <script src="/blog/lightbox.js?v={{assetVer}}" defer></script>
-<script src="/blog/search.js?v={{assetVer}}" defer></script>
+<!-- 版本令牌必须是 {{searchAssetVer}}（即 blogSearchAssetVer），不是 {{assetVer}}。
+     后者是进程启动时刻，每次重启 URL 都变，search.js 那一年的 immutable 缓存永远命中不了。
+     共用 head 片段与两个阅读模板都走同一个函数，这里也一样。 -->
+<script src="/blog/search.js?v={{searchAssetVer}}" defer></script>
 </body>
 </html>
 `))
@@ -454,12 +457,24 @@ func serveBlogSearch(c *gin.Context, appContainer *app.App, shareSvc service.Sha
 			Description: desc,
 			FeedURL:     strings.TrimRight(base, "/") + "/blog/rss.xml",
 			OGImage:     blogDefaultOGImage(base),
-			CSS:         template.CSS(blogCSSServed()),
-			Pages:       pages,
-			HasShelf:    shelfHasBooks(),
-			Sections:    sections,
-			Nav:         nav,
-			TintJS:      template.JS(blogTintJS()),
+			// The page's own stylesheet is inlined with the theme, not injected by search.js.
+			//
+			// 页面样式与主题一起内联，而不是等 search.js 注入：
+			// .search-form / .search-input / .search-chip / .search-hit* / .search-empty* 全部定义在
+			// blogSearchCSS 里，而唯一的另一条投递路径是 /blog/search.js 执行到一半时 createElement('style')。
+			// 那意味着每次打开结果页都先画出一帧完全无样式的裸列表再突然变成卡片（全站唯一还有 FOUC 的页面），
+			// 而且脚本被拦、被 CSP 挡、或读者禁用 JS 时，搜索页永久无样式。
+			// blogWrongBook.go:102 与 blog_graph_fragment.go:422 已经是这个写法，搜索页是三个新增页里唯一漏掉的。
+			//
+			// blogSearchCSS 同时含 .sp-*（浮窗）与 .search-*（结果页）。内联后 .sp-* 会进入每个含搜索脚本的
+			// 页面——这是可接受的（.sp-root{display:none} 直到 .is-open），且脚本在注入自己那一份之前会
+			// 先探测规则是否已经生效，因此这里内联不会变成两份重复规则。
+			CSS:      template.CSS(blogCSSServed() + blogSearchCSS),
+			Pages:    pages,
+			HasShelf: shelfHasBooks(),
+			Sections: sections,
+			Nav:      nav,
+			TintJS:   template.JS(blogTintJS()),
 		},
 		Query:        query,
 		Section:      section,

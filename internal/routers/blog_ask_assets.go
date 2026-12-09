@@ -62,14 +62,29 @@ const blogAskScript = `
     var st = document.createElement('style');
     st.id = 'ask-new-style';
     st.textContent =
-      '.ask-new{display:inline-flex;align-items:center;gap:.3rem;margin-left:auto;' +
-        'min-height:44px;min-width:44px;padding:0 .6rem;border:0;border-radius:.55rem;' +
+      // 右侧动作组。margin-left:auto 只出现在这一层：同一 flex 行里出现两个 auto 左边距时，
+      // flexbox 会把剩余空间均分给它们，「新对话」于是飘到标题栏中段，与它同属会话操作的
+      // 关闭钮隔着一大块空白。
+      '.ask-head-acts{display:flex;align-items:center;gap:.2rem;margin-left:auto;flex:0 0 auto}' +
+      // 组内不需要第二个 auto 左边距：主题给 .ask-close 写了一个（它在别处要贴右端）。
+      // 自动宽度的组里它本来就解析为 0，显式归零是为了将来给组定宽时关闭钮不会被推走。
+      '.ask-head-acts .ask-close{margin-left:0}' +
+      // 高度 1.9rem 与 .ask-close 同高：44px 会把标题栏撑高 13px，而移动端面板的高度是
+      // min(92vh, …)，那 13px 是从对话区里扣的。热区改用伪元素向外扩 7px ——
+      // 主题在「触控热区 ≥ 44px」那段里定的做法：只扩大命中区，不改布局。
+      '.ask-new{position:relative;display:inline-flex;align-items:center;gap:.3rem;' +
+        'min-height:1.9rem;min-width:2.75rem;padding:0 .6rem;border:0;border-radius:.55rem;' +
         'background:transparent;color:var(--muted-foreground);font:inherit;font-size:.75rem;' +
         'font-weight:600;cursor:pointer;transition:background .18s ease,color .18s ease}' +
+      '.ask-new::after{content:"";position:absolute;inset:-7px}' +
       '.ask-new:hover{background:var(--accent);color:var(--foreground)}' +
-      '.ask-new:active{transform:scale(.97)}' +
+      // 按下只换底色，不缩放。主题在 .graphcard-icon 上为完全相同的写法写过一段墓志铭：
+      // 按下瞬间按钮自己缩小，指针若靠近边缘，抬起时就落在缩小后的区域之外，
+      // 浏览器判定这不是一次 click —— 「按下去有动效、功能没反应」。
+      '.ask-new:active{background:color-mix(in srgb,var(--accent) 70%,var(--foreground) 12%)}' +
       '.ask-new svg{width:.95rem;height:.95rem;flex:0 0 .95rem}' +
-      '@media (max-width:420px){.ask-new span{display:none}}';
+      '@media (max-width:420px){.ask-new span{display:none}}' +
+      '@media (prefers-reduced-motion:reduce){.ask-new{transition:none}}';
     document.head.appendChild(st);
   }
 
@@ -106,13 +121,15 @@ function broadcastOpen(who) {
           '<span>知识库问答</span>' +
           '<span class="ask-sub">基于已发布笔记</span>' +
         '</div>' +
-        '<button class="ask-new" type="button" aria-label="新对话：清空当前会话">' +
-          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>' +
-          '<span>新对话</span>' +
-        '</button>' +
-        '<button class="ask-close" type="button" aria-label="关闭">' +
-          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>' +
-        '</button>' +
+        '<div class="ask-head-acts">' +
+          '<button class="ask-new" type="button" aria-label="新对话：清空当前会话">' +
+            '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>' +
+            '<span>新对话</span>' +
+          '</button>' +
+          '<button class="ask-close" type="button" aria-label="关闭">' +
+            '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>' +
+          '</button>' +
+        '</div>' +
       '</header>' +
       '<div class="ask-body" id="ask-body">' +
         '<div class="ask-intro">' +

@@ -198,3 +198,86 @@ func TestLinkPreviewJSONFromCarriesSectionFields(t *testing.T) {
 		t.Errorf("小节字段在序列化中丢失: %+v", got)
 	}
 }
+
+// TestBlogLinkPreviewSheetMatchesThemeLanguage pins the bottom sheet to the theme's own sheet
+// language, and the trail capsule away from the dock.
+//
+// Two of these are P0. The scrim was hard-coded `#0000003d`, which on a #1a1a1a page is
+// indistinguishable from no scrim at all — the preview card looked pasted onto the article it was
+// covering. And the trail capsule sat at the same bottom offset as the five-key dock, centred the
+// same way, with a higher z-index: on a phone it covered the middle two keys (漫游, 问道), and the
+// reader could not see that anything was underneath.
+//
+// The rest is the "same gesture, two speeds" problem: a card rising from the bottom at .24s with a
+// 1rem radius and a 35% black shadow reads as a different kind of object than every other bottom
+// sheet on the site (.42s, 1.35rem, 20% black).
+//
+// TestBlogLinkPreviewSheetMatchesThemeLanguage 把底部预览卡钉在主题自己的 sheet 语言上，
+// 并把回溯胶囊从胶囊（dock）的位置上挪开。
+//
+// 其中两条是 P0。遮罩硬编码 `#0000003d`，在 #1a1a1a 页面上与「没有遮罩」无法区分——
+// 预览卡看起来是贴在被它盖住的正文上的。而回溯胶囊与底部五点胶囊同一个 bottom 偏移、
+// 同样水平居中、z-index 更高：手机上它盖住中间两格（漫游、问道），读者也看不到下面还有东西。
+//
+// 其余是「同一个手势两种速度」：一张从底部升起、.24s、1rem 圆角、35% 黑阴影的卡片，
+// 读起来与全站其它底部面板（.42s、1.35rem、20% 黑）是两种东西。
+func TestBlogLinkPreviewSheetMatchesThemeLanguage(t *testing.T) {
+	cases := []struct{ name, want, why string }{
+		{
+			name: "sheet radius",
+			want: "border-radius:1.35rem 1.35rem 0 0",
+			why:  "全站底部抽屉（.aside / .rail / .graph-panel 移动端）都是 1.35rem，1rem 比它们方 5.6px",
+		},
+		{
+			name: "sheet timing",
+			want: "transition:transform .42s cubic-bezier(.22,1,.36,1)",
+			why:  ".42s 是权威值；.24s 快 43%，同一个手势用两种速度会被读成「这张卡是别的东西」",
+		},
+		{
+			name: "sheet shadow",
+			want: "box-shadow:0 -16px 48px rgba(0,0,0,.2)",
+			why:  "主题的底部抽屉是 20% 黑；35% 在亮色下明显更重",
+		},
+		{
+			name: "button radius",
+			want: "border-radius:.5rem;border:1px solid var(--border)",
+			why:  "同一「操作按钮」语义应择一：.errbtn / .table-full 都是 .5rem",
+		},
+		{
+			name: "scrim is a token",
+			want: "background:color-mix(in srgb,var(--foreground) 26%,transparent)",
+			why:  "全站遮罩一律基于 --foreground：亮色下压暗、暗色下提亮。硬编码黑色在夜间等于没有遮罩",
+		},
+		{
+			name: "trail clears the dock",
+			want: ".lptrail{bottom:calc(4.6rem + env(safe-area-inset-bottom,0px))}",
+			why:  "手机端回溯胶囊原本与底部五点胶囊完全重叠，而它 z-index 更高，中间两格点不到",
+		},
+		{
+			name: "trail follows the dock down",
+			want: "body.dock-hidden .lptrail{bottom:calc(1.05rem + env(safe-area-inset-bottom,0px))}",
+			why:  "胶囊自己下滚让位时，回溯胶囊跟着落到它原来的位置，两者永远不同时占同一块像素",
+		},
+	}
+	for _, c := range cases {
+		if !strings.Contains(blogLinkPreviewJS, c.want) {
+			t.Errorf("预览样式缺少「%s」：找不到 %q\n  原因：%s", c.name, c.want, c.why)
+		}
+	}
+
+	// 硬编码黑遮罩必须彻底消失，而不是「新规则写在旧规则后面」。
+	if strings.Contains(blogLinkPreviewJS, "#0000003d") {
+		t.Error("预览脚本仍然硬编码 #0000003d：深色页面上它等于没有遮罩")
+	}
+	// 关闭延时必须与过渡时长一致，否则卡片会在升到一半时被 display:none 掐掉。
+	if strings.Contains(blogLinkPreviewJS, "setTimeout(done, 240)") {
+		t.Error("关闭延时仍是 240ms，而过渡已是 420ms：卡片会在升到一半时消失")
+	}
+	if !strings.Contains(blogLinkPreviewJS, "setTimeout(done, 420)") {
+		t.Error("关闭延时不等于过渡时长 420ms")
+	}
+	// 新增的 bottom 过渡也要进减少动效的降级块。
+	if !strings.Contains(blogLinkPreviewJS, ".lpsheet-scrim,.lptrail{transition:none}") {
+		t.Error(".lptrail 的 bottom 过渡没有进 prefers-reduced-motion 降级块")
+	}
+}

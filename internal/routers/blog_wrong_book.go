@@ -136,26 +136,9 @@ type wrongBookView struct {
 // blogWrongBookCSS 是页面的样式表。它做成页面级并以 wb- 为前缀，因此不会与属于另一条工作线的
 // 共用主题撞名。
 const blogWrongBookCSS = `
-/* 栏目调色板。与图谱页同一组值——同一个栏目在站点各处必须是同一种颜色，
-   否则读者得记住两套图例。 */
-:root{
-  --gsec-0:#5f8f8b;--gsec-1:#6f9b5e;--gsec-2:#b07a4e;
-  --gsec-3:#5c7ba0;--gsec-4:#8f6b8e;--gsec-5:#b8913c;--gsec-other:#9a9a9a;
-}
-html.dark{
-  --gsec-0:#7fb3ae;--gsec-1:#8fbd7e;--gsec-2:#d09a6e;
-  --gsec-3:#7c9bc0;--gsec-4:#b08bae;--gsec-5:#d8b15c;--gsec-other:#8c8c8c;
-}
-html.light{
-  --gsec-0:#5f8f8b;--gsec-1:#6f9b5e;--gsec-2:#b07a4e;
-  --gsec-3:#5c7ba0;--gsec-4:#8f6b8e;--gsec-5:#b8913c;--gsec-other:#9a9a9a;
-}
-@media (prefers-color-scheme:dark){
-  html:not(.light){
-    --gsec-0:#7fb3ae;--gsec-1:#8fbd7e;--gsec-2:#d09a6e;
-    --gsec-3:#7c9bc0;--gsec-4:#b08bae;--gsec-5:#d8b15c;--gsec-other:#8c8c8c;
-  }
-}
+/* 栏目色板不在这里定义：--gsec-0..5 / --gsec-other 的唯一真相源是 blog_theme.go 的三轨
+   （:root / html.dark / html.light / @media）。本文件只引用、不复制——同一个栏目在站点
+   各处必须是同一种颜色，而颜色只能定义一次。 */
 
 .wb-wrap{flex:1;width:100%;max-width:60rem;margin:0 auto;padding:1.6rem var(--layout-pad) 3rem}
 .wb-head{display:flex;align-items:baseline;gap:.6rem;flex-wrap:wrap;margin:0 0 .35rem}
@@ -165,7 +148,7 @@ html.light{
 
 /* 统计栏。三个数字并排，用分隔线而不是卡片：它们是同一句话的三段，不是三张卡。 */
 .wb-stats{display:flex;align-items:stretch;gap:0;flex-wrap:wrap;
-  border:1px solid var(--border);border-radius:.9rem;background:var(--card);
+  border:1px solid var(--border);border-radius:1rem;background:var(--card);
   box-shadow:var(--shadow-sm);margin:0 0 1rem;overflow:hidden}
 .wb-stat{flex:1;min-width:7rem;padding:.85rem 1rem;display:flex;flex-direction:column;gap:.15rem}
 .wb-stat+.wb-stat{border-left:1px solid var(--border)}
@@ -175,17 +158,17 @@ html.light{
 /* 工具栏。筛选与导出在同一行，因为它们都是「对整本书做一件事」。 */
 .wb-bar{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin:0 0 1.1rem}
 .wb-select{font:inherit;font-size:.8125rem;padding:.5rem .6rem;border-radius:.6rem;
-  border:1px solid var(--border);background:var(--card);color:inherit;min-height:2.75rem;max-width:14rem}
+  border:1px solid var(--border);background:var(--card);color:inherit;min-height:2.25rem;max-width:14rem}
 .wb-btn{appearance:none;font:inherit;font-size:.8125rem;font-weight:600;
   display:inline-flex;align-items:center;justify-content:center;gap:.35rem;
   padding:.5rem .9rem;border-radius:.6rem;border:1px solid var(--border);
-  background:transparent;color:inherit;cursor:pointer;min-height:2.75rem;
+  background:transparent;color:inherit;cursor:pointer;min-height:2.25rem;
   transition:background .16s,border-color .16s,color .16s}
 .wb-btn:hover{background:color-mix(in srgb,var(--foreground) 6%,transparent)}
 .wb-btn.primary{border-color:color-mix(in srgb,var(--foreground) 24%,transparent);
   background:color-mix(in srgb,var(--foreground) 8%,transparent)}
-.wb-btn.danger{color:#a4574a;border-color:color-mix(in srgb,#a4574a 34%,transparent)}
-.wb-btn.danger:hover{background:color-mix(in srgb,#a4574a 10%,transparent)}
+.wb-btn.danger{color:#c2503f;border-color:color-mix(in srgb,#c2503f 34%,transparent)}
+.wb-btn.danger:hover{background:color-mix(in srgb,#c2503f 10%,transparent)}
 .wb-spacer{flex:1}
 
 /* 分组。专栏是一段，文章是段中的一块——与导出 Markdown 的层级一致，
@@ -203,7 +186,7 @@ html.light{
 .wb-sec-h b{color:var(--foreground);font-weight:700}
 .wb-sec-h span{font-variant-numeric:tabular-nums;opacity:.7}
 
-.wb-art{margin:0 0 1rem;border:1px solid var(--border);border-radius:.9rem;
+.wb-art{margin:0 0 1rem;border:1px solid var(--border);border-radius:1rem;
   background:var(--card);box-shadow:var(--shadow-sm);overflow:hidden}
 .wb-art-h{display:flex;align-items:center;gap:.5rem;padding:.7rem .9rem;
   border-bottom:1px solid var(--border);background:color-mix(in srgb,var(--muted) 30%,transparent)}
@@ -216,24 +199,24 @@ html.light{
 .wb-stem{font-size:.9375rem;line-height:1.75;margin:0 0 .7rem;white-space:pre-wrap;word-break:break-word}
 .wb-opts{display:flex;flex-direction:column;gap:.4rem;margin:0 0 .6rem}
 .wb-opt{appearance:none;text-align:left;font:inherit;font-size:.875rem;line-height:1.6;color:inherit;
-  border:1px solid var(--border);border-radius:.6rem;background:transparent;
-  padding:.55rem .7rem;cursor:pointer;white-space:pre-wrap;
+  border:1px solid var(--border);border-radius:999px;background:transparent;
+  padding:.7rem 1rem;cursor:pointer;white-space:pre-wrap;
   transition:background .16s,border-color .16s}
 .wb-opt:hover{background:color-mix(in srgb,var(--foreground) 5%,transparent)}
 .wb-opt .k{opacity:.5;margin-right:.45rem}
-.wb-opt[data-state="ok"]{border-color:color-mix(in srgb,#5a8c5a 60%,transparent);background:color-mix(in srgb,#5a8c5a 11%,transparent)}
-.wb-opt[data-state="bad"]{border-color:color-mix(in srgb,#aa5a50 60%,transparent);background:color-mix(in srgb,#aa5a50 10%,transparent)}
-.wb-opt[data-state="miss"]{border-color:color-mix(in srgb,#5a8c5a 50%,transparent);border-style:dashed}
-.wb-opt[disabled]{cursor:default}
+.wb-opt[data-state="ok"]{border-color:color-mix(in srgb,var(--graph-accent) 60%,transparent);background:color-mix(in srgb,var(--graph-accent) 11%,transparent)}
+.wb-opt[data-state="bad"]{border-color:color-mix(in srgb,#c2503f 60%,transparent);background:color-mix(in srgb,#c2503f 10%,transparent)}
+.wb-opt[data-state="miss"]{border-color:color-mix(in srgb,var(--graph-accent) 50%,transparent);border-style:dashed}
+.wb-opt[disabled]{cursor:default;opacity:.6}
 
 .wb-acts{display:flex;align-items:center;gap:.45rem;flex-wrap:wrap}
-.wb-acts .wb-btn{font-size:.75rem;min-height:2.5rem;padding:.4rem .7rem}
+.wb-acts .wb-btn{font-size:.75rem;padding:.4rem .7rem}
 .wb-reveal{margin:.6rem 0 0;font-size:.8125rem;line-height:1.8;padding:.7rem .8rem;border-radius:.6rem;
   background:color-mix(in srgb,var(--foreground) 5%,transparent);white-space:pre-wrap;word-break:break-word}
 .wb-reveal[hidden]{display:none}
 .wb-reveal .wb-k{display:block;font-size:.75rem;color:var(--muted-foreground);margin-bottom:.25rem}
-.wb-reveal .wb-ans{color:#4f7f4f;font-weight:600}
-.wb-reveal .wb-mine{color:#a4574a;font-weight:600}
+.wb-reveal .wb-ans{color:var(--graph-accent);font-weight:600}
+.wb-reveal .wb-mine{color:#c2503f;font-weight:600}
 .wb-reveal .wb-ex{display:block;margin-top:.4rem;opacity:.9}
 .wb-badge{font-size:.6875rem;padding:.15rem .4rem;border-radius:.35rem;
   background:color-mix(in srgb,var(--foreground) 7%,transparent);color:var(--muted-foreground);
@@ -246,9 +229,9 @@ html.light{
 .wb-empty p{font-size:.8125rem;color:var(--muted-foreground);margin:0 0 1rem;line-height:1.8}
 .wb-empty[hidden]{display:none}
 .wb-hint{font-size:.75rem;color:var(--muted-foreground);margin:1.2rem 0 0;line-height:1.8}
-.wb-toast{position:fixed;left:50%;bottom:1.2rem;transform:translateX(-50%);z-index:60;
+.wb-toast{position:fixed;left:50%;bottom:calc(1.2rem + env(safe-area-inset-bottom,0px));transform:translateX(-50%);z-index:70;
   padding:.6rem .9rem;border-radius:.7rem;background:var(--foreground);color:var(--background);
-  font-size:.8125rem;box-shadow:0 16px 40px -12px #00000059;animation:wb-in .2s ease both}
+  font-size:.8125rem;box-shadow:0 16px 40px -12px #00000059;animation:wb-in .18s ease both}
 .wb-toast[hidden]{display:none}
 @keyframes wb-in{from{opacity:0;translate:0 8px}to{opacity:1;translate:0 0}}
 
@@ -258,8 +241,13 @@ html.light{
   .wb-stat b{font-size:1.25rem}
   .wb-select{max-width:100%;flex:1}
   .wb-spacer{display:none}
+  /* 桌面端克制到 2.25rem，触屏才撑到 44px：高度随输入方式变，而不是让工具栏永远比别的页高。 */
+  .wb-btn,.wb-acts .wb-btn,.wb-select{min-height:44px}
 }
-@media (prefers-reduced-motion:reduce){.wb-toast{animation:none}}
+@media (prefers-reduced-motion:reduce){
+  .wb-toast{animation:none}
+  .wb-btn,.wb-opt{transition:none}
+}
 @media print{.wb-bar,.wb-acts,.wb-hint,.wb-toast{display:none}}
 `
 

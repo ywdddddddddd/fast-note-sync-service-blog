@@ -22,92 +22,99 @@ package routers
 //     覆盖它会无声地毁掉文章自身的浮现效果。
 
 const blogQuizCSS = `
-.quiz{margin:36px 0 8px;padding:22px 0 0;border-top:1px solid var(--line,rgba(120,100,80,.16))}
-.quiz-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:14px}
-.quiz-title{font-size:17px;font-weight:600;letter-spacing:.02em}
-.quiz-sub{font-size:13px;opacity:.62}
-/* 错题本入口。放在标题栏右侧、与副标题同一基线，热区 44px：它是这一块里唯一的导航，
+.quiz{margin:2.25rem 0 .5rem;padding:1.375rem 0 0;border-top:1px solid var(--border)}
+.quiz-head{display:flex;align-items:center;gap:.75rem;flex-wrap:wrap;margin-bottom:.875rem}
+.quiz-title{font-size:1.0625rem;font-weight:600;letter-spacing:.02em}
+.quiz-sub{font-size:.8125rem;opacity:.62}
+/* 错题本入口。放在标题栏右侧、与标题同一中线，热区 44px：它是这一块里唯一的导航，
    而移动端的手指需要一个能对准的目标。 */
 .quiz-book{margin-left:auto;display:inline-flex;align-items:center;gap:.3rem;
-  min-height:44px;padding:0 .7rem;border-radius:999px;border:1px solid var(--line,rgba(120,100,80,.22));
-  font-size:13px;color:inherit;text-decoration:none;white-space:nowrap;
+  min-height:44px;padding:0 .7rem;border-radius:999px;border:1px solid var(--border);
+  font-size:.8125rem;color:inherit;text-decoration:none;white-space:nowrap;
   transition:background .16s,border-color .16s}
-.quiz-book:hover{background:rgba(120,100,80,.07);border-color:rgba(150,110,70,.45)}
+.quiz-book:hover{background:color-mix(in srgb,var(--muted) 34%,transparent);border-color:color-mix(in srgb,var(--primary) 45%,var(--border))}
 .quiz-book b{font-variant-numeric:tabular-nums;font-weight:600;opacity:.75}
-/* 单题收藏按钮。与「下一题」同高但更轻：它是旁路，不是主路。 */
-.quiz-star{appearance:none;background:none;border:0;padding:0;margin-top:10px;
-  font:inherit;font-size:12.5px;color:inherit;opacity:.62;cursor:pointer;
-  display:inline-flex;align-items:center;gap:.3rem;min-height:32px}
+/* 单题收藏按钮。与「下一题」同高但更轻：它是旁路，不是主路。
+   44px 是触控下界；视觉上的克制交给 opacity，而不是把热区缩到手指对不准。 */
+.quiz-star{appearance:none;background:none;border:0;padding:0;margin-top:.625rem;
+  font:inherit;font-size:.78125rem;color:inherit;opacity:.62;cursor:pointer;
+  display:inline-flex;align-items:center;gap:.3rem;min-height:44px}
 .quiz-star:hover{opacity:1}
-.quiz-star[data-on="1"]{opacity:.9;color:#a4703c}
+/* 已收藏用全站唯一绿：主色与正文同值，用它表达「已选中」在两种主题下都看不出来。 */
+.quiz-star[data-on="1"]{opacity:.9;color:var(--graph-accent)}
 .quiz-star[data-on="1"]:hover{opacity:1}
-.quiz-actions{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px}
-.quiz-btn{appearance:none;border:1px solid var(--line,rgba(120,100,80,.28));background:transparent;color:inherit;
-  font:inherit;font-size:14px;padding:9px 18px;border-radius:999px;cursor:pointer;transition:background .18s,border-color .18s,translate .18s}
-.quiz-btn:hover{background:rgba(120,100,80,.07);translate:0 -1px}
+.quiz-actions{display:flex;gap:.625rem;flex-wrap:wrap;margin-bottom:1rem}
+.quiz-btn{appearance:none;border:1px solid var(--border);background:transparent;color:inherit;
+  font:inherit;font-size:.875rem;padding:.5625rem 1.125rem;border-radius:999px;cursor:pointer;transition:background .18s,border-color .18s,translate .18s}
+.quiz-btn:hover{background:color-mix(in srgb,var(--muted) 34%,transparent);translate:0 -1px}
 .quiz-btn[disabled]{opacity:.45;cursor:default;translate:none}
-.quiz-btn.primary{border-color:rgba(150,110,70,.55);background:rgba(150,110,70,.1)}
+.quiz-btn.primary{border-color:color-mix(in srgb,var(--primary) 45%,var(--border));background:color-mix(in srgb,var(--primary) 8%,transparent)}
 
-.quiz-board{margin:0 0 18px;padding:0;list-style:none;font-size:13px}
-.quiz-board li{display:flex;gap:10px;padding:5px 0;border-bottom:1px dashed rgba(120,100,80,.12)}
+.quiz-board{margin:0 0 1.125rem;padding:0;list-style:none;font-size:.8125rem}
+.quiz-board li{display:flex;gap:.625rem;padding:.3125rem 0;border-bottom:1px dashed color-mix(in srgb,var(--foreground) 14%,transparent)}
 .quiz-board li:last-child{border-bottom:0}
-.quiz-board .r{width:22px;opacity:.5;font-variant-numeric:tabular-nums}
+.quiz-board .r{width:1.375rem;opacity:.5;font-variant-numeric:tabular-nums}
 .quiz-board .n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .quiz-board .s{font-variant-numeric:tabular-nums;opacity:.7}
-.quiz-board li.self{color:#a4703c;font-weight:600}
+.quiz-board li.self{color:var(--graph-accent);font-weight:600}
 
-.quiz-stage{margin-top:4px}
-.quiz-progress{display:flex;align-items:center;gap:12px;font-size:12px;opacity:.66;margin-bottom:14px}
-.quiz-bar{flex:1;height:3px;background:rgba(120,100,80,.14);border-radius:2px;overflow:hidden}
-.quiz-bar i{display:block;height:100%;width:0;background:rgba(150,110,70,.75);transition:width .28s ease}
-.quiz-q{font-size:16px;line-height:1.7;margin-bottom:16px;white-space:pre-wrap;word-break:break-word}
-.quiz-badge{font-size:12px;opacity:.5;margin:-10px 0 16px;letter-spacing:.02em}
-.quiz-field{display:flex;gap:10px;margin-top:4px}
-.quiz-input.ok{border-color:rgba(90,140,90,.6);background:rgba(90,140,90,.1)}
-.quiz-input.bad{border-color:rgba(170,90,80,.6);background:rgba(170,90,80,.09)}
-.quiz-opts{display:flex;flex-direction:column;gap:9px}
-.quiz-opt{appearance:none;text-align:left;font:inherit;font-size:14.5px;line-height:1.6;color:inherit;
-  border:1px solid var(--line,rgba(120,100,80,.22));border-radius:12px;background:transparent;
-  padding:11px 15px;cursor:pointer;transition:background .16s,border-color .16s,translate .16s;white-space:pre-wrap}
-.quiz-opt:hover{background:rgba(120,100,80,.06);translate:2px 0}
-.quiz-opt .k{opacity:.5;margin-right:9px}
-.quiz-opt[data-state=sel]{border-color:rgba(150,110,70,.6);background:rgba(150,110,70,.1)}
-.quiz-opt[data-state=ok]{border-color:rgba(90,140,90,.6);background:rgba(90,140,90,.11)}
-.quiz-opt[data-state=bad]{border-color:rgba(170,90,80,.6);background:rgba(170,90,80,.1)}
-.quiz-opt[data-state=miss]{border-color:rgba(90,140,90,.5);border-style:dashed}
+.quiz-stage{margin-top:.25rem}
+.quiz-progress{display:flex;align-items:center;gap:.75rem;font-size:.75rem;opacity:.66;margin-bottom:.875rem}
+.quiz-bar{flex:1;height:3px;background:color-mix(in srgb,var(--foreground) 14%,transparent);border-radius:2px;overflow:hidden}
+.quiz-bar i{display:block;height:100%;width:0;background:var(--foreground);transition:width .28s ease}
+.quiz-q{font-size:1rem;line-height:1.7;margin-bottom:1rem;white-space:pre-wrap;word-break:break-word}
+.quiz-badge{font-size:.75rem;opacity:.5;margin:-.625rem 0 1rem;letter-spacing:.02em}
+.quiz-field{display:flex;gap:.625rem;margin-top:.25rem}
+.quiz-input.ok{border-color:color-mix(in srgb,var(--graph-accent) 60%,transparent);background:color-mix(in srgb,var(--graph-accent) 10%,transparent)}
+.quiz-input.bad{border-color:color-mix(in srgb,#c2503f 60%,transparent);background:color-mix(in srgb,#c2503f 9%,transparent)}
+.quiz-opts{display:flex;flex-direction:column;gap:.5625rem}
+.quiz-opt{appearance:none;text-align:left;font:inherit;font-size:.90625rem;line-height:1.6;color:inherit;
+  border:1px solid var(--border);border-radius:999px;background:transparent;
+  padding:.7rem 1rem;cursor:pointer;transition:background .16s,border-color .16s,translate .16s;white-space:pre-wrap}
+.quiz-opt:hover{background:color-mix(in srgb,var(--foreground) 5%,transparent);translate:2px 0}
+.quiz-opt .k{opacity:.5;margin-right:.5625rem}
+.quiz-opt[data-state=sel]{border-color:color-mix(in srgb,var(--primary) 45%,var(--border));background:color-mix(in srgb,var(--primary) 8%,transparent)}
+.quiz-opt[data-state=ok]{border-color:color-mix(in srgb,var(--graph-accent) 60%,transparent);background:color-mix(in srgb,var(--graph-accent) 11%,transparent)}
+.quiz-opt[data-state=bad]{border-color:color-mix(in srgb,#c2503f 60%,transparent);background:color-mix(in srgb,#c2503f 10%,transparent)}
+.quiz-opt[data-state=miss]{border-color:color-mix(in srgb,var(--graph-accent) 50%,transparent);border-style:dashed}
 .quiz-opt[disabled]{cursor:default;translate:none}
 
-.quiz-note{margin-top:15px;font-size:13.5px;line-height:1.75;padding:13px 15px;border-radius:12px;
-  background:rgba(120,100,80,.06);white-space:pre-wrap;word-break:break-word}
-.quiz-note.ok{background:rgba(90,140,90,.1)}
-.quiz-note.bad{background:rgba(170,90,80,.09)}
-.quiz-note .src{display:block;margin-top:8px;font-size:12px;opacity:.6}
-.quiz-next{margin-top:16px;display:flex;justify-content:flex-end}
+.quiz-note{margin-top:.9375rem;font-size:.84375rem;line-height:1.75;padding:.8125rem .9375rem;border-radius:.75rem;
+  background:color-mix(in srgb,var(--muted) 30%,transparent);white-space:pre-wrap;word-break:break-word}
+.quiz-note.ok{background:color-mix(in srgb,var(--graph-accent) 10%,transparent)}
+.quiz-note.bad{background:color-mix(in srgb,#c2503f 9%,transparent)}
+.quiz-note .src{display:block;margin-top:.5rem;font-size:.75rem;opacity:.6}
+.quiz-next{margin-top:1rem;display:flex;justify-content:flex-end}
 
-.quiz-recall-q{font-size:15px;line-height:1.7;padding:14px 16px;border-radius:12px;background:rgba(120,100,80,.06);
-  margin-bottom:12px;white-space:pre-wrap}
-.quiz-reveal{margin-top:10px;font-size:14px;line-height:1.8;padding:14px 16px;border-radius:12px;
-  background:rgba(150,110,70,.08);white-space:pre-wrap;word-break:break-word}
-.quiz-self{display:flex;gap:10px;margin-top:12px}
+.quiz-recall-q{font-size:.9375rem;line-height:1.7;padding:.875rem 1rem;border-radius:.75rem;background:color-mix(in srgb,var(--muted) 30%,transparent);
+  margin-bottom:.75rem;white-space:pre-wrap}
+.quiz-reveal{margin-top:.625rem;font-size:.875rem;line-height:1.8;padding:.875rem 1rem;border-radius:.75rem;
+  background:color-mix(in srgb,var(--primary) 7%,transparent);white-space:pre-wrap;word-break:break-word}
+.quiz-self{display:flex;gap:.625rem;margin-top:.75rem}
 
-.quiz-result{font-size:14px;line-height:1.9}
-.quiz-score{font-size:30px;font-weight:600;letter-spacing:.01em;margin-bottom:4px;font-variant-numeric:tabular-nums}
-.quiz-score small{font-size:14px;font-weight:400;opacity:.55;margin-left:6px}
-.quiz-wrong{margin:12px 0 0;padding-left:18px;font-size:13.5px;line-height:1.8}
-.quiz-wrong li{margin-bottom:4px}
-.quiz-id{font-size:12px;opacity:.55;margin:-4px 0 14px;display:flex;align-items:center;gap:2px}
+.quiz-result{font-size:.875rem;line-height:1.9}
+.quiz-score{font-size:1.875rem;font-weight:600;letter-spacing:.01em;margin-bottom:.25rem;font-variant-numeric:tabular-nums}
+.quiz-score small{font-size:.875rem;font-weight:400;opacity:.55;margin-left:.375rem}
+.quiz-wrong{margin:.75rem 0 0;padding-left:1.125rem;font-size:.84375rem;line-height:1.8}
+.quiz-wrong li{margin-bottom:.25rem}
+.quiz-id{font-size:.75rem;opacity:.55;margin:-.25rem 0 .875rem;display:flex;align-items:center;gap:2px}
 .quiz-id-btn{appearance:none;background:none;border:0;padding:0 2px;color:inherit;font:inherit;
   text-decoration:underline;text-underline-offset:2px;cursor:pointer;opacity:.85}
 .quiz-id-btn:hover{opacity:1}
-.quiz-form{display:flex;gap:10px;margin-top:16px;flex-wrap:wrap}
-.quiz-input{flex:1;min-width:200px;font:inherit;font-size:14px;padding:9px 13px;border-radius:10px;
-  border:1px solid var(--line,rgba(120,100,80,.3));background:transparent;color:inherit}
-.quiz-hint{font-size:12px;opacity:.55;margin-top:8px;line-height:1.6}
+.quiz-form{display:flex;gap:.625rem;margin-top:1rem;flex-wrap:wrap}
+.quiz-input{flex:1;min-width:12.5rem;font:inherit;font-size:.875rem;padding:.5625rem .8125rem;border-radius:.625rem;
+  border:1px solid var(--border);background:transparent;color:inherit}
+.quiz-hint{font-size:.75rem;opacity:.55;margin-top:.5rem;line-height:1.6}
 
 @media (max-width:860px){
-  .quiz-opt{font-size:14px;padding:10px 13px}
-  .quiz-q{font-size:15px}
-  .quiz-score{font-size:26px}
+  .quiz-opt{font-size:.875rem;padding:.625rem .9375rem}
+  .quiz-q{font-size:.9375rem}
+  .quiz-score{font-size:1.625rem}
+}
+/* 降级：位移与宽度动画全部停掉，颜色过渡也一并停——本仓库的既有标准连 .15s 的 pill 都降级。 */
+@media (prefers-reduced-motion:reduce){
+  .quiz-book,.quiz-btn,.quiz-opt,.quiz-bar i,.quiz-star{transition:none;animation:none}
+  .quiz-btn:hover,.quiz-opt:hover{translate:none}
 }
 `
 

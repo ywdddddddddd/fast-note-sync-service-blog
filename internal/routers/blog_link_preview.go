@@ -153,27 +153,37 @@ const blogLinkPreviewJS string = `(function(){
       '.lpreview-head{margin-top:.2rem;font-size:.75rem;font-weight:600;color:var(--foreground);line-height:1.4}',
       '.lpreview-ex{display:block;margin-top:.35rem;font-size:.75rem;line-height:1.6;color:var(--muted-foreground);',
       'display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}',
+      // 圆角、阴影、时长三项与主题的底部抽屉（.aside / .rail / .graph-panel 的移动端形态）
+      // 完全同值：同一个手势（从底部升起一张卡）用两种速度、两种圆角，读者会读成「这张卡是别的东西」。
       '.lpreview.lpsheet{position:fixed;left:0;right:0;bottom:0;top:auto;width:auto;max-width:none;z-index:80;',
       'pointer-events:auto;padding:.9rem 1rem calc(.9rem + env(safe-area-inset-bottom));',
-      'border:1px solid var(--border);border-bottom:0;border-radius:1rem 1rem 0 0;background:var(--card);',
-      'box-shadow:0 -16px 44px -14px #00000059;transform:translateY(102%);opacity:1;',
-      'transition:transform .24s cubic-bezier(.22,1,.36,1)}',
+      'border:1px solid var(--border);border-bottom:0;border-radius:1.35rem 1.35rem 0 0;background:var(--card);',
+      'box-shadow:0 -16px 48px rgba(0,0,0,.2);transform:translateY(102%);opacity:1;',
+      'transition:transform .42s cubic-bezier(.22,1,.36,1)}',
       '.lpreview.lpsheet.is-in{transform:translateY(0)}',
       '.lpreview.lpsheet[hidden]{display:none}',
-      '.lpsheet-scrim{position:fixed;left:0;right:0;top:0;bottom:0;z-index:79;background:#0000003d;',
+      // 遮罩必须基于 --foreground，不是黑色：亮色下它压暗，暗色下它提亮。
+      // 硬编码的 24% 纯黑在 #1a1a1a 页面上等于没有遮罩，预览卡会看起来直接贴在正文上。
+      '.lpsheet-scrim{position:fixed;left:0;right:0;top:0;bottom:0;z-index:79;',
+      'background:color-mix(in srgb,var(--foreground) 26%,transparent);',
       'opacity:0;transition:opacity .2s ease}',
       '.lpsheet-scrim.is-in{opacity:1}',
       '.lpsheet-scrim[hidden]{display:none}',
       '.lpsheet-acts{display:flex;gap:.5rem;margin-top:.85rem}',
       '.lpsheet-btn{flex:1 1 auto;display:inline-flex;align-items:center;justify-content:center;',
-      'min-height:44px;padding:.55rem .9rem;border-radius:.6rem;border:1px solid var(--border);',
+      'min-height:44px;padding:.55rem .9rem;border-radius:.5rem;border:1px solid var(--border);',
       'background:var(--accent);color:var(--foreground);font:inherit;font-size:.8125rem;font-weight:600;',
       'text-decoration:none;cursor:pointer}',
       '.lpsheet-go{background:var(--primary);color:var(--primary-foreground);border-color:transparent}',
+      // 位置：桌面贴底（那里没有胶囊），手机上抬到胶囊之上。
+      // 胶囊是 bottom:1.05rem、高约 3rem 的一条药丸，而回溯胶囊原本也落在 1rem ——
+      // 两者同一水平居中、同一高度带，而回溯胶囊 z-index 78 压在胶囊 59 之上：
+      // 手机上它正好盖住底部五点胶囊的中间两格（漫游、问道），那两个入口点不到。
       '.lptrail{position:fixed;left:50%;transform:translateX(-50%);',
-      'bottom:calc(1rem + env(safe-area-inset-bottom));z-index:78;display:flex;align-items:center;',
+      'bottom:calc(1rem + env(safe-area-inset-bottom,0px));z-index:78;display:flex;align-items:center;',
       'padding:.2rem .2rem .2rem .8rem;border:1px solid var(--border);border-radius:999px;',
-      'background:var(--card);box-shadow:0 10px 30px -10px #00000040;opacity:.95;max-width:92vw}',
+      'background:var(--card);box-shadow:0 10px 30px -10px #00000040;opacity:.95;max-width:92vw;',
+      'transition:bottom .32s cubic-bezier(.22,1,.36,1)}',
       '.lptrail[hidden]{display:none}',
       '.lptrail-go{display:inline-flex;align-items:center;min-height:44px;padding:0 .4rem;',
       'font-size:.75rem;color:var(--foreground);text-decoration:none;white-space:nowrap;',
@@ -182,7 +192,14 @@ const blogLinkPreviewJS string = `(function(){
       'min-height:44px;border:0;background:transparent;color:var(--muted-foreground);',
       'font-size:1rem;line-height:1;cursor:pointer;border-radius:999px}',
       '@media (max-width:860px){.lpreview.lpsheet{display:block}}',
-      '@media (prefers-reduced-motion:reduce){.lpreview.lpsheet,.lpsheet-scrim{transition:none}}',
+      // 4.6rem 就是主题的 --fab-stack-2：胶囊在 1.05rem 处、高约 3rem，加一个间隙。
+      // 胶囊自己下滚让位时（body.dock-hidden，由 blogDockAwayJS 写在 body 上），
+      // 回溯胶囊跟着落到胶囊原来的位置 —— 两者永远不同时占同一块像素，
+      // 而读者也不会看到一条悬在空中的胶囊。
+      '@media (max-width:860px){',
+      '.lptrail{bottom:calc(4.6rem + env(safe-area-inset-bottom,0px))}',
+      'body.dock-hidden .lptrail{bottom:calc(1.05rem + env(safe-area-inset-bottom,0px))}}',
+      '@media (prefers-reduced-motion:reduce){.lpreview.lpsheet,.lpsheet-scrim,.lptrail{transition:none}}',
       '@media print{.lpsheet,.lpsheet-scrim,.lptrail{display:none!important}}'
     ].join('');
     var el = document.createElement('style');
@@ -405,7 +422,9 @@ const blogLinkPreviewJS string = `(function(){
     sheetAnchor = null;
     var done = function() { sheet.hidden = true; scrim.hidden = true; };
     if (STILL.matches) { done(); return; }
-    setTimeout(done, 240);
+    // 420ms = 上面那条 transform 的时长。写成 240（旧时长）时，卡片会在升到一半时
+    // 被 display:none 掐掉，读者看到的是「卡住然后消失」，而不是一次升起。
+    setTimeout(done, 420);
   }
 
   document.addEventListener('keydown', function(ev) {

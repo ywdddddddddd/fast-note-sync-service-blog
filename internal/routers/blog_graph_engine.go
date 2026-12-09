@@ -322,41 +322,169 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
   var layerClose = document.getElementById('graph-layer-close');
 
   // ── colours ────────────────────────────────────────────────────────
-  // Resolved from CSS variables through a probe element so that calc()/hsl() values work, as the
-  // reference does.
-  // 经探针元素从 CSS 变量解析，使 calc()/hsl() 也能用，与参考实现一致。
+  // Two kinds of colour, deliberately kept apart:
+  //
+  //   LIVE.*   a var() reference. Written into an inline style, the browser re-resolves it on the
+  //            very next paint when the theme flips — no script, no frame of stale colour.
+  //   THEME.*  the computed value, read through a probe so calc()/color-mix() work. Needed where
+  //            the script itself has to know the colour, and as the fallback when a token is
+  //            absent.
+  //
+  // The split is the fix for this page's worst defect. It used to resolve every colour once at
+  // mount and write the result into the SVG, so a reader who pressed the theme key got a dark page
+  // carrying light-theme dots — the dark values of --gsec-* were never used. "Colour is the
+  // column" is the whole point of this graph; a palette that stops following the theme deletes it.
+  //
+  // 两种颜色，刻意分开：
+  //
+  //   LIVE.*   var() 引用。写进内联样式后，主题一翻浏览器就在下一帧重新解析——不经脚本，没有一帧旧色。
+  //   THEME.*  经探针解析出的计算值。脚本自己需要知道颜色时用它，也是令牌缺失时的兜底。
+  //
+  // 这个区分正是本页最严重缺陷的修法：它过去在挂载时把所有颜色解析一次并写进 SVG，
+  // 于是按下主题键的读者得到一张深色页面配亮色主题的圆点——--gsec-* 的暗色值从未被用上。
+  // 「颜色即栏目」是这张图的全部意义，一套不再跟随主题的色板等于把意义删掉。
   var probe = document.createElement('div');
   probe.style.display = 'none';
   document.body.appendChild(probe);
   function resolve(name, fallback) {
-    var raw = getComputedStyle(document.body).getPropertyValue(name).trim();
+    var raw = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
     if (!raw) { return fallback; }
+    // Reset first: an unparsable value would otherwise leave the probe on the previous colour and
+    // hand back a stale answer that looks perfectly valid.
+    // 先清空：一个解析不了的值会让探针停在上一个颜色上，回传一个看起来完全正常的旧答案。
+    probe.style.color = '';
     probe.style.color = raw;
     var got = getComputedStyle(probe).color;
-    var m = got.match(/(\d+),\s*(\d+),\s*(\d+)/);
-    return m ? 'rgb(' + m[1] + ',' + m[2] + ',' + m[3] + ')' : fallback;
+    return got || fallback;
   }
-  var COLOR_MAIN = resolve('--graph-main', '#4b7a43');
-  var COLOR_EDGE = resolve('--graph-edge', '#c2c2c2');
-  // One colour per top-level column, plus a neutral for everything else. Read through the same
-  // probe so a theme change is picked up on the next mount rather than baked into the script.
+  // live asks whether the token exists at all. var(--x) with nothing behind it resolves to the
+  // guaranteed-invalid value and paints as nothing, so a missing palette would give an invisible
+  // graph rather than a wrong-coloured one. Returning an empty string here makes the caller fall
+  // back to the computed value, so the picture stays legible while the theme file remains the one
+  // place the palette is defined.
   //
-  // 每个顶层栏目一种颜色，其余归入中性色。同样经探针读取，因此换主题后下一次挂载就会更新，
-  // 而不是被烤进脚本里。
-  var SECTION_COLORS = [
-    resolve('--gsec-0', '#5f8f8b'),
-    resolve('--gsec-1', '#6f9b5e'),
-    resolve('--gsec-2', '#b07a4e'),
-    resolve('--gsec-3', '#5c7ba0'),
-    resolve('--gsec-4', '#8f6b8e'),
-    resolve('--gsec-5', '#b8913c')
-  ];
-  var SECTION_OTHER = resolve('--gsec-other', '#9a9a9a');
-  function sectionColor(idx) {
-    if (idx == null || idx < 0 || idx >= SECTION_COLORS.length) { return SECTION_OTHER; }
-    return SECTION_COLORS[idx];
+  // live 先问令牌到底存不存在。没有定义的 var(--x) 解析为无效值、画出来什么都没有，
+  // 于是「色板丢了」会表现为一张看不见的图，而不是一张颜色不对的图。
+  // 这里返回空串，让调用方退回计算值，因此图在主题文件仍是色板唯一定义处的前提下保持可读。
+  function live(name) {
+    var raw = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return raw ? 'var(' + name + ')' : '';
   }
-  document.body.removeChild(probe);
+  var SECTION_FALLBACK = ['#5f8f8b', '#6f9b5e', '#b07a4e', '#5c7ba0', '#8f6b8e', '#b8913c'];
+  var OTHER_FALLBACK = '#9a9a9a';
+  var THEME = {
+    sections: [], other: '', main: '', edge: '', accent: '', label: '',
+    foreground: '', muted: '', border: '', card: ''
+  };
+  // Only the column palette is painted through live references. Everything else the script paints
+  // is a computed value, because the script is the one choosing between two tokens (a link is
+  // either the resting grey or the accent) and a var() reference cannot express that choice.
+  //
+  // 只有栏目色板经活引用绘制。脚本画的其余颜色都是计算值，因为脚本正是那个要在两个令牌之间做选择的人
+  // （一条连线要么是静止灰、要么是强调色），而 var() 引用表达不了这个选择。
+  var LIVE = { sections: [], other: '' };
+
+  // readTheme takes one snapshot of the palette. Every token the picture depends on is here, in
+  // one place, so no call site has to guess which variable it should be reading — and so a theme
+  // switch has exactly one thing to re-read. The tokens the page CSS paints (main / label, and
+  // the four chrome ones) are part of it too: the snapshot is the whole palette, not the half this
+  // file happens to draw.
+  //
+  // readTheme 取一次色板快照。图依赖的每个令牌都在这里、只在一处，
+  // 因此没有哪个调用点需要猜自己该读哪个变量，而一次主题切换也只有一个东西要重读。
+  // 四个界面令牌（foreground / muted / border / card）也在里面，因为工具栏与选中卡片是由页面 CSS
+  // 从它们画出来的：快照是整套色板，而不是 SVG 恰好画到的那一半。
+  function readTheme() {
+    THEME.sections = [];
+    LIVE.sections = [];
+    for (var i = 0; i < SECTION_FALLBACK.length; i++) {
+      THEME.sections.push(resolve('--gsec-' + i, SECTION_FALLBACK[i]));
+      LIVE.sections.push(live('--gsec-' + i));
+    }
+    THEME.other = resolve('--gsec-other', OTHER_FALLBACK);
+    LIVE.other = live('--gsec-other');
+    THEME.main = resolve('--graph-main', '#4b7a43');
+    THEME.edge = resolve('--graph-edge', '#c2c2c2');
+    THEME.accent = resolve('--graph-accent', '#4b7a43');
+    THEME.label = resolve('--graph-label', '#8e8e90');
+    THEME.foreground = resolve('--foreground', '#34322d');
+    THEME.muted = resolve('--muted-foreground', '#858481');
+    THEME.border = resolve('--border', 'rgba(0,0,0,.12)');
+    THEME.card = resolve('--card', '#fff');
+  }
+
+  // sectionFill returns a live reference, not a colour: assigning it to an inline fill means the
+  // browser repaints the dots the instant the palette changes, without waiting for this script.
+  //
+  // sectionFill 返回的是活引用而不是颜色：把它赋给内联 fill，意味着色板一变浏览器就重画圆点，
+  // 不必等这个脚本。
+  function sectionFill(idx) {
+    if (idx == null || idx < 0 || idx >= THEME.sections.length) {
+      return LIVE.other || THEME.other;
+    }
+    return LIVE.sections[idx] || THEME.sections[idx];
+  }
+  readTheme();
+
+  // ── theme changes ──────────────────────────────────────────────────
+  // Three signals, because the theme can change three ways and any one alone leaves a reader
+  // holding a picture in the old palette:
+  //
+  //   fns:theme         the theme script's own broadcast, fired synchronously inside apply() —
+  //                     the zero-frame path for a button press;
+  //   matchMedia        the OS flipping day/night under a reader who pressed nothing;
+  //   MutationObserver  the class on <html> changing by any other route. The backstop, and the
+  //                     one signal a later edit to the theme script cannot forget to send.
+  //
+  // 三种信号，因为主题可以三种方式改变，只挂一种都会让读者手里留下一张旧色板的图：
+  //
+  //   fns:theme         主题脚本自己在 apply() 里同步广播——按下按钮的零帧路径；
+  //   matchMedia        读者没按任何东西时，操作系统自己日夜切换；
+  //   MutationObserver  <html> 上的 class 被任何其他途径改掉。兜底，也是主题脚本日后被改动时
+  //                     唯一不可能忘记发出的信号。
+  var mounts = [];
+
+  function refreshThemeColors() {
+    readTheme();
+    for (var i = 0; i < mounts.length; i++) {
+      if (mounts[i] && mounts[i].restyle) { mounts[i].restyle(); }
+    }
+  }
+
+  document.addEventListener('fns:theme', refreshThemeColors);
+
+  var darkQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+  if (darkQuery) {
+    if (darkQuery.addEventListener) { darkQuery.addEventListener('change', refreshThemeColors); }
+    else if (darkQuery.addListener) { darkQuery.addListener(refreshThemeColors); }
+  }
+
+  var themeObserver = null;
+  if (window.MutationObserver) {
+    themeObserver = new MutationObserver(refreshThemeColors);
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+  }
+
+  // The listeners are document-scoped, so their honest end is the document — not a mount: the
+  // card mount is destroyed and rebuilt on every depth change, and unhooking the theme there would
+  // leave the rebuilt graph in the palette of the one before it. pagehide is that end, and it is
+  // also what stops a bfcache-restored page from running two sets of them.
+  //
+  // 监听器属于文档，因此它们真正的终点是文档而不是某次挂载：卡片挂载会随每次深度变化被销毁重建，
+  // 在那里解绑会让重建后的图停在上一张的色板上。pagehide 才是那个终点，
+  // 它同时避免从 bfcache 恢复的页面跑着两套监听。
+  function releaseThemeListeners() {
+    document.removeEventListener('fns:theme', refreshThemeColors);
+    if (darkQuery) {
+      if (darkQuery.removeEventListener) { darkQuery.removeEventListener('change', refreshThemeColors); }
+      else if (darkQuery.removeListener) { darkQuery.removeListener(refreshThemeColors); }
+    }
+    if (themeObserver) { themeObserver.disconnect(); themeObserver = null; }
+  }
+  window.addEventListener('pagehide', function (ev) {
+    if (ev && ev.persisted) { return; }
+    releaseThemeListeners();
+  });
 
   // ── data islands ───────────────────────────────────────────────────
   function readIsland(id) {
@@ -517,7 +645,7 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
         inDegree: n.inDegree || 0, outDegree: n.outDegree || 0,
         hidden: false,
         x: (n.x || 0) * sc + ox, y: (n.y || 0) * sc + oy,
-        el: null, body: null, labelEl: null,
+        el: null, body: null, dot: null, labelEl: null,
         baseAlpha: 1, targetAlpha: 1, curAlpha: 1, active: false
       };
     });
@@ -527,7 +655,17 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
     var links = data.edges.map(function (e) {
       var line = document.createElementNS(NS, 'line');
       line.setAttribute('class', 'g-edge');
-      line.setAttribute('stroke', COLOR_EDGE);
+      // The resting colour is a computed value, not a var() reference, because this one property
+      // carries both states: a link is either the resting grey or the accent, and only the script
+      // knows which. That is why a theme switch has to reach these elements through
+      // refreshThemeColors() — the theme script dispatches inside apply() before the browser
+      // paints, so the swap still lands in the same frame.
+      //
+      // 静止色是计算值而不是 var() 引用，因为同一个属性要承载两种状态：一条连线要么是静止灰、
+      // 要么是强调色，而只有脚本知道是哪一个。这也是主题切换必须经 refreshThemeColors() 才能
+      // 到达这些元素的原因——主题脚本在 apply() 里、浏览器绘制之前就派发了事件，
+      // 因此这次替换仍落在同一帧里。
+      line.style.stroke = THEME.edge;
       gLinks.appendChild(line);
       return {
         source: e.source, target: e.target, dir: e.dir || '', hop: e.hop || 1,
@@ -574,14 +712,22 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
       var c = document.createElementNS(NS, 'circle');
       c.setAttribute('r', n.r);
       c.setAttribute('class', 'g-node-dot');
+      n.dot = c;
       // The dot's colour is its column, set as an inline style rather than as an attribute: the
       // shared stylesheet already colours every .g-node circle, and a presentation attribute
       // loses to a stylesheet rule. Inline style is the only way to win without editing the
       // theme file, which belongs to another workstream.
       //
+      // The value is a var() reference, not a resolved colour. That is what makes a theme switch
+      // instant: the browser re-resolves it on the next paint, so the dots are already the dark
+      // palette's values in the same frame the page turns dark — no event, no listener, no lag.
+      //
       // 圆点颜色即栏目，用内联样式而不是属性：共用样式表已经给每个 .g-node circle 上了色，
       // 而表现属性会输给样式表规则。不改主题文件（它属于另一条工作线）的前提下，内联样式是唯一能赢的写法。
-      c.style.fill = sectionColor(n.sectionIdx);
+      //
+      // 值是 var() 引用而不是解析好的颜色。这正是主题切换瞬时完成的原因：浏览器在下一帧重新解析它，
+      // 于是页面变暗的同一帧里圆点已经是暗色板的值——不需要事件、不需要监听、没有延迟。
+      c.style.fill = sectionFill(n.sectionIdx);
       var t = document.createElementNS(NS, 'title');
       t.textContent = n.label;
       c.appendChild(t);
@@ -626,6 +772,15 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
       }
       links.forEach(function (l) {
         l.active = id !== null && (l.source === id || l.target === id);
+        // Colour follows activity: a hovered note's links light up and the rest recede. Opacity
+        // alone reads as "fading out", which is half the message. Set here rather than in paint()
+        // because activity only ever changes on this path — paint() runs sixty times a second and
+        // was rewriting the same stroke attribute on every frame.
+        //
+        // 颜色跟随活跃状态：被悬停笔记的链接亮起，其余退开。只改不透明度读起来是「正在淡出」，那是半个信息。
+        // 写在这里而不是 paint()：活跃状态只在这条路径上变，而 paint() 每秒跑六十次，
+        // 每帧都在重写同一个 stroke 属性。
+        l.el.style.stroke = l.active ? THEME.accent : THEME.edge;
         var a = byId[l.source], b = byId[l.target];
         // A filtered-out column stays out, even while something else is highlighted: letting a
         // hidden node reappear at 14% would make the filter look like it only dims.
@@ -859,10 +1014,6 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
         l.el.setAttribute('x2', (b.x - ux / d * trim).toFixed(2));
         l.el.setAttribute('y2', (b.y - uy / d * trim).toFixed(2));
         l.el.setAttribute('stroke-opacity', l.curAlpha.toFixed(3));
-        // Colour follows activity: a hovered note's links light up and the rest recede. Opacity
-        // alone reads as "fading out", which is half the message.
-        // 颜色跟随活跃状态：被悬停笔记的链接亮起，其余退开。只改不透明度读起来是「正在淡出」，那是半个信息。
-        l.el.setAttribute('stroke', l.active ? COLOR_MAIN : COLOR_EDGE);
       }
     }
 
@@ -934,17 +1085,18 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
     // ── zoom ─────────────────────────────────────────────────────────
     var currentTransform = zoomIdentity;
 
-    function applyZoom(t) {
-      currentTransform = t;
-      gLinks.setAttribute('transform', 'translate(' + t.x + ',' + t.y + ') scale(' + t.k + ')');
-      gNodes.setAttribute('transform', 'translate(' + t.x + ',' + t.y + ') scale(' + t.k + ')');
-      var labelAlpha = labelAlphaFor(t.k);
+    // applyLabelOpacity is the caption rule, in one place: the zoom decides how bright a caption
+    // is when nothing is highlighted, and the highlight owns the captions while something is.
+    // applyZoom and restyle both call it, so a theme switch that lands mid-hover cannot drop the
+    // highlight's own rule and leave every caption at the zoom's value.
+    //
+    // applyLabelOpacity 是标签规则的唯一一处：没有高亮时由缩放决定标签多亮，有高亮时标签归高亮掌握。
+    // applyZoom 与 restyle 都调它，因此落在悬停途中的一次主题切换不会把高亮规则丢掉、
+    // 让所有标签退回缩放的值。
+    function applyLabelOpacity() {
+      var labelAlpha = labelAlphaFor(currentTransform.k);
       nodes.forEach(function (n) {
         if (!n.labelEl) { return; }
-        // While something is highlighted, the highlight owns the captions: the zoom rule would
-        // otherwise fade a neighbour's name out mid-hover, which reads as the highlight breaking.
-        //
-        // 有高亮时，标签由高亮掌握：否则缩放规则会在悬停途中把邻居的名字淡出，读起来像高亮坏了。
         if (hovered !== null) {
           var near = n.id === hovered || n.active;
           n.labelEl.setAttribute('opacity', near ? '1' : '0');
@@ -952,6 +1104,13 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
         }
         n.labelEl.setAttribute('opacity', labelAlpha);
       });
+    }
+
+    function applyZoom(t) {
+      currentTransform = t;
+      gLinks.setAttribute('transform', 'translate(' + t.x + ',' + t.y + ') scale(' + t.k + ')');
+      gNodes.setAttribute('transform', 'translate(' + t.x + ',' + t.y + ') scale(' + t.k + ')');
+      applyLabelOpacity();
     }
 
     // Zoom owns pan; the node drag below owns node dragging.
@@ -1356,7 +1515,37 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
       return nodes.filter(function (n) { return !n.hidden; }).length;
     }
 
-    return {
+    // restyle repaints every colour the script itself computed. The dots are live var()
+    // references, so the browser has already repainted those; what is left is the edge colour,
+    // which the script chooses per link from its activity, and the caption opacity, which is a
+    // value only the script knows (it depends on the current zoom and highlight).
+    //
+    // restyle 重画脚本自己算出来的每一处颜色。圆点是活的 var() 引用，浏览器已经重画过；
+    // 剩下的是连线颜色——脚本按每条边的活跃状态在两种颜色间选——以及标签不透明度，
+    // 那是只有脚本知道的值（它取决于当前缩放与高亮）。
+    function restyle() {
+      // currentColor inside the SVG follows the page's ink: the <title> fallback, and any later
+      // marker that inherits rather than declares a colour, would otherwise keep the mount-time one.
+      //
+      // SVG 内部的 currentColor 跟随页面的墨色：<title> 的兜底、以及日后任何继承而不声明颜色的标记，
+      // 否则会停在挂载时的那一个。
+      svg.style.color = THEME.foreground;
+      links.forEach(function (l) {
+        if (l.el) { l.el.style.stroke = l.active ? THEME.accent : THEME.edge; }
+      });
+      // The dots' fill is assigned again, not because it is stale — var() already repainted it —
+      // but because this is the pass that repairs a mount whose token was missing when it was
+      // built and had to fall back to a literal.
+      //
+      // 圆点的 fill 再赋一次，不是因为它是旧色——var() 已经重画过——而是因为这一遍负责修复
+      // 挂载时令牌缺失、只能退回字面值的挂载。
+      nodes.forEach(function (n) {
+        if (n.dot) { n.dot.style.fill = sectionFill(n.sectionIdx); }
+      });
+      applyLabelOpacity();
+    }
+
+    var api = {
       // Exposed so the shell can drive the depth slider without rebuilding the container.
       // 暴露给外壳，使深度滑块无需重建容器即可驱动它。
       destroy: function () {
@@ -1364,16 +1553,30 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
         simulation.stop();
         select(svg).on('.zoom', null).on('.drag', null);
         while (host.firstChild) { host.removeChild(host.firstChild); }
+        // Leave the registry. A destroyed mount that stayed in it would be restyled forever, and
+        // the simulation it holds would never be collectable.
+        //
+        // 退出登记表。留在里面的已销毁挂载会被永远重画，而它持有的模拟也永远无法回收。
+        for (var i = mounts.length - 1; i >= 0; i--) {
+          if (mounts[i] === api) { mounts.splice(i, 1); }
+        }
       },
       refit: fitNow,
       focusNode: focusNode,
       setFilter: setFilter,
       clearSelection: clearSelection,
+      restyle: restyle,
       // nodes is exposed for the toolbar's search index: it needs labels, and rebuilding that
       // list from the JSON would duplicate the id mapping.
       // nodes 暴露给工具栏的搜索索引：它需要标签，而从 JSON 重建那份列表等于把 id 映射再写一遍。
       nodes: nodes
     };
+    mounts.push(api);
+    // One pass at mount, so a graph built while the page is already dark starts in step instead of
+    // waiting for the next theme change to happen to it.
+    // 挂载时跑一遍，使一张在深色页面上建起来的图从一开始就是对的，而不是等下一次主题切换轮到它。
+    restyle();
+    return api;
   }
 
   // ── standalone page ───────────────────────────────────────────────

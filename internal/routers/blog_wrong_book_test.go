@@ -3,6 +3,9 @@ package routers
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -177,6 +180,96 @@ func TestWrongBookScriptHasNoBackticks(t *testing.T) {
 		if strings.Contains(src, "`") {
 			t.Errorf("%s contains a backtick", name)
 		}
+	}
+}
+
+// TestQuizStylesUseOnlyTheSharedTokens pins the three ways the exercise panel used to break in dark
+// mode: a border variable that exists nowhere on the site, a fourth accent colour invented for this
+// one file, and hard-coded light-only rgba fills. All three look fine on white and all three vanish
+// on #1a1a1a, which is exactly why they survived review.
+//
+// TestQuizStylesUseOnlyTheSharedTokens 钉住练习区过去在深色模式下坏掉的三种写法：一个全站都不存在的
+// 边框变量、为这一个文件自造的第四种强调色、以及只对白底成立的硬编码 rgba。三者在白底上都看不出问题，
+// 在 #1a1a1a 上全部消失——这正是它们能躲过评审的原因。
+func TestQuizStylesUseOnlyTheSharedTokens(t *testing.T) {
+	for _, banned := range []struct{ token, why string }{
+		{"--line", "no such variable exists in blog_theme.go; its fallback was a light-only warm brown"},
+		{"#a4703c", "a fourth accent colour; the site has --primary and --graph-accent and nothing else"},
+		{"rgba(", "hard-coded light-only fills; express them as color-mix over var(--muted)/var(--foreground)"},
+	} {
+		if strings.Contains(blogQuizCSS, banned.token) {
+			t.Errorf("blogQuizCSS still contains %q: %s", banned.token, banned.why)
+		}
+		if strings.Contains(blogQuizScript, banned.token) {
+			t.Errorf("blogQuizScript still contains %q: %s", banned.token, banned.why)
+		}
+	}
+
+	// Removing the invented token is only half the fix: the borders have to be drawn with the real
+	// one, or the panel ends up with no border at all in both themes.
+	//
+	// 删掉那个不存在的变量只是一半：边框必须用真实的那一个画，否则两种主题下都没边框。
+	if !strings.Contains(blogQuizCSS, "border:1px solid var(--border)") {
+		t.Error("blogQuizCSS does not draw its borders with var(--border)")
+	}
+}
+
+// TestWrongBookCSSInheritsTheSharedPalette: the six column colours belong to blog_theme.go, where
+// they are written once in all three dark-mode tracks. A second copy in this file is how two pages
+// start drifting apart, and a page-level copy of html.dark is how "follow the system" silently
+// stops working for this page only.
+//
+// TestWrongBookCSSInheritsTheSharedPalette：六个栏目色属于 blog_theme.go，在那里的三条暗色轨道上
+// 各写一次。在本文件里再写一份，就是两个页面开始分叉的起点；而在页面级复制一份 html.dark，
+// 就是「跟随系统」只对这一个页面无声失效的起点。
+func TestWrongBookCSSInheritsTheSharedPalette(t *testing.T) {
+	for _, banned := range []string{
+		"--gsec-0:", "--gsec-other:", // a second declaration of the palette
+		"#a4574a", "#4f7f4f", "#5a8c5a", "#aa5a50", // the second and third greens and reds
+	} {
+		if strings.Contains(blogWrongBookCSS, banned) {
+			t.Errorf("blogWrongBookCSS still declares %q; the palette and the state colours belong to blog_theme.go", banned)
+		}
+	}
+
+	// Deleting the copy must not delete the feature with it: the dots still have to read the shared
+	// variables, otherwise every column would render as a transparent circle.
+	//
+	// 删副本不能把功能一起删掉：圆点仍得读共用变量，否则每个栏目都会渲染成一个透明圆圈。
+	if !strings.Contains(blogWrongBookCSS, "var(--gsec-0)") {
+		t.Error("blogWrongBookCSS no longer reads var(--gsec-0); the column dots would lose their colour")
+	}
+}
+
+// TestQuizAndWrongBookScriptsParse hands both scripts to the browser's own parser. The Go compiler
+// cannot see inside a raw string, so a stray brace or a half-finished edit ships as a page where
+// every button does nothing, and nothing in `go test` would notice.
+//
+// TestQuizAndWrongBookScriptsParse 把两段脚本交给浏览器自己的解析器。Go 编译器看不进原始字符串，
+// 因此一个多余的括号或一次改了一半的编辑会以「页面上每个按钮都失效」的形式上线，而 `go test` 毫无察觉。
+func TestQuizAndWrongBookScriptsParse(t *testing.T) {
+	nodeCheck(t, "blogQuizScript", blogQuizScript)
+	nodeCheck(t, "blogWrongBookScript", blogWrongBookScript)
+}
+
+// nodeCheck runs `node --check` over one script. It skips rather than fails when node is missing:
+// a machine without node can still run every other test in this package, and a red build there
+// would say nothing about the code.
+//
+// nodeCheck 对一段脚本跑 `node --check`。机器上没有 node 时跳过而不是失败：没有 node 的机器仍能跑完
+// 这个包里其它所有测试，而在那种机器上报红并不能说明代码有任何问题。
+func nodeCheck(t *testing.T, name, src string) {
+	t.Helper()
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skipf("node is not on PATH; skipping the syntax check of %s", name)
+	}
+	file := filepath.Join(t.TempDir(), name+".js")
+	if err := os.WriteFile(file, []byte(src), 0o600); err != nil {
+		t.Fatalf("write %s: %v", name, err)
+	}
+	if out, err := exec.Command(node, "--check", file).CombinedOutput(); err != nil {
+		t.Fatalf("%s does not parse: %v\n%s", name, err, out)
 	}
 }
 

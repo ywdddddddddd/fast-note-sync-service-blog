@@ -319,3 +319,428 @@ func TestBlogPostTemplateCarriesTheEnhancements(t *testing.T) {
 		t.Error("blogPostEnhanceJS 里出现了反引号：Go 原始字符串会被提前结束")
 	}
 }
+
+// ── WP-D 守卫：全站唯一真相令牌、第三轨、顶栏三件套、图片圆角、动效总闸 ──────
+
+// cssRuleBody returns the declaration block of the first rule whose selector is exactly sel.
+//
+// Brace-matched rather than "up to the next closing brace": a rule nested inside @media would
+// otherwise be truncated at the inner brace and the assertion would silently pass on half a block.
+//
+// cssRuleBody 返回第一条选择器恰为 sel 的规则的声明块内容。
+// 用花括号配对而不是「找到下一个右括号」：@media 里嵌套的规则会让后者提前收尾，
+// 断言于是只检查了半块内容还照样通过。
+func cssRuleBody(css, sel string) (string, bool) {
+	at := strings.Index(css, sel+"{")
+	if at < 0 {
+		return "", false
+	}
+	open := at + len(sel)
+	depth := 0
+	for i := open; i < len(css); i++ {
+		switch css[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return css[open+1 : i], true
+			}
+		}
+	}
+	return "", false
+}
+
+// cssRuleBodyContaining is cssRuleBody for a selector that appears more than once: it returns the
+// first block that also contains marker.
+//
+// A selector legitimately appears twice in this stylesheet — once in the shared 44px hit-area list
+// (which only sets position:relative) and once as its own appearance rule. Reading the first match
+// would assert against the wrong block and pass on nothing.
+//
+// cssRuleBodyContaining 是给「选择器出现不止一次」的情况用的 cssRuleBody：返回第一块同时包含
+// marker 的声明块。
+//
+// 同一个选择器在本样式表里合法地出现两次——一次在共用的 44px 热区清单里（只设 position:relative），
+// 一次是它自己的外观规则。读第一处会断言错块，且什么也没验证到。
+func cssRuleBodyContaining(css, sel, marker string) (string, bool) {
+	for i := 0; ; {
+		at := strings.Index(css[i:], sel+"{")
+		if at < 0 {
+			return "", false
+		}
+		at += i
+		body, ok := cssRuleBody(css[at:], sel)
+		if ok && strings.Contains(body, marker) {
+			return body, true
+		}
+		i = at + len(sel) + 1
+	}
+}
+
+// cssVarValue reads one custom property out of a declaration block.
+// cssVarValue 从声明块里取一个自定义属性的值。
+func cssVarValue(body, name string) string {
+	i := strings.Index(body, name+":")
+	if i < 0 {
+		return ""
+	}
+	rest := body[i+len(name)+1:]
+	if j := strings.IndexAny(rest, ";}"); j >= 0 {
+		rest = rest[:j]
+	}
+	return strings.TrimSpace(rest)
+}
+
+// cssSelectorsWithPrefix collects every selector that begins with prefix, whitespace-normalised.
+//
+// Normalised because a selector may be wrapped across lines; comparing raw text would then report
+// a formatting difference as a missing twin.
+//
+// cssSelectorsWithPrefix 收集所有以 prefix 开头的选择器，并把空白归一化。
+// 归一化是因为选择器可能跨行书写，直接比原文会把一处排版差异报成「缺少孪生规则」。
+func cssSelectorsWithPrefix(src, prefix string) map[string]bool {
+	out := map[string]bool{}
+	for i := 0; ; {
+		at := strings.Index(src[i:], prefix)
+		if at < 0 {
+			break
+		}
+		at += i
+		i = at + len(prefix)
+		open := strings.Index(src[i:], "{")
+		if open < 0 {
+			break
+		}
+		open += i
+		sel := src[i:open]
+		if strings.ContainsAny(sel, ";}") {
+			continue
+		}
+		out[strings.Join(strings.Fields(sel), " ")] = true
+	}
+	return out
+}
+
+// TestBlogCSSColumnPaletteHasThreeTracks pins the one thing every page now depends on: the six
+// column colours are declared in blog_theme.go, and in all of its theme tracks.
+//
+// Why this is not cosmetic. The palette used to exist twice — a byte-identical copy in
+// blog_graph_fragment.go and another in blog_wrong_book.go — because each page file was written
+// by a different workstream. Two copies of "which colour is 口腔修复学" is how the same column ends
+// up two different colours on two pages, and the reader has to memorise two legends.
+//
+// The three-track part is the failure this repository keeps re-learning: a rule written only under
+// html.dark never applies to a reader who has not touched the theme button, and that is almost
+// everybody. The system track is html:not(.light) inside the media query.
+//
+// TestBlogCSSColumnPaletteHasThreeTracks 钉住所有页面现在都依赖的一件事：
+// 六个栏目色声明在 blog_theme.go 里，且在它的每一条主题轨道上。
+//
+// 为什么这不是装饰问题。这份色板曾经有两份——blog_graph_fragment.go 一份、blog_wrong_book.go
+// 一份，逐字节相同——因为两个页面文件属于两条工作线。「口腔修复学是哪种颜色」有两个副本，
+// 就是同一个栏目在两个页面上是两种颜色的起点，而读者得记住两套图例。
+//
+// 三轨那一半是这个仓库反复重新学到的故障：只写在 html.dark 下的规则，对从没点过主题键的读者
+// 永远不生效，而那是绝大多数人。系统轨道是媒体查询里的 html:not(.light)。
+func TestBlogCSSColumnPaletteHasThreeTracks(t *testing.T) {
+	tracks := []struct{ name, sel string }{
+		{"浅色 :root", ":root"},
+		{"显式深色 html.dark", "html.dark"},
+		{"显式亮色 html.light", "html.light"},
+		{"跟随系统 html:not(.light)", "html:not(.light)"},
+	}
+	tokens := []string{
+		"--gsec-0", "--gsec-1", "--gsec-2", "--gsec-3", "--gsec-4", "--gsec-5", "--gsec-other",
+	}
+
+	got := map[string]map[string]string{}
+	for _, tr := range tracks {
+		body, ok := cssRuleBody(blogCSS, tr.sel)
+		if !ok {
+			t.Fatalf("%s：blogCSS 里找不到这条规则", tr.name)
+		}
+		got[tr.name] = map[string]string{}
+		for _, tok := range tokens {
+			v := cssVarValue(body, tok)
+			if v == "" {
+				t.Errorf("%s 缺少 %s：栏目色板必须四条轨道齐全，"+
+					"只写 html.dark 的覆盖对「跟随系统」的读者永远不生效", tr.name, tok)
+				continue
+			}
+			got[tr.name][tok] = v
+		}
+	}
+
+	// 「齐全」不能只是把同一组值抄四遍：浅色与深色必须真的不同，否则夜间节点会糊成一片暗块，
+	// 而「颜色即栏目」正是这张图的全部意义。
+	light := got["浅色 :root"]["--gsec-0"]
+	dark := got["显式深色 html.dark"]["--gsec-0"]
+	if light != "" && light == dark {
+		t.Errorf("--gsec-0 在浅色与深色下同为 %q：深色轨道必须提亮，否则节点在深墨底上分不开", light)
+	}
+	if sys := got["跟随系统 html:not(.light)"]["--gsec-0"]; sys != dark {
+		t.Errorf("跟随系统的 --gsec-0 = %q，显式深色 = %q：两条暗色轨道必须同值，"+
+			"否则点过主题键与没点过的人看到两种夜间配色", sys, dark)
+	}
+	if lit := got["显式亮色 html.light"]["--gsec-0"]; lit != light {
+		t.Errorf("显式亮色的 --gsec-0 = %q，:root = %q：两条亮色轨道必须同值", lit, light)
+	}
+}
+
+// TestBlogCSSEveryDarkRuleHasASystemTwin is the recurrence guard from the audit's appendix:
+// every `html.dark X` selector in the stylesheet must have an `html:not(.light) X` twin.
+//
+// This is the single most repeated bug in this file. `html.dark` matches only readers who pressed
+// the theme button; the default state adds no class at all, so a dark-only override is invisible
+// to the majority. Two of them shipped in the list page (the pinned seal and the cover opacity)
+// and were caught by hand.
+//
+// TestBlogCSSEveryDarkRuleHasASystemTwin 是审计附录里那条防复发守卫：
+// 样式表里每个 `html.dark X` 选择器都必须有一个 `html:not(.light) X` 的孪生兄弟。
+//
+// 这是本文件里复发次数最多的缺陷。`html.dark` 只匹配按过主题键的读者；默认状态一个类都不加，
+// 因此只写暗色的覆盖对大多数人是不可见的。列表页曾经同时出现两处（置顶印章与封面不透明度），
+// 是靠人工发现的。
+func TestBlogCSSEveryDarkRuleHasASystemTwin(t *testing.T) {
+	src := stripCSSCommentsForTest(blogCSS)
+
+	darks := cssSelectorsWithPrefix(src, "html.dark ")
+	if len(darks) == 0 {
+		t.Fatal("一条 html.dark 组件规则都没找到：这条守卫会永远通过，等于没有")
+	}
+	twins := cssSelectorsWithPrefix(src, "html:not(.light) ")
+
+	for sel := range darks {
+		if twins[sel] {
+			continue
+		}
+		t.Errorf("`html.dark %s` 没有孪生兄弟 `html:not(.light) %s`：\n"+
+			"  只写 html.dark 的覆盖对「跟随系统」的读者永远不生效——而那是不点主题键的绝大多数人。\n"+
+			"  补一条 @media (prefers-color-scheme:dark){ html:not(.light) %s{…} }。",
+			sel, sel, sel)
+	}
+}
+
+// TestBlogCSSDarkThirdTrack pins the two component-level third tracks by name, on top of the
+// general twin guard above: the general guard proves *a* twin exists, these prove the twin says
+// what the design says.
+//
+// TestBlogCSSDarkThirdTrack 在上面的通用守卫之外，按名字钉住两处组件级第三轨：
+// 通用守卫只证明「有孪生规则」，这里证明孪生规则写的是设计要求的那些值。
+func TestBlogCSSDarkThirdTrack(t *testing.T) {
+	for _, want := range []struct{ sel, why string }{
+		{"html:not(.light) .card-pin{",
+			"跟随系统的暗色下，置顶印章仍是亮色版的 22% / 7%，与「置顶」这个语义不匹配"},
+		{"html:not(.light) .post-card .cover{opacity:.52}",
+			"跟随系统的暗色下，封面仍是亮色版的 .60 —— 正是注释里判定为越过那条线的那一档"},
+		{"html:not(.light) .post-card:hover .cover{opacity:.62}",
+			"悬停档也要跟着走，否则指针一过封面就跳回亮色值"},
+	} {
+		if !strings.Contains(blogCSS, want.sel) {
+			t.Errorf("blogCSS 缺少 %q：%s", want.sel, want.why)
+		}
+	}
+	// 孪生规则不能取代原规则：显式深色仍然要命中。
+	for _, want := range []string{
+		"html.dark .card-pin{",
+		"html.dark .post-card .cover{opacity:.52}",
+		"html.dark .post-card:hover .cover{opacity:.62}",
+	} {
+		if !strings.Contains(blogCSS, want) {
+			t.Errorf("blogCSS 缺少 %q：补第三轨不等于可以删掉显式深色那一轨", want)
+		}
+	}
+}
+
+// TestBlogThemeScriptBroadcastsTheme pins the contract WP-B and WP-C build on: apply() announces
+// the new theme on document as `fns:theme`.
+//
+// Without it, any component that resolves CSS variables into JS constants at mount time keeps
+// painting the old theme's colours. The graph engine is exactly that component: it writes node
+// fills as SVG attributes, so after a theme switch the page turns dark while every node stays a
+// colour tuned for white paper — and the darkened palette is never read.
+//
+// TestBlogThemeScriptBroadcastsTheme 钉住 WP-B 与 WP-C 依赖的契约：apply() 在 document 上广播
+// `fns:theme`。
+//
+// 没有它，任何在挂载时把 CSS 变量解析成 JS 常量的组件都会继续画旧主题的颜色。图谱引擎正是
+// 这样一个组件：节点填充写成 SVG 属性，因此切主题后页面变暗、而每个节点仍是「为白纸调的」颜色，
+// 暗色版色板永远不会被读到。
+func TestBlogThemeScriptBroadcastsTheme(t *testing.T) {
+	want := "document.dispatchEvent(new CustomEvent('fns:theme', { detail: { mode: m } }))"
+	if !strings.Contains(blogThemeScript, want) {
+		t.Fatalf("blogThemeScript 没有广播 fns:theme：找不到 %q", want)
+	}
+
+	// 广播必须在类落定之后。写在前面的话，监听者读到的还是上一套类。
+	cls := strings.Index(blogThemeScript, "h.classList.add('dark')")
+	ev := strings.Index(blogThemeScript, "CustomEvent('fns:theme'")
+	if cls < 0 || ev < 0 || ev < cls {
+		t.Errorf("fns:theme 的广播位置（%d）不在主题类落定（%d）之后：监听者会读到上一套类", ev, cls)
+	}
+
+	// 「跟随系统」的读者不会点主题键，他们的主题变化来自操作系统。那条路径也必须广播。
+	if !strings.Contains(blogThemeScript, "prefers-color-scheme:dark") {
+		t.Error("blogThemeScript 没有监听 prefers-color-scheme:dark：跟随系统的读者永远不会收到 fns:theme")
+	}
+	if !strings.Contains(blogThemeScript, "apply('system')") {
+		t.Error("系统主题变化时没有重跑 apply('system')：内联底色与主题键标题都会停在旧值")
+	}
+}
+
+// TestBlogCSSNavSearchBtnMatchesTopbar pins the top-bar three-piece alignment.
+//
+// The search button used to be 28px tall with an 8.8px radius and a 12px label, sitting between a
+// 32px theme button and a 36px burger: a visible three-step staircase on the right of the bar, and
+// the only top-bar control the 44px hit-area rule did not catch.
+//
+// TestBlogCSSNavSearchBtnMatchesTopbar 钉住顶栏三件套的对齐。
+//
+// 搜索钮曾经是 28px 高、8.8px 圆角、12px 字号，夹在 32px 的主题键与 36px 的汉堡之间：
+// 顶栏右侧一条肉眼可见的三级阶梯，而且它是 44px 热区规则唯一没接住的顶栏控件。
+func TestBlogCSSNavSearchBtnMatchesTopbar(t *testing.T) {
+	// .nav-search-btn 出现两次：一次在 44px 热区的选择器清单里（只有 position:relative），
+	// 一次是它自己的外观规则。这里要的是后者，所以取第一块含 min-height 的。
+	body, ok := cssRuleBodyContaining(blogCSS, ".nav-search-btn", "min-height:32px")
+	if !ok {
+		t.Fatal("blogCSS 里找不到 .nav-search-btn 的外观规则（含 min-height:32px）")
+	}
+	for _, want := range []string{
+		"min-height:32px",    // 与 .theme-btn 同高
+		"border-radius:8px",  // 与 .theme-btn 同圆角
+		"font-size:.8125rem", // 与 .topnav a 同字号
+		"padding:.34rem .55rem",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf(".nav-search-btn 缺少 %q：顶栏右侧会出现「搜索 / 主题 / 汉堡」三级阶梯", want)
+		}
+	}
+	// 44px 热区：它必须被那条统一规则接住，否则它是顶栏里唯一点不中的控件。
+	if !strings.Contains(blogCSS, ".nav-search-btn::after") {
+		t.Error("blogCSS 没有把 .nav-search-btn 纳入 44px 触控热区规则")
+	}
+}
+
+// TestBlogAskNewHasNoPressScale pins the three defects fixed on the 新对话 button.
+//
+//   - Two `margin-left:auto` in one flex row make flexbox split the free space between them, so
+//     the button drifts to the middle of the title bar instead of sitting next to 关闭.
+//   - `:active{transform:scale(.97)}` is the exact bug the theme's own comment (see
+//     .graphcard-icon) calls out: the button shrinks under the pointer, the pointer ends up
+//     outside the shrunken box, and the browser decides it was never a click.
+//   - 44px of visual height makes the title bar 13px taller, and on a phone that 13px comes out of
+//     the conversation area, because the panel's height is min(92vh, …).
+//
+// TestBlogAskNewHasNoPressScale 钉住「新对话」上修掉的三个缺陷。
+//
+//   - 同一 flex 行里两个 `margin-left:auto` 会让 flexbox 把剩余空间均分，按钮于是飘到标题栏
+//     中段，而不是紧挨着「关闭」。
+//   - `:active{transform:scale(.97)}` 正是主题自己那条注释（见 .graphcard-icon）点名的 bug：
+//     按钮在指针下缩小，指针落到缩小后的盒子之外，浏览器判定这从来不是一次点击。
+//   - 44px 的视觉高度把标题栏撑高 13px，而手机上那 13px 是从对话区里扣的——
+//     面板高度是 min(92vh, …)。
+func TestBlogAskNewHasNoPressScale(t *testing.T) {
+	// 整块样式从 st.textContent 开始：.ask-head-acts（动作组）声明在 .ask-new 之前，
+	// 只从 .ask-new{ 起截会漏掉它，而「双 margin-left:auto」正是要在这块里数的。
+	start := strings.Index(blogAskScript, "st.textContent =")
+	end := strings.Index(blogAskScript, "document.head.appendChild(st)")
+	if start < 0 || end < 0 || end < start {
+		t.Fatal("blogAskScript 里找不到 .ask-new 的样式块")
+	}
+	// 只数真正会进样式表的行：注释里提到 margin-left:auto 是在解释这条规则，
+	// 把它算进去会让守卫在「已经修好」的代码上报错。
+	var css strings.Builder
+	for _, line := range strings.Split(blogAskScript[start:end], "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		css.WriteString(line)
+		css.WriteString("\n")
+	}
+	block := css.String()
+
+	if strings.Contains(block, "scale(") {
+		t.Error(".ask-new 的样式块里出现了 scale(：按下缩放会让指针落到缩小后的区域之外，" +
+			"浏览器判定这不是一次 click ——「按下去有动效、功能没反应」")
+	}
+	if !strings.Contains(block, "min-height:1.9rem") {
+		t.Error(".ask-new 没有改成 min-height:1.9rem：44px 会把标题栏撑高 13px，从手机对话区里扣")
+	}
+	if !strings.Contains(block, "inset:-7px") {
+		t.Error(".ask-new 没有用 ::after{inset:-7px} 补 44px 热区：视觉高度降下来之后热区必须补回去")
+	}
+	if !strings.Contains(block, ".ask-head-acts{") {
+		t.Error(".ask-new 没有包进 .ask-head-acts 动作组：margin-left:auto 会与 .ask-close 的那个均分空间")
+	}
+	if n := strings.Count(block, "margin-left:auto"); n != 1 {
+		t.Errorf(".ask-new 样式块里 margin-left:auto 出现 %d 次，应当只有外层动作组那一次；"+
+			"同一 flex 行里两个 auto 左边距会把按钮推到标题栏中段", n)
+	}
+	if !strings.Contains(block, "prefers-reduced-motion:reduce") {
+		t.Error(".ask-new 没有 prefers-reduced-motion 降级：它的 .18s 过渡会照常执行")
+	}
+}
+
+// TestBlogCSSImageRadiusAndScrims pins the P2 tidy-up: two image radii instead of four, tokenised
+// scrims instead of hard-coded black, dvh instead of a vh max-height that fights it, and the
+// reduced-motion tail gate.
+//
+// TestBlogCSSImageRadiusAndScrims 钉住 P2 的收口：图片圆角两档而不是四档、遮罩走令牌而不是硬编码
+// 黑色、用 dvh 而不是与它打架的 vh max-height、以及减少动效的收尾总闸。
+func TestBlogCSSImageRadiusAndScrims(t *testing.T) {
+	// 正文插图与图注图同一档。
+	if !strings.Contains(blogCSS, "img{max-width:100%;height:auto;border-radius:.6rem}") {
+		t.Error("全局 img 圆角不是 .6rem：正文插图与图注图会差 1.6px，同一页里出现两种角")
+	}
+	if !strings.Contains(blogCSS, ".post-body figure.post-fig img{margin:0;border-radius:.6rem}") {
+		t.Error("图注图圆角不是 .6rem：与正文插图不一致")
+	}
+	// 封面两处同一档：桌面 16px，移动端也必须 16px。
+	if !strings.Contains(blogCSS, ".hero-img{border-radius:16px}") {
+		t.Error("移动端 .hero-img 圆角不是 16px：与 .post-card .cover 的 16px 不一致")
+	}
+	if strings.Contains(blogCSS, ".hero-img{border-radius:12px}") {
+		t.Error("移动端 .hero-img 又回到 12px")
+	}
+
+	// 全屏对照层：dvh 与 vh 混用会让移动端地址栏收起时的结果被 max-height 顶回去。
+	panel, ok := cssRuleBody(blogCSS, ".table-full-panel")
+	if !ok {
+		t.Fatal("blogCSS 里找不到 .table-full-panel")
+	}
+	if !strings.Contains(panel, "max-height:88dvh") {
+		t.Error(".table-full-panel 的 max-height 不是 88dvh：vh 会在地址栏收起时把 dvh 的结果顶回去")
+	}
+	if strings.Contains(panel, "88vh") {
+		t.Error(".table-full-panel 仍然写着 88vh")
+	}
+
+	// 遮罩：全站一律基于 --foreground，夜间提亮而不是压暗。
+	layer, ok := cssRuleBody(blogCSS, ".table-full-layer")
+	if !ok {
+		t.Fatal("blogCSS 里找不到 .table-full-layer")
+	}
+	if !strings.Contains(layer, "color-mix(in srgb,var(--foreground) 38%,transparent)") {
+		t.Error(".table-full-layer 的遮罩不是基于 var(--foreground)：硬编码黑色在深色页面上等于没有遮罩")
+	}
+	if strings.Contains(layer, "#141310") {
+		t.Error(".table-full-layer 仍然硬编码 #141310")
+	}
+
+	// 已读的四级标题：.92 与 .6 叠乘后是 .552，淡到几乎看不见。
+	if !strings.Contains(blogCSS, ".toc a.readed.toc-h4{opacity:.75}") {
+		t.Error("缺少 .toc a.readed.toc-h4{opacity:.75}：已读的 h4 会淡到接近不可见")
+	}
+
+	// 减少动效的收尾总闸。
+	for _, want := range []string{
+		".post-crumbs a,.nav-search-btn,",
+		".table-full{transition:none;animation:none}",
+	} {
+		if !strings.Contains(blogCSS, want) {
+			t.Errorf("prefers-reduced-motion 收尾总闸缺少 %q", want)
+		}
+	}
+}

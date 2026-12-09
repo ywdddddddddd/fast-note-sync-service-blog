@@ -68,6 +68,18 @@ const blogThemeScript = `
       b.setAttribute('data-mode', m);
       b.setAttribute('title', m === 'system' ? '主题：跟随系统' : (m === 'dark' ? '主题：暗色' : '主题：亮色'));
     }
+    // 广播。切换主题只改了根元素上的类，而任何在挂载时把 CSS 变量解析成 JS 常量的脚本
+    // （图谱引擎正是如此）都读不到这个变化：它画在 SVG 属性上的填充色是旧主题的，
+    // 深色底上会糊成一片暗块，而暗色版的 --gsec-* 永远不会被用上。
+    //
+    // 事件在最后一步发出：监听者读到的一定是已经落定的类与内联底色，不需要自己等一帧。
+    // detail 带上模式，是因为「跟随系统」时根本没有任何类可读 —— 只能靠这个值判断。
+    //
+    // Broadcast. A theme switch only flips a class on the root element, so any script that
+    // resolved CSS variables into JS constants at mount time never learns about it — the graph
+    // engine paints its fills as SVG attributes, so it would keep the light-theme colours on a
+    // dark page. Dispatched last, so a listener always reads settled classes.
+    try { document.dispatchEvent(new CustomEvent('fns:theme', { detail: { mode: m } })); } catch (e) {}
   }
   window.fnsApplyTheme = apply;
   apply(mode());
@@ -520,10 +532,19 @@ const blogThemeScript = `
       }
     })();
   });
-  if (window.matchMedia && window.matchMedia('(prefers-color-scheme:dark)').addEventListener) {
-    window.matchMedia('(prefers-color-scheme:dark)').addEventListener('change', function () {
-      if (mode() === 'system') { apply('system'); }
-    });
+  // 系统主题变化：只有「跟随系统」的读者需要跟随，手动选过的那批人被自己的选择钉住。
+  // 这里重跑 apply('system') 而不是直接广播 —— apply 会重写内联底色、同步主题键的标题，
+  // 并顺带发出 fns:theme，画布组件因此 0ms 跟着变色，不需要各自再听一次媒体查询。
+  //
+  // A system change only matters to readers on 'system'; anyone who picked a mode is pinned by
+  // that choice. Re-running apply('system') rewrites the inline background, resyncs the theme
+  // button's title, and emits fns:theme as a side effect — so canvas components follow at once
+  // instead of each one listening to the media query itself.
+  if (window.matchMedia) {
+    var darkMQ = window.matchMedia('(prefers-color-scheme:dark)');
+    var onSystemTheme = function () { if (mode() === 'system') { apply('system'); } };
+    if (darkMQ.addEventListener) { darkMQ.addEventListener('change', onSystemTheme); }
+    else if (darkMQ.addListener) { darkMQ.addListener(onSystemTheme); }
   }
 })();
 `

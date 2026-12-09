@@ -55,16 +55,22 @@ const blogSearchCSS = `
   color:var(--foreground);font-size:.8125rem;text-decoration:none;
   transition:border-color .18s ease,background .18s ease,color .18s ease;
 }
+/* 选中 = 淡染，不是实心填充。
+   全站「选中」只有一种语言：.nav-item.on 与 .toc a.on 都是「主色 5–8% 的底 + 主色边框」，
+   没有一处实心块。搜索筛选块曾经是唯一一枚实心黑药丸，在一行浅色药丸里像一个洞。
+   文字保持 --foreground 而不是 --primary-foreground：淡染底上的反白文字在浅色模式下等于不可见。 */
 .search-chip:hover{border-color:var(--primary)}
-.search-chip.is-on{background:var(--primary);border-color:var(--primary);color:var(--primary-foreground)}
+.search-chip.is-on{background:color-mix(in srgb,var(--primary) 8%,transparent);
+  border-color:color-mix(in srgb,var(--primary) 45%,transparent);color:var(--foreground)}
 .search-chip-n{font-size:.6875rem;color:var(--muted-foreground);font-variant-numeric:tabular-nums}
-.search-chip.is-on .search-chip-n{color:color-mix(in srgb,var(--primary-foreground) 70%,transparent)}
 
 .search-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:.5rem}
 .search-hit{margin:0}
 .search-hit-link{
   display:flex;flex-direction:column;gap:.35rem;padding:.85rem 1rem;
-  border:1px solid var(--border);border-radius:var(--radius);background:var(--card);
+  /* 1rem 是卡片刻度（.card / .panel / .post-card 都是 16px）。--radius 是控件刻度 8px，
+     用在这里会让结果卡比全站任何一张卡都锐一半。 */
+  border:1px solid var(--border);border-radius:1rem;background:var(--card);
   text-decoration:none;color:inherit;
   transition:border-color .18s ease,transform .18s ease,background .18s ease;
 }
@@ -82,10 +88,25 @@ const blogSearchCSS = `
   display:block;font-size:.8125rem;line-height:1.75;color:var(--muted-foreground);
   overflow:hidden;text-overflow:ellipsis;
 }
-.search-hit-snip mark,.search-panel mark{
-  padding:0 .12em;border-radius:.2em;
-  background:color-mix(in srgb,var(--primary) 16%,transparent);
+/* <mark> 只有一种颜色：正是主题在 blog_theme.go 里写明的「唯一允许使用黄色的位置」。
+   同一个语义元素在正文是暖黄、在搜索是主色淡染，是读者最容易发现的那种不一致。
+   浅色用主题原值（.post-body mark 的 55% 暖黄）；三条暗色到达路径
+   （显式 dark、显式 light、跟随系统）里压成暗底高对比的暖琥珀淡染。 */
+.search-hit-snip mark,.sp-hit-snip mark{
+  padding:0 .12em;border-radius:.2rem;
+  background:color-mix(in srgb,#f5d76e 55%,transparent);
   color:inherit;font-weight:600;
+}
+html.dark .search-hit-snip mark,html.dark .sp-hit-snip mark{
+  background:color-mix(in srgb,#f5d76e 28%,transparent);color:var(--foreground);
+}
+html.light .search-hit-snip mark,html.light .sp-hit-snip mark{
+  background:color-mix(in srgb,#f5d76e 55%,transparent);color:inherit;
+}
+@media (prefers-color-scheme:dark){
+  html:not(.light) .search-hit-snip mark,html:not(.light) .sp-hit-snip mark{
+    background:color-mix(in srgb,#f5d76e 28%,transparent);color:var(--foreground);
+  }
 }
 .search-hit-path{font-size:.6875rem;color:var(--muted-foreground);opacity:.85}
 
@@ -101,20 +122,33 @@ const blogSearchCSS = `
 .search-tips{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:.5rem;
   font-size:.8125rem;color:var(--muted-foreground);line-height:1.8}
 
+/* 窄屏热区：筛选芯片在手机上是指尖唯一能点的东西，34px 低于 44px 下界。
+   输入框与搜索键已经是 44px，这里只补芯片。 */
+@media (max-width:860px){
+  .search-chip{min-height:44px}
+}
+
 /* ── Spotlight 浮窗 ──────────────────────────────────────────────────── */
 .sp-root{position:fixed;inset:0;z-index:80;display:none}
 .sp-root.is-open{display:block}
-.sp-veil{position:absolute;inset:0;background:color-mix(in srgb,#000 34%,transparent);
+/* 遮罩基色是 --foreground，不是黑色。
+   全站遮罩（.fns-scrim 26% / .ask-backdrop 22% / .graph-backdrop 34% / .feed-pop-wrap 34%）
+   全部基于 --foreground：亮色下它是深褐→压暗，暗色下它是暖白→**提亮**。
+   这正是「压下去」在两套主题下都成立的方式；而纯黑 34% 叠在 #1a1a1a 上≈#111，
+   与页面底色几乎不可分，浮窗看起来没有遮罩。 */
+.sp-veil{position:absolute;inset:0;background:color-mix(in srgb,var(--foreground) 34%,transparent);
   opacity:0;transition:opacity .22s ease;backdrop-filter:blur(2px)}
 .sp-root.is-in .sp-veil{opacity:1}
+/* 与 .graph-panel / .ask-panel（--ask-r）同一档浮层：圆角 1.15rem、纯 var(--card)、
+   同一枚阴影。这两个面板都不做毛玻璃（只有贴底/贴视口的常驻件才做），
+   而 14px 落在圆角刻度的任何一档之外。 */
 .sp-panel{
   position:absolute;left:50%;top:12vh;transform:translate(-50%,-8px) scale(.99);
   width:min(640px,calc(100vw - 2rem));max-height:min(72vh,34rem);
   display:flex;flex-direction:column;overflow:hidden;
-  border:1px solid var(--border);border-radius:14px;
-  background:color-mix(in srgb,var(--card) 88%,transparent);
-  backdrop-filter:blur(18px) saturate(140%);
-  box-shadow:0 24px 70px rgba(0,0,0,.28),0 2px 8px rgba(0,0,0,.08);
+  border:1px solid var(--border);border-radius:1.15rem;
+  background:var(--card);
+  box-shadow:0 24px 70px rgba(0,0,0,.22);
   opacity:0;transition:opacity .22s ease,transform .3s cubic-bezier(.22,1,.36,1);
 }
 .sp-root.is-in .sp-panel{opacity:1;transform:translate(-50%,0) scale(1)}
@@ -177,19 +211,28 @@ const blogSearchCSS = `
   font-family:inherit;font-size:.625rem;text-align:center;line-height:1.6;
 }
 .sp-all{
+  /* 44px 热区，手法与主题一致（blog_theme.go:1074-1102）：
+     只扩大命中区，不改布局——伪元素从盒子里向外撑出一圈，透明、不占布局，视觉零变化。
+     它是页脚里的一枚文字链接，与主题的 .footer a 同类，因此与它们用同一个手法，而不是
+     把盒子本身撑高：真盒子会把这个 37px 的页脚撑到 62px，而 44px 是手指的下界，不是文字尺寸。 */
+  position:relative;
   margin-left:auto;display:inline-flex;align-items:center;min-height:32px;padding:0 .55rem;
   border-radius:.4rem;color:var(--primary);font-weight:600;text-decoration:none;
   transition:background .16s ease;
+}
+.sp-all::after{
+  content:"";position:absolute;left:-6px;right:-6px;top:50%;height:44px;transform:translateY(-50%);
 }
 .sp-all:hover{background:var(--accent)}
 
 /* 移动端：贴合视口顶部的全宽面板。
    ≤860px 时不居中悬浮而是铺满宽度并贴顶——手指够不到屏幕中段，而软键盘会把
-   居中的浮窗顶到看不见的地方。高度由 JS 按 visualViewport 写入，这里只给兜底。 */
+   居中的浮窗顶到看不见的地方。高度由 JS 按 visualViewport 写入，这里只给兜底。
+   上圆角与 .ask-panel 移动端同为 1.25rem 1.25rem 0 0：两个全屏浮层不能一个方角一个圆角。 */
 @media (max-width:860px){
   .sp-panel{
     left:0;right:0;top:0;width:100%;max-height:none;height:100%;
-    transform:translateY(-10px);border-radius:0;border-left:0;border-right:0;
+    transform:translateY(-10px);border-radius:1.25rem 1.25rem 0 0;border-left:0;border-right:0;
     background:var(--card);
   }
   .sp-root.is-in .sp-panel{transform:none}
@@ -199,8 +242,13 @@ const blogSearchCSS = `
   .sp-hit-snip{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
   .sp-foot{padding:.5rem .7rem}
 }
+/* 降级用 transition:none / animation:none，绝不用 duration:0：
+   后者会让元素在起点停住一小会儿，那一下空白本身就是一次闪烁。
+   结果页与浮窗的每一个过渡都在这里成组列出，而不是只关掉面板那一个。 */
 @media (prefers-reduced-motion:reduce){
-  .sp-panel,.sp-veil{transition:none}
+  .sp-panel,.sp-veil,.sp-hit,.sp-all,.sp-esc,
+  .search-input,.search-go,.search-chip,.search-hit-link{transition:none;animation:none}
+  .search-go:active,.search-hit-link:hover{transform:none}
 }
 `
 
@@ -282,7 +330,18 @@ const blogSearchScriptHead = `
   //
   // 样式随脚本一起走而不是随页面：浮窗被注入到自己的 CSS 完全不了解它的页面里，
   // 而 blog_theme.go 属于另一条工作线。
-  if (!document.getElementById('sp-style')) {
+  //
+  // The results page is the exception: it inlines this same stylesheet with the theme (see
+  // blog_search.go), so injecting a second copy there would be 4.5 KB of duplicate rules. The
+  // probe is the real element rather than the style tag's id, because the inlined copy has no id
+  // to look for — what matters is whether the rules are already in effect.
+  //
+  // 结果页是例外：它把同一份样式表与主题一起内联（见 blog_search.go），在那里再注入一份就是
+  // 4.5 KB 的重复规则。探测的是真实元素而不是 style 标签的 id，因为内联的那份没有 id 可找——
+  // 要紧的是规则是否已经生效。
+  var styled = !!document.getElementById('sp-style') ||
+    (window.getComputedStyle && window.getComputedStyle(root).position === 'fixed');
+  if (!styled) {
     var style = document.createElement('style');
     style.id = 'sp-style';
     style.textContent = `
