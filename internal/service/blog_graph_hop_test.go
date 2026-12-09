@@ -38,10 +38,17 @@ func twoHopLinkRepo(t *testing.T) *mocks.MockNoteLinkRepository {
 	}, nil)
 	links.On("GetOutlinks", mock.Anything, mock.Anything, mock.Anything).
 		Return([]*domain.NoteLink{}, nil)
-	links.On("GetBacklinks", mock.Anything, "h100", int64(2), int64(1)).Return([]*domain.NoteLink{
+	links.On("GetBacklinksByHashes", mock.Anything, mock.MatchedBy(func(hs []string) bool {
+		for _, h := range hs {
+			if h == "h100" {
+				return true
+			}
+		}
+		return false
+	}), int64(2), int64(1)).Return([]*domain.NoteLink{
 		{SourceNoteID: 401, TargetPathHash: "h100", IsEmbed: false},
 	}, nil)
-	links.On("GetBacklinks", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+	links.On("GetBacklinksByHashes", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return([]*domain.NoteLink{}, nil)
 	return links
 }

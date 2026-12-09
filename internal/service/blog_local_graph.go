@@ -246,8 +246,8 @@ func (s *shareService) expandLocalLevel(
 				}
 			}
 		}
-		if cur.PathHash != "" {
-			if links, err := s.noteLinkRepo.GetBacklinks(ctx, cur.PathHash, cur.VaultID, uid); err == nil {
+		if hashes := noteBacklinkHashes(cur.Path, cur.PathHash); len(hashes) > 0 {
+			if links, err := s.noteLinkRepo.GetBacklinksByHashes(ctx, hashes, cur.VaultID, uid); err == nil {
 				for _, l := range links {
 					if l == nil || l.IsEmbed {
 						continue
@@ -472,6 +472,30 @@ func finishLocalGraph(
 		Truncated:     truncated,
 		PublishedOnly: true,
 	}
+}
+
+// noteBacklinkHashes returns all candidate target_path_hash values that may point to a note:
+// its full pathHash plus every suffix variation produced by util.GeneratePathVariations(path).
+// noteBacklinkHashes 返回可能指向某篇笔记的所有候选 target_path_hash（含完整路径哈希及各后缀变体）。
+func noteBacklinkHashes(path, pathHash string) []string {
+	variations := util.GeneratePathVariations(path)
+	seen := make(map[string]struct{}, len(variations)+1)
+	hashes := make([]string, 0, len(variations)+1)
+	add := func(h string) {
+		if h == "" {
+			return
+		}
+		if _, dup := seen[h]; dup {
+			return
+		}
+		seen[h] = struct{}{}
+		hashes = append(hashes, h)
+	}
+	add(pathHash)
+	for _, variation := range variations {
+		add(util.EncodeHash32(variation))
+	}
+	return hashes
 }
 
 // edgeKey gives an undirected edge a stable identity, so A→B and B→A are one edge.

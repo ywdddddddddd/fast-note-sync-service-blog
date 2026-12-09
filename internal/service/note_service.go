@@ -132,6 +132,11 @@ type NoteService interface {
 	// UpdateNoteLinks 从内容中提取 Wiki 链接并更新链接索引
 	UpdateNoteLinks(ctx context.Context, noteID int64, content string, vaultID, uid int64)
 
+	// RepairAnchorNoteLinks rebuilds note_link entries for notes that still contain
+	// unnormalized '#' or '^' anchor targets. Returns (repairedNotes, beforeLinks, afterLinks, err).
+	// RepairAnchorNoteLinks 重建仍包含未归一 '#' 或 '^' 锚点的 note_link 索引。
+	RepairAnchorNoteLinks(ctx context.Context, uid int64) (int, int, int, error)
+
 	// RecycleClear cleans up the recycle bin
 	// RecycleClear 清理回收站
 	RecycleClear(ctx context.Context, uid int64, params *dto.NoteRecycleClearRequest) error
@@ -1316,42 +1321,116 @@ func (s *noteService) ReplaceContent(ctx context.Context, uid int64, params *dto
 	}, nil
 }
 
+// normalizeWikiLinkTargetPath strips heading ('#...') and block ('#^...' / '^...') anchors,
+// normalizes path separators, trims whitespace and drops a trailing ".md" suffix so the stored
+// TargetPath / TargetPathHash matches util.GeneratePathVariations. Returns "" for same-note anchors.
+// normalizeWikiLinkTargetPath 剥离标题（#）与块（#^ / ^）锚点，统一路径分隔符并去除 .md 后缀，
+// 使写入 note_link 的路径与 util.GeneratePathVariations 完全一致；同篇锚点返回空串。
+func normalizeWikiLinkTargetPath(rawPath string) string {
+	notePart, _ := splitWikiLinkAnchor(rawPath)
+	notePart = strings.ReplaceAll(notePart, "\\", "/")
+	notePart = strings.TrimSpace(notePart)
+	notePart = strings.TrimPrefix(notePart, "/")
+	if len(notePart) >= 3 && strings.EqualFold(notePart[len(notePart)-3:], ".md") {
+		notePart = strings.TrimSpace(notePart[:len(notePart)-3])
+	}
+	return notePart
+}
+
 // UpdateNoteLinks extracts wiki links from content and updates the link index
 // UpdateNoteLinks 从内容中提取 Wiki 链接并更新链接索引
 func (s *noteService) UpdateNoteLinks(ctx context.Context, noteID int64, content string, vaultID, uid int64) {
+	s.updateNoteLinks(ctx, noteID, content, vaultID, uid)
+}
+
+func (s *noteService) updateNoteLinks(ctx context.Context, noteID int64, content string, vaultID, uid int64) int {
 	if s.noteLinkRepo == nil {
-		return
+		return 0
 	}
 
-	// Delete existing links for this note
 	// Delete existing links for this note
 	// 删除该笔记现有的链接
 	_ = s.noteLinkRepo.DeleteBySourceNoteID(ctx, noteID, uid)
 
 	// Parse wiki links from content
-	// Parse wiki links from content
 	// 从内容中解析 Wiki 链接
 	links := util.ParseWikiLinks(content)
 	if len(links) == 0 {
-		return
+		return 0
 	}
 
-	// Create new link records
-	// Create new link records
-	// 创建新链接记录
-	var noteLinks []*domain.NoteLink
+	// Normalize targets (strip #heading / #^block / ^block / .md) and deduplicate links
+	// targeting the same note from multiple sections.
+	// 归一目标路径（剥离锚点与 .md 后缀），并对指向同一目标文章的多小节链接去重。
+	type dedupKey struct {
+		targetHash string
+		isEmbed    bool
+	}
+	seen := make(map[dedupKey]struct{}, len(links))
+	noteLinks := make([]*domain.NoteLink, 0, len(links))
 	for _, link := range links {
+		targetPath := normalizeWikiLinkTargetPath(link.Path)
+		if targetPath == "" {
+			continue
+		}
+		targetHash := util.EncodeHash32(targetPath)
+		if targetHash == "" {
+			continue
+		}
+		key := dedupKey{targetHash: targetHash, isEmbed: link.IsEmbed}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
 		noteLinks = append(noteLinks, &domain.NoteLink{
 			SourceNoteID:   noteID,
-			TargetPath:     link.Path,
-			TargetPathHash: util.EncodeHash32(link.Path),
+			TargetPath:     targetPath,
+			TargetPathHash: targetHash,
 			LinkText:       link.Alias,
 			IsEmbed:        link.IsEmbed,
 			VaultID:        vaultID,
 		})
 	}
+	if len(noteLinks) == 0 {
+		return 0
+	}
 
 	_ = s.noteLinkRepo.CreateBatch(ctx, noteLinks, uid)
+	return len(noteLinks)
+}
+
+// RepairAnchorNoteLinks rebuilds note_link entries for notes that still contain unnormalized
+// '#' or '^' anchor targets in the link table. Safe and idempotent: when no dirty rows exist
+// it returns (0, 0, 0, nil) immediately without touching any note.
+// RepairAnchorNoteLinks 重建仍含 '#' 或 '^' 未归一锚点记录的笔记链接索引，幂等且无脏数据时立即跳过。
+func (s *noteService) RepairAnchorNoteLinks(ctx context.Context, uid int64) (int, int, int, error) {
+	if s.noteLinkRepo == nil || s.noteRepo == nil {
+		return 0, 0, 0, nil
+	}
+
+	sourceIDs, err := s.noteLinkRepo.ListSourceNoteIDsWithAnchorLinks(ctx, uid)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if len(sourceIDs) == 0 {
+		return 0, 0, 0, nil
+	}
+
+	var repairedNotes, beforeLinks, afterLinks int
+	for _, noteID := range sourceIDs {
+		if before, berr := s.noteLinkRepo.GetOutlinks(ctx, noteID, uid); berr == nil {
+			beforeLinks += len(before)
+		}
+		note, nerr := s.noteRepo.GetByID(ctx, noteID, uid)
+		if nerr != nil || note == nil || note.Action == domain.NoteActionDelete {
+			_ = s.noteLinkRepo.DeleteBySourceNoteID(ctx, noteID, uid)
+			repairedNotes++
+			continue
+		}
+		afterLinks += s.updateNoteLinks(ctx, note.ID, note.Content, note.VaultID, uid)
+		repairedNotes++
+	}
+	return repairedNotes, beforeLinks, afterLinks, nil
 }
 
 // RecycleClear 清理回收站

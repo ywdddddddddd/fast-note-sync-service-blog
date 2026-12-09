@@ -7,6 +7,7 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/internal/domain"
 	"github.com/haierkeys/fast-note-sync-service/internal/domain/mocks"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
+	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"github.com/stretchr/testify/mock"
 )
 
@@ -49,7 +50,7 @@ func TestExpandLocalLevelCollectsNodes(t *testing.T) {
 		// 未发布的目标解析为空——隐私规则表现为一次查找未命中。
 		{SourceNoteID: 100, TargetPathHash: "hMISSING", IsEmbed: false},
 	}, nil)
-	links.On("GetBacklinks", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+	links.On("GetBacklinksByHashes", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return([]*domain.NoteLink{}, nil)
 
 	s := &shareService{noteLinkRepo: links}
@@ -103,7 +104,7 @@ func TestExpandLocalLevelThenFinishProducesEdges(t *testing.T) {
 		{SourceNoteID: 100, TargetPathHash: "h201", IsEmbed: false},
 		{SourceNoteID: 100, TargetPathHash: "h202", IsEmbed: false},
 	}, nil)
-	links.On("GetBacklinks", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+	links.On("GetBacklinksByHashes", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return([]*domain.NoteLink{}, nil)
 
 	s := &shareService{noteLinkRepo: links}
@@ -149,7 +150,14 @@ func TestExpandLocalLevelBacklinks(t *testing.T) {
 	links := new(mocks.MockNoteLinkRepository)
 	links.On("GetOutlinks", mock.Anything, mock.Anything, mock.Anything).
 		Return([]*domain.NoteLink{}, nil)
-	links.On("GetBacklinks", mock.Anything, "h100", int64(2), int64(1)).Return([]*domain.NoteLink{
+	links.On("GetBacklinksByHashes", mock.Anything, mock.MatchedBy(func(hs []string) bool {
+		for _, h := range hs {
+			if h == "h100" {
+				return true
+			}
+		}
+		return false
+	}), int64(2), int64(1)).Return([]*domain.NoteLink{
 		{SourceNoteID: 301, TargetPathHash: "h100", IsEmbed: false},
 	}, nil)
 
@@ -186,4 +194,95 @@ func TestExpandLocalLevelBacklinks(t *testing.T) {
 			t.Errorf("self edge emitted: %+v", e.edge)
 		}
 	}
+}
+
+// TestExpandLocalLevelMatchesAnchorOutlinksAndShortNameBacklinks verifies both sides of the
+// graph-anchor fix together:
+//   - an outlink normalized from [[第3章-1#关键结论]] matches a published target in a nested folder;
+//   - a backlink stored with the short-name hash (from [[放下#小节]] or [[放下]]) is discovered
+//     via GetBacklinksByHashes using util.GeneratePathVariations(center.Path).
+func TestExpandLocalLevelMatchesAnchorOutlinksAndShortNameBacklinks(t *testing.T) {
+	centerPath := "（4）其它/随笔/放下.md"
+	outTargetPath := "（1）口腔笔记/口颌面外科学/第3章-1.md"
+	inSourcePath := "（4）其它/生前我须久睡（3）.md"
+
+	outShortHash := util.EncodeHash32(normalizeWikiLinkTargetPath("第3章-1#关键结论"))
+	centerShortHash := util.EncodeHash32(normalizeWikiLinkTargetPath("放下#^p-1"))
+
+	links := new(mocks.MockNoteLinkRepository)
+	links.On("GetOutlinks", mock.Anything, int64(209), int64(1)).Return([]*domain.NoteLink{
+		{SourceNoteID: 209, TargetPath: "第3章-1", TargetPathHash: outShortHash, IsEmbed: false},
+	}, nil)
+	links.On("GetBacklinksByHashes", mock.Anything, mock.MatchedBy(func(hs []string) bool {
+		for _, h := range hs {
+			if h == centerShortHash {
+				return true
+			}
+		}
+		return false
+	}), int64(2), int64(1)).Return([]*domain.NoteLink{
+		{SourceNoteID: 102, TargetPath: "放下", TargetPathHash: centerShortHash, IsEmbed: false},
+	}, nil)
+
+	s := &shareService{noteLinkRepo: links}
+
+	center := &localGraphNode{
+		NoteID:   209,
+		VaultID:  2,
+		Path:     centerPath,
+		PathHash: util.EncodeHash32(centerPath),
+		Title:    "放下",
+		Slug:     "1.209-b830014cd7",
+	}
+	outNode := &localGraphNode{
+		NoteID:   39,
+		VaultID:  2,
+		Path:     outTargetPath,
+		PathHash: util.EncodeHash32(outTargetPath),
+		Title:    "第3章-1",
+		Slug:     "1.39-8debc878a7",
+	}
+	inNode := &localGraphNode{
+		NoteID:   102,
+		VaultID:  2,
+		Path:     inSourcePath,
+		PathHash: util.EncodeHash32(inSourcePath),
+		Title:    "生前我须久睡（3）",
+		Slug:     "1.102-2079995206",
+	}
+
+	idx := &localGraphIndex{
+		published:  map[int64]int64{209: 209, 39: 39, 102: 102},
+		byNoteID:   map[int64]*localGraphNode{209: center, 39: outNode, 102: inNode},
+		byPathHash: map[string]*localGraphNode{},
+	}
+	for _, n := range []*localGraphNode{center, outNode, inNode} {
+		idx.byPathHash[n.PathHash] = n
+		for _, v := range util.GeneratePathVariations(n.Path) {
+			idx.byPathHash[util.EncodeHash32(v)] = n
+		}
+	}
+
+	known := map[int64]*localGraphNode{209: center}
+	next, edges := s.expandLocalLevel(context.Background(), 1, []*localGraphNode{center}, idx, known, 1)
+
+	if len(next) != 2 {
+		t.Fatalf("next frontier = %d, want 2 (1 outlink + 1 short-name backlink)", len(next))
+	}
+	if len(edges) != 2 {
+		t.Fatalf("edges = %d, want 2", len(edges))
+	}
+	var gotOut, gotIn bool
+	for _, e := range edges {
+		if e.edge.Target == "n39" && e.edge.Dir == "out" {
+			gotOut = true
+		}
+		if e.edge.Target == "n102" && e.edge.Dir == "in" {
+			gotIn = true
+		}
+	}
+	if !gotOut || !gotIn {
+		t.Errorf("expected both out edge to n39 and in edge from n102; gotOut=%v gotIn=%v edges=%+v", gotOut, gotIn, edges)
+	}
+	links.AssertExpectations(t)
 }

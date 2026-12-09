@@ -200,6 +200,11 @@ func (m *MockNoteService) UpdateNoteLinks(ctx context.Context, noteID int64, con
 	m.Called(ctx, noteID, content, vaultID, uid)
 }
 
+func (m *MockNoteService) RepairAnchorNoteLinks(ctx context.Context, uid int64) (int, int, int, error) {
+	args := m.Called(ctx, uid)
+	return args.Int(0), args.Int(1), args.Int(2), args.Error(3)
+}
+
 func (m *MockNoteService) RecycleClear(ctx context.Context, uid int64, params *dto.NoteRecycleClearRequest) error {
 	args := m.Called(ctx, uid, params)
 	return args.Error(0)

@@ -54,6 +54,14 @@ func (m *MockNoteLinkRepository) DeleteByVaultID(ctx context.Context, vaultID, u
 	return args.Error(0)
 }
 
+func (m *MockNoteLinkRepository) ListSourceNoteIDsWithAnchorLinks(ctx context.Context, uid int64) ([]int64, error) {
+	args := m.Called(ctx, uid)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]int64), args.Error(1)
+}
+
 // Compile-time check: MockNoteLinkRepository must implement domain.NoteLinkRepository.
 // 编译时检查：MockNoteLinkRepository 必须实现 domain.NoteLinkRepository 接口。
 var _ domain.NoteLinkRepository = (*MockNoteLinkRepository)(nil)

@@ -171,5 +171,21 @@ func (r *noteLinkRepository) DeleteByVaultID(ctx context.Context, vaultID, uid i
 	})
 }
 
+// ListSourceNoteIDsWithAnchorLinks returns distinct source_note_id values whose target_path
+// still contains unnormalized '#' or '^' anchor fragments.
+func (r *noteLinkRepository) ListSourceNoteIDsWithAnchorLinks(ctx context.Context, uid int64) ([]int64, error) {
+	nl := r.noteLink(uid).NoteLink
+	var noteIDs []int64
+	err := nl.WithContext(ctx).
+		Where(nl.TargetPath.Like("%#%")).
+		Or(nl.TargetPath.Like("%^%")).
+		Distinct(nl.SourceNoteID).
+		Pluck(nl.SourceNoteID, &noteIDs)
+	if err != nil {
+		return nil, err
+	}
+	return noteIDs, nil
+}
+
 // Ensure noteLinkRepository implements domain.NoteLinkRepository interface
 var _ domain.NoteLinkRepository = (*noteLinkRepository)(nil)

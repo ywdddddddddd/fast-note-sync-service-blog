@@ -644,9 +644,12 @@ func askExpandLinks(ctx context.Context, s *shareService, uid int64, c *askCorpu
 			}
 		}
 
-		if base.Hash != "" {
-			if in, err := s.noteLinkRepo.GetBacklinks(ctx, base.Hash, base.VaultID, uid); err == nil {
+		if hashes := noteBacklinkHashes(base.Path, base.Hash); len(hashes) > 0 {
+			if in, err := s.noteLinkRepo.GetBacklinksByHashes(ctx, hashes, base.VaultID, uid); err == nil {
 				for _, l := range in {
+					if l == nil || l.IsEmbed {
+						continue
+					}
 					nb, ok := c.byID[l.SourceNoteID]
 					if !ok || nb.ID == base.ID {
 						continue

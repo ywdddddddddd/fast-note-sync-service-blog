@@ -734,6 +734,7 @@ func (s *shareService) GetBlogHome(ctx context.Context, uid int64, baseURL strin
 		if err != nil {
 			continue
 		}
+		seenTargets := make(map[string]struct{}, len(out))
 		for _, l := range out {
 			if l.IsEmbed {
 				continue // 嵌入不算知识关联 / embeds are not knowledge links
@@ -741,7 +742,14 @@ func (s *shareService) GetBlogHome(ctx context.Context, uid int64, baseURL strin
 			target, ok := byHash[l.TargetPathHash]
 			var targetID string
 			if ok {
+				if target.NoteID == src.NoteID {
+					continue // 自链不计入图谱边 / skip self-links
+				}
 				targetID = "n" + itoa(target.NoteID)
+				if _, dup := seenTargets[targetID]; dup {
+					continue
+				}
+				seenTargets[targetID] = struct{}{}
 				linksOut[src.NoteID]++
 				linksIn[target.NoteID]++
 			} else if publishedOnly {
@@ -761,6 +769,10 @@ func (s *shareService) GetBlogHome(ctx context.Context, uid int64, baseURL strin
 					extras[key].Label = "未公开笔记"
 				}
 				targetID = extras[key].ID
+				if _, dup := seenTargets[targetID]; dup {
+					continue
+				}
+				seenTargets[targetID] = struct{}{}
 			}
 			graphEdges = append(graphEdges, &dto.BlogGraphEdge{
 				Source: "n" + itoa(src.NoteID),

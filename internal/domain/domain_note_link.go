@@ -38,4 +38,8 @@ type NoteLinkRepository interface {
 
 	// DeleteByVaultID deletes all links for a vault
 	DeleteByVaultID(ctx context.Context, vaultID, uid int64) error
+
+	// ListSourceNoteIDsWithAnchorLinks returns distinct source_note_id values whose target_path
+	// still contains unnormalized anchor markers ('#' or '^').
+	ListSourceNoteIDsWithAnchorLinks(ctx context.Context, uid int64) ([]int64, error)
 }
