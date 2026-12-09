@@ -1,6 +1,8 @@
 package app
 
 import (
+	"strings"
+
 	"github.com/haierkeys/fast-note-sync-service/internal/service"
 	"go.uber.org/zap"
 	"path/filepath"
@@ -26,6 +28,19 @@ type Services struct {
 	SyncLogService     service.SyncLogService
 	OIDCService        service.OIDCService
 	FriendApplyService service.FriendApplyService
+}
+
+// shortLinkSigKey returns the key that signs built-in short link slugs: short-link.sig-key when
+// set, otherwise security.share-token-key. Keeping the fallback means an existing deployment that
+// never set sig-key keeps signing exactly what it always did.
+//
+// shortLinkSigKey 返回内置短链 slug 的签名密钥：short-link.sig-key 有值时用它，否则用
+// security.share-token-key。保留回退意味着从未设置过 sig-key 的既有部署，签名行为与从前完全一致。
+func shortLinkSigKey(cfg *AppConfig) string {
+	if k := strings.TrimSpace(cfg.ShortLink.SigKey); k != "" {
+		return k
+	}
+	return cfg.Security.ShareTokenKey
 }
 
 // initServices initializes all services
@@ -60,7 +75,7 @@ func initServices(cfg *AppConfig, infra *Infra, repos *Repositories, logger *zap
 				APIKey:   cfg.ShortLink.APIKey,
 				Password: cfg.ShortLink.Password,
 				Cloaking: cfg.ShortLink.Cloaking,
-				SigKey:   cfg.Security.ShareTokenKey,
+				SigKey:   shortLinkSigKey(cfg),
 				// The rotated-away key is passed through so slugs issued before the rotation
 				// keep resolving; it is never used to sign.
 				//

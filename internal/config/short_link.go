@@ -14,6 +14,16 @@ type ShortLinkConfig struct {
 	Password string `yaml:"password" default:""`
 	Cloaking bool   `yaml:"cloaking" default:"false"`
 
+	// SigKey is the HMAC key that signs built-in short link slugs. Empty means "fall back to
+	// security.share-token-key", which is how this deployment has always derived it — the two
+	// are separate knobs only so that rotating the share token key does not have to invalidate
+	// every distributed slug, and vice versa.
+	//
+	// SigKey 是内置短链 slug 的 HMAC 签名密钥。留空表示回退到 security.share-token-key，
+	// 这也是本部署一直以来的派生方式。两者分开只为让轮换分享令牌密钥不必连带作废所有已分发
+	// 的 slug，反之亦然。
+	SigKey string `yaml:"sig-key" default:""`
+
 	// LegacySigKey is the previous short-link signing key, kept only so that slugs issued
 	// before the key was rotated keep resolving. Empty disables the fallback entirely, which
 	// is the right setting on a deployment that never rotated its key.
