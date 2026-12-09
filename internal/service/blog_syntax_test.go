@@ -25,7 +25,7 @@ func newTestMarkdown() goldmark.Markdown {
 			extension.Typographer,
 			Mark,
 		),
-		goldmark.WithParserOptions(parser.WithAutoHeadingID()),
+		goldmark.WithParserOptions(parser.WithAutoHeadingID(), blogBlockIDOptions()),
 		goldmark.WithRendererOptions(html.WithUnsafe()),
 	)
 }

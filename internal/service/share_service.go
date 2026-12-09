@@ -55,6 +55,12 @@ var (
 	// （若该笔记也已分享），否则降级为纯文本。
 	wikiEmbedRegex = regexp.MustCompile(`!\[\[([^\]\|]+)(?:\|([^\]]*))?\]\]`)
 	wikiLinkRegex  = regexp.MustCompile(`\[\[([^\]\|]+)(?:\|([^\]]*))?\]\]`)
+	// wikiBlockIDRegex matches the body of an Obsidian block reference: the characters Obsidian
+	// allows in a block id. Anything else after the "^" is not a reference and is left alone.
+	//
+	// wikiBlockIDRegex 匹配 Obsidian 块引用的主体：即 Obsidian 允许出现在块 id 里的字符。
+	// "^" 之后的其他内容不是引用，保持原样。
+	wikiBlockIDRegex = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	// markdownImageRegex regular expression for markdown images
 	// markdownImageRegex markdown 图片正则表达式
 	markdownImageRegex = regexp.MustCompile(`!\[([^\]]*)\]\(([^)]+)\)`)
@@ -446,7 +452,7 @@ func NewShareService(repo domain.UserShareRepository, tokenManager pkgapp.TokenM
 			// 因为 goldmark 内置的那个会丢弃所有多字节字符（在中文仓库里每个标题都塌成
 			// "heading"、"heading-1"……，插入一个标题就会让其后的所有标题重新编号）。
 			// 详见 blog_heading_ids.go。
-			goldmark.WithParserOptions(parser.WithAutoHeadingID()),
+			goldmark.WithParserOptions(parser.WithAutoHeadingID(), blogBlockIDOptions()),
 			// Required: the share pipeline rewrites attachment references into inline
 			// <img src="/api/share/file?id=..."> tags. Without WithUnsafe the renderer drops
 			// raw HTML, so every image in the note would silently disappear.
@@ -1293,6 +1299,11 @@ func rewriteWikiLinkSyntax(
 	// is passed through everywhere. It also removes the need to detect HTML-block ranges,
 	// which is unreliable on pasted markup whose tags are frequently left unclosed.
 	//
+	// The "#" and "^" halves of the target are no longer thrown away. `[[文章#标题]]` becomes
+	// "/blog/<slug>#<slugified heading>" and `[[文章#^block]]` becomes "/blog/<slug>#b-<block>";
+	// `[[#标题]]` and `[[#^block]]` become fragments on the current page. Dropping them, as this
+	// used to, meant every deep link in the vault landed at the top of the article.
+	//
 	// 2) 笔记间链接：目标已分享时指向其博客页面。
 	//
 	// 输出的是 HTML 锚点而不是 Markdown 链接。从 WPS/Word 粘贴的笔记带有原始 <table> 块，
@@ -1300,33 +1311,117 @@ func rewriteWikiLinkSyntax(
 	// 「[前磨牙](/blog/1.135-…)」被原样输出，读者看到的是标记而不是链接。
 	// 输出 <a> 在两种上下文里都成立，因为行内 HTML 到处都会被透传；
 	// 这也免去了检测 HTML 块区间的必要——那段逻辑在标签经常不闭合的粘贴内容上并不可靠。
+	//
+	// 目标里的 "#" 与 "^" 两半不再被丢弃。`[[文章#标题]]` 变成
+	// "/blog/<slug>#<规范化标题>"，`[[文章#^块]]` 变成 "/blog/<slug>#b-<块>"；
+	// `[[#标题]]` 与 `[[#^块]]` 变成当前页内的片段。像以前那样把它们丢掉，
+	// 意味着仓库里每一个深链接都只落在文章顶部。
 	return wikiLinkRegex.ReplaceAllStringFunc(content, func(m string) string {
 		sub := wikiLinkRegex.FindStringSubmatch(m)
 		if len(sub) < 2 {
 			return m
 		}
 		target := strings.TrimSpace(sub[1])
-		text := stdhtml.EscapeString(label(target, sub[2]))
+		alias := sub[2]
 
-		clean := target
-		if i := strings.IndexAny(clean, "#^"); i >= 0 {
-			clean = strings.TrimSpace(clean[:i])
+		notePart, anchorPart := splitWikiLinkAnchor(target)
+		fragment, anchorText := wikiLinkAnchor(anchorPart)
+
+		// Display text. An explicit alias always wins. Without one, a same-note link shows what
+		// it points at (`[[#标题]]` → 标题), and a cross-note link shows both ends
+		// (`[[文章#标题]]` → 文章 · 标题): the article name alone would hide where in the
+		// article the reader is about to land.
+		//
+		// 显示文本。显式别名永远优先。没有别名时，同篇链接显示它指向的东西
+		// （`[[#标题]]` → 标题），跨篇链接显示两端（`[[文章#标题]]` → 文章 · 标题）：
+		// 只给文章名会藏起读者即将落到文章里的哪个位置。
+		var text string
+		switch {
+		case notePart == "" && anchorText != "":
+			text = stdhtml.EscapeString(label(anchorText, alias))
+		case notePart != "" && anchorText != "":
+			text = stdhtml.EscapeString(label(notePart+" · "+anchorText, alias))
+		default:
+			fallback := notePart
+			if fallback == "" {
+				fallback = target
+			}
+			text = stdhtml.EscapeString(label(fallback, alias))
 		}
-		clean = strings.TrimSuffix(clean, ".md")
+
+		clean := strings.TrimSuffix(notePart, ".md")
 		if clean == "" {
+			// Same-note anchor: `[[#标题]]` or `[[#^block]]`. There is no article to look up —
+			// the anchor is the whole destination.
+			//
+			// 同篇锚点：`[[#标题]]` 或 `[[#^block]]`。没有文章需要查表——锚点就是全部目标。
+			if fragment == "" {
+				return text
+			}
+			return `<a href="` + fragment + `">` + text + `</a>`
+		}
+
+		slug, ok := byPath[strings.ToLower(clean)]
+		if !ok && !strings.Contains(clean, "/") {
+			slug, ok = byName[strings.ToLower(clean)]
+		}
+		if !ok {
 			return text
 		}
-
-		if slug, ok := byPath[strings.ToLower(clean)]; ok {
-			return `<a href="/blog/` + slug + `">` + text + `</a>`
-		}
-		if !strings.Contains(clean, "/") {
-			if slug, ok := byName[strings.ToLower(clean)]; ok {
-				return `<a href="/blog/` + slug + `">` + text + `</a>`
-			}
-		}
-		return text
+		return `<a href="/blog/` + slug + fragment + `">` + text + `</a>`
 	})
+}
+
+// splitWikiLinkAnchor separates an Obsidian link target into its note half and its anchor half.
+//
+// Both kinds of anchor sit after a "#": `[[文章#标题]]` names a heading, `[[文章#^block]]` names a
+// block. A bare "^" with no "#" is accepted too, because that is how a block reference reads when
+// the note part is omitted.
+//
+// 把 Obsidian 链接目标拆成「笔记」与「锚点」两半。
+//
+// 两种锚点都写在 "#" 之后：`[[文章#标题]]` 指向标题，`[[文章#^block]]` 指向块。
+// 不带 "#" 的裸 "^" 同样接受，因为省略笔记部分时块引用就是这样写的。
+func splitWikiLinkAnchor(target string) (notePart, anchorPart string) {
+	if i := strings.Index(target, "#"); i >= 0 {
+		return strings.TrimSpace(target[:i]), strings.TrimSpace(target[i+1:])
+	}
+	if i := strings.Index(target, "^"); i >= 0 {
+		return strings.TrimSpace(target[:i]), strings.TrimSpace(target[i:])
+	}
+	return strings.TrimSpace(target), ""
+}
+
+// wikiLinkAnchor turns an anchor half into the fragment the blog page understands, plus the text
+// to show when the author wrote no alias.
+//
+// A block reference becomes `#b-<id>`, matching the id the AST transformer writes onto the block.
+// A heading becomes `#<slug>` — the same normalisation the heading id generator uses — then
+// percent-encoded, so the fragment survives html/template's URL escaping and the browser's
+// decoding. An empty fragment means "no usable anchor": the link then degrades to the article
+// itself rather than pointing at nothing.
+//
+// 把锚点部分变成博客页面认识的片段，以及作者没写别名时要显示的文字。
+//
+// 块引用变成 `#b-<id>`，与 AST 转换器写到块上的 id 一致。标题变成 `#<slug>`——
+// 规范化规则与标题 id 生成器相同——再做百分号编码，使片段能经受 html/template 的 URL 转义
+// 与浏览器的解码。空片段表示「没有可用锚点」：此时链接退化为文章本身，而不是指向空处。
+func wikiLinkAnchor(anchorPart string) (fragment, display string) {
+	if anchorPart == "" {
+		return "", ""
+	}
+	if strings.HasPrefix(anchorPart, "^") {
+		id := strings.TrimSpace(anchorPart[1:])
+		if !wikiBlockIDRegex.MatchString(id) {
+			return "", ""
+		}
+		return "#b-" + id, id
+	}
+	slug := slugifyHeadingID(anchorPart)
+	if slug == "" {
+		return "", ""
+	}
+	return "#" + url.PathEscape(slug), anchorPart
 }
 
 // RenderBlogBySlug renders one shared note as HTML, addressed by its short link slug.

@@ -735,6 +735,24 @@ html.wheel-open,html.wheel-open body{overflow:hidden}
 .post-body h4{font-size:1.1875rem;font-weight:600;margin:1.5rem 0 .55rem;scroll-margin-top:7rem}
 .post-body h5{font-size:1.125rem;font-weight:600;margin:1.3rem 0 .5rem;scroll-margin-top:7rem}
 .post-body h6{font-size:1.0625rem;font-weight:600;margin:1.2rem 0 .45rem;scroll-margin-top:7rem}
+/* 任意可定位锚点都要避开固定顶栏：标题、段落块（行尾 ^块id 渲染出的 id="b-…"）、列表项。
+   只给 h1~h6 设 scroll-margin-top 时，块链接会把目标段落顶到顶栏底下。 */
+.post-body [id]{scroll-margin-top:7rem}
+/* 定位高亮：跳转到的目标柔和地亮一下再淡出，读者能确认自己落在了哪里。
+   用 --foreground 的透明度而不是固定色，浅色与深色主题各自得到合适的对比度。 */
+@keyframes fns-target-flash{
+  from{background-color:color-mix(in srgb,var(--foreground) 14%,transparent)}
+  to{background-color:transparent}
+}
+.post-body :target{animation:fns-target-flash 2.2s ease-out 1;border-radius:.35rem}
+@media (prefers-reduced-motion:reduce){
+  /* 减少动效：不做动画，改为一个静态的短淡色框，仍然能指出落点。 */
+  .post-body :target{
+    animation:none;
+    background-color:color-mix(in srgb,var(--foreground) 8%,transparent);
+    box-shadow:0 0 0 1px color-mix(in srgb,var(--foreground) 14%,transparent);
+  }
+}
 .post-body p{margin:.75rem 0;line-height:1.75;color:color-mix(in srgb,var(--foreground) 90%,transparent)}
 .post-body ul,.post-body ol{margin:.75rem 0;padding-left:1.5rem}
 .post-body li{margin:.375rem 0;line-height:1.75}

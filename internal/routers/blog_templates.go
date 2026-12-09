@@ -118,25 +118,22 @@ var blogAssetFuncs = template.FuncMap{
 // tocEntry is one heading in the right-hand outline.
 // tocEntry 右侧大纲中的一个标题。
 type tocEntry struct {
-	// ID is an ASCII anchor like "s-3", assigned in document order.
+	// ID is the anchor the heading element itself carries: the stable slug generated from its
+	// text (`1-牙发育异常`), or `b-<id>` when the author put a block id on the heading.
 	//
-	// It is not the heading's own id. Those are generated from the heading text and are therefore
-	// Chinese here; an href carrying the same characters would be percent-encoded by
-	// html/template, and `#1-%e7%89%99...` does not match `id="1-牙发育异常..."`. A fragment that
-	// matches nothing is a no-op, which is why click-to-jump and the scroll-spy were both dead.
+	// It is read back out of the rendered HTML rather than recomputed, so the outline and the
+	// body cannot disagree. The characters are Chinese here, and html/template percent-encodes
+	// them inside the href (`#1-%e7%89%99...`); the browser decodes the fragment before matching
+	// it against the element, and the scroll-spy decodes it explicitly before calling
+	// getElementById. Both sides therefore address the same element.
 	//
-	// An anchor is a jump coordinate, not content: it does not need to keep the heading's words.
-	// Renumbering both sides to plain ASCII removes the mismatch instead of trying to make two
-	// encoders agree.
+	// ID 是标题元素自身携带的锚点：由标题文本生成的稳定 slug（`1-牙发育异常`），
+	// 或者作者在标题上写了块 id 时的 `b-<id>`。
 	//
-	// ID 是形如 "s-3" 的 ASCII 锚点，按文档顺序分配。
-	//
-	// 它不是标题自身的 id。那些 id 由标题文本生成，在这里因此是中文；而带着同样字符的 href
-	// 会被 html/template 百分号编码，`#1-%e7%89%99...` 与 `id="1-牙发育异常..."` 不相等。
-	// 匹配不到任何元素的片段是空操作 —— 这正是点击跳转与滚动高亮双双失效的原因。
-	//
-	// 锚点是一个跳转坐标，不是内容：它不需要保留标题的字。
-	// 把两侧一起改成纯 ASCII 序号，是消除这个不匹配，而不是去让两个编码器达成一致。
+	// 它是从渲染后的 HTML 里回读的，而不是重新计算，因此大纲与正文不可能不一致。
+	// 这里的字符是中文，html/template 会在 href 里把它们百分号编码（`#1-%e7%89%99...`）；
+	// 浏览器在匹配元素之前会解码片段，而滚动高亮在调用 getElementById 之前显式解码。
+	// 于是两侧指向的是同一个元素。
 	ID    string
 	Text  string
 	Level int
@@ -777,7 +774,15 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
   var links = document.querySelectorAll('.toc a[href^="#"]');
   var pairs = [];
   Array.prototype.forEach.call(links, function (a) {
-    var el = document.getElementById(a.getAttribute('href').slice(1));
+    // The template percent-encodes the fragment (the headings are Chinese), so it has to be
+    // decoded before it can be used as an element id. Without this every lookup missed and the
+    // outline never highlighted anything.
+    //
+    // 模板对片段做了百分号编码（标题是中文），因此必须先解码才能当作元素 id 使用。
+    // 少了这一步，每次查表都落空，目录永远不会高亮任何条目。
+    var id = a.getAttribute('href').slice(1);
+    try { id = decodeURIComponent(id); } catch (e) {}
+    var el = document.getElementById(id);
     if (el) pairs.push({ a: a, el: el });
   });
 
@@ -1562,7 +1567,11 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
   if (!links.length) return;
   var pairs = [];
   Array.prototype.forEach.call(links, function (a) {
-    var el = document.getElementById(a.getAttribute('href').slice(1));
+    // Same decoding as the article page: the fragment is percent-encoded by the template.
+    // 与文章页相同的解码：片段被模板做过百分号编码。
+    var id = a.getAttribute('href').slice(1);
+    try { id = decodeURIComponent(id); } catch (e) {}
+    var el = document.getElementById(id);
     if (el) pairs.push({ a: a, el: el });
   });
   var spy = function () {

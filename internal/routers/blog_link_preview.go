@@ -23,12 +23,16 @@ import (
 // blogLinkHrefRegex pulls the slug out of an internal article link in the rendered body.
 //
 // It matches the href this service itself emits (`/blog/<uid>.<sid>-<hmac>`), so there is no
-// guessing about link shapes written by hand.
+// guessing about link shapes written by hand. A deep link carries a fragment after the slug
+// (`/blog/<slug>#b-step-1`), and it must still resolve to a card: the anchor says where inside
+// the article the reader lands, not which article it is.
 //
 // blogLinkHrefRegex 从已渲染正文里的内部文章链接中取出 slug。
 //
-// 它匹配的是本服务自己输出的 href 形态（`/blog/<uid>.<sid>-<hmac>`），因此不需要猜测手写的链接形态。
-var blogLinkHrefRegex = regexp.MustCompile(`href="/blog/(\d+\.\d+-[0-9a-fA-F]{4,})"`)
+// 它匹配的是本服务自己输出的 href 形态（`/blog/<uid>.<sid>-<hmac>`），因此不需要猜测手写的
+// 链接形态。深链接会在 slug 之后带一个片段（`/blog/<slug>#b-step-1`），它仍然必须能解析出
+// 预览卡片：锚点说明的是读者落到文章里的哪个位置，而不是这是哪一篇文章。
+var blogLinkHrefRegex = regexp.MustCompile(`href="/blog/(\d+\.\d+-[0-9a-fA-F]{4,})(?:#[^"]*)?"`)
 
 // blogPreviewMaxLinks bounds how many link targets a single page will resolve.
 //
@@ -199,7 +203,10 @@ const blogLinkPreviewJS string = `(function(){
     var a = e.target && e.target.closest ? e.target.closest('a[href^="/blog/"]') : null;
     if (!a) { return; }
     var href = a.getAttribute('href') || '';
-    var slug = href.slice('/blog/'.length);
+    // Strip the fragment: "#b-step-1" says where inside the article to land, while the preview
+    // data is keyed by article slug alone.
+    // 去掉片段："#b-step-1" 说明落到文章里的哪个位置，而预览数据只按文章 slug 索引。
+    var slug = href.slice('/blog/'.length).split('#')[0];
     var item = data[slug];
     // A link with no entry is not a failure: it points at an unpublished or unknown note, and
     // the correct behaviour is to show nothing at all.

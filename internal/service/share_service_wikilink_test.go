@@ -60,9 +60,9 @@ func TestRewriteWikiLinkSyntaxEmitsAnchor(t *testing.T) {
 			want: `别名`,
 		},
 		{
-			name: "锚点被剥离后再查表",
+			name: "锚点保留并指向标题",
 			in:   `[[5、下颌第一磨牙#牙根|看这里]]`,
-			want: `<a href="/blog/1.137-99975c2826">看这里</a>`,
+			want: `<a href="/blog/1.137-99975c2826#%E7%89%99%E6%A0%B9">看这里</a>`,
 		},
 		{
 			name: ".md 后缀被剥离",
