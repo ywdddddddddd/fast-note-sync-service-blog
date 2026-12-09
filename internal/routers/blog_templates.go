@@ -1,4 +1,4 @@
-﻿package routers
+package routers
 
 import (
 	"fmt"
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
+	"github.com/haierkeys/fast-note-sync-service/internal/service"
 )
 
 // 静态脚本的版本号：进程启动时刻，36 进制。
@@ -35,6 +36,18 @@ const blogAssetCacheControl = "public, max-age=31536000, immutable"
 // blogAssetFuncs 供模板把版本号拼进 src 属性。
 var blogAssetFuncs = template.FuncMap{
 	"assetVer": func() string { return blogAssetVer },
+	// searchAssetVer is the search script's own token, and it is a second function rather than a
+	// reuse of assetVer because the two files are invalidated by different events: the theme and
+	// the reader scripts are compiled into the binary and change with every deploy (assetVer is
+	// the process start time), while search.js carries a hand-bumped token so its year-long
+	// immutable cache is only broken when its bytes actually change. The shared head partial and
+	// the two reading templates all ask for it here, which is what makes one constant enough.
+	//
+	// searchAssetVer 是搜索脚本自己的令牌。它是第二个函数而不是复用 assetVer，因为两个文件被
+	// 不同的事件失效：主题与阅读脚本编译在二进制里、随每次部署改变（assetVer 是进程启动时刻），
+	// 而 search.js 携带手工递增的令牌，使那一年的 immutable 缓存只在字节真的变化时才被打破。
+	// 共用 head 片段与两个阅读模板都从这里取它，这正是「一个常量就够」的原因。
+	"searchAssetVer": func() string { return blogSearchAssetVer },
 	// The theme script is a template function rather than a field on every view: there are six
 	// separate <head> blocks across four files, and adding a field would have meant touching six
 	// view structs — every one of which could be forgotten, leaving that page stuck in light mode
@@ -59,6 +72,13 @@ var blogAssetFuncs = template.FuncMap{
 	// readprogjs 驱动进度环与回顶按钮。它要在每个阅读模板上运行（文章页与页面笔记），
 	// 两个控件都不存在的页面上它什么也不做。
 	"readprogjs": func() template.JS { return template.JS(blogReadProgJS) },
+	// postenhance is the article page's own enhancement: the closing citation card and the wide-table
+	// shell. It is a template function rather than a view field because only one template needs it,
+	// and a field would have to be threaded through every caller that builds a blogPostView.
+	//
+	// postenhance 是文章页自己的增强：文末引文卡与宽表外壳。做成模板函数而不是 view 字段，
+	// 因为只有一个模板需要它，而字段意味着每个构造 blogPostView 的调用方都得把它穿进去。
+	"postenhance": func() template.JS { return template.JS(blogPostEnhanceJS) },
 	"themejs": func() template.JS {
 		// Both halves travel together: the loader exists only to drive the three-state button that
 		// the first half owns. Splitting them would put a 164 KB downloader on pages that never
@@ -137,6 +157,96 @@ type tocEntry struct {
 	ID    string
 	Text  string
 	Level int
+	// ParentID is the anchor of the enclosing h2. Empty when the heading is a top-level one, or
+	// when the outline was produced before parents were tracked — the grouping below falls back to
+	// "nearest preceding h2" in that case, so the outline never loses a heading.
+	//
+	// ParentID 是所属 h2 的锚点。顶层标题为空；大纲在还没有父级信息时产出也为空——
+	// 下面的分组会退回「最近的前一个 h2」，因此大纲不会漏掉任何标题。
+	ParentID string
+	// IsRefsSection marks the closing 延伸串联与站内参考 heading. The outline draws it apart from
+	// the body's own sections, and the article script turns its list into a citation card.
+	//
+	// IsRefsSection 标记文末的「延伸串联与站内参考」。大纲把它与正文自己的小节区分开，
+	// 文章脚本则把它后面的列表变成一张引文卡。
+	IsRefsSection bool
+}
+
+// blogTOCShouldFold reports whether an outline is long enough to start folded.
+//
+// Twenty-five entries is roughly one screen of outline on a laptop. Below that, folding costs the
+// reader a click to see what was already visible; above it, the h3/h4 rows are what push the h2s
+// off the panel, so they are the ones that go behind a caret.
+//
+// blogTOCShouldFold 判断大纲是否长到需要默认折叠。
+//
+// 二十五条大约是笔记本上一屏的大纲。少于这个数，折叠等于让读者多点一次才看见本来就看得见的东西；
+// 多于这个数，把 h2 挤出面板的正是那些 h3/h4，于是收进折叠箭的也是它们。
+func blogTOCShouldFold(items []tocEntry) bool { return len(items) > 25 }
+
+// tocGroup is one h2 with the h3/h4 headings that belong under it.
+//
+// tocGroup 是一个 h2 以及它下属的 h3/h4 标题。
+type tocGroup struct {
+	Entry    tocEntry
+	Children []tocEntry
+}
+
+// blogTOCGroups folds a flat outline into h2 groups.
+//
+// The outline arrives flat because that is what a scroll-spy wants. The panel, however, has to
+// show a caret per section and collapse a whole branch at once, which needs the nesting. Doing it
+// here rather than in the template keeps the markup to one loop and makes the fallback testable.
+//
+// A heading deeper than h2 attaches to ParentID when that anchor is known, and otherwise to the
+// nearest preceding h2 — a heading with no parent is still shown, never dropped.
+//
+// blogTOCGroups 把扁平大纲折成 h2 分组。
+//
+// 大纲是扁平的，因为滚动高亮需要的正是扁平列表；而面板要给每个小节一个折叠箭、并且整枝收起，
+// 这需要层级。放在这里而不是模板里，使标记只剩一个循环，也让兜底逻辑可以被测试。
+//
+// 比 h2 更深的标题在父锚点已知时挂到 ParentID 上，否则挂到最近的前一个 h2——
+// 没有父级的标题仍然显示，绝不会被丢掉。
+func blogTOCGroups(items []tocEntry) []tocGroup {
+	if len(items) == 0 {
+		return nil
+	}
+	groups := make([]tocGroup, 0, len(items))
+	byID := make(map[string]int, len(items))
+	lastTop := ""
+	for _, it := range items {
+		// The closing reference section is recognised by its text, not by a flag the outline may or
+		// may not have set: the heading is authored in the note, so the text is the only thing that
+		// is always present. A flag from the outline wins when it is there.
+		//
+		// 文末参考区按文字识别，而不是靠大纲可能设也可能没设的标记：那个标题是作者写在笔记里的，
+		// 文字是唯一一定存在的东西。大纲给了标记时以标记为准。
+		if !it.IsRefsSection && strings.Contains(it.Text, "延伸串联与站内参考") {
+			it.IsRefsSection = true
+		}
+		if it.Level <= 2 || len(groups) == 0 {
+			if it.Level <= 2 {
+				lastTop = it.ID
+			}
+			groups = append(groups, tocGroup{Entry: it})
+			if it.ID != "" {
+				byID[it.ID] = len(groups) - 1
+			}
+			continue
+		}
+		parent := it.ParentID
+		if parent == "" {
+			parent = lastTop
+		}
+		if gi, ok := byID[parent]; ok {
+			groups[gi].Children = append(groups[gi].Children, it)
+			continue
+		}
+		last := len(groups) - 1
+		groups[last].Children = append(groups[last].Children, it)
+	}
+	return groups
 }
 
 // blogHomeView is the data bound to the blog home template.
@@ -262,16 +372,33 @@ type blogPostView struct {
 	//
 	// Audio 非空表示这篇文章已有生成好的朗读。模板只渲染那一行入口；逐句时间轴由播放器在
 	// 首次点击时按需拉取。
-	Audio      *blogPostAudioView
-	Body       template.HTML
-	TOC        []tocEntry
-	Tags       []string
-	AskEnabled bool
+	Audio *blogPostAudioView
+	Body  template.HTML
+	TOC   []tocEntry
+	// TOCGroups is the same outline folded into h2 branches, for the panel that draws a caret per
+	// section. TOCFold says whether that panel starts with the h3/h4 rows collapsed.
+	//
+	// TOCGroups 是同一份大纲折成的 h2 分支，供带折叠箭的面板使用。
+	// TOCFold 说明那个面板是否默认把 h3/h4 收起。
+	TOCGroups []tocGroup
+	TOCFold   bool
+	// Breadcrumbs replaces the raw vault path in the article head. It is built from the folder
+	// path and always ends with this article, so the last crumb is not a link.
+	//
+	// Breadcrumbs 取代文章头部直接暴露的仓库路径。它由目录路径生成，末尾总是本文，
+	// 因此最后一级不是链接。
+	Breadcrumbs []service.BlogBreadcrumb
+	Tags        []string
+	AskEnabled  bool
 
 	// Prev / Next are the neighbouring articles in the sidebar's own order. Nil at the two ends,
-	// on purpose — see blogNavSiblings.
+	// on purpose — see blogNavSiblings. A `Next` that leaves the folder carries IsCrossSection and
+	// SectionName, so the template can say the section is finished instead of presenting the jump
+	// as an ordinary "next page".
 	//
 	// Prev / Next 是侧栏顺序里的前后两篇。两端为空是刻意的——见 blogNavSiblings。
+	// 一个离开本目录的 `Next` 带着 IsCrossSection 与 SectionName，模板因此能说「本专栏读完了」，
+	// 而不是把这次跳转当作普通的「下一篇」。
 	Prev *blogSibling
 	Next *blogSibling
 
@@ -454,7 +581,10 @@ type blogPostView struct {
 //
 // 图标内联而不是引用，使移动端的纯图标形态不需要额外请求，也不需要字体。
 const blogTopNav = `
-{{define "topnav"}}{{if or .Pages .HasShelf .FeedURL}}<nav class="topnav">{{range .Pages}}<a href="{{.URL}}"{{if eq .Alias "about"}}{{end}}>{{.Title}}</a>{{end}}{{if .HasShelf}}<a href="/blog/shelf">资料</a>{{end}}{{if and .Indexable .FeedURL}}<button type="button" class="topnav-feed" data-feed="{{.FeedURL}}" aria-label="订阅《{{.SiteName}}》"><svg class="topnav-feed-icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.002 2.725a.75.75 0 0 1 .797-.699C8.79 2.42 13.58 7.21 13.974 13.201a.75.75 0 0 1-1.497.098 10.502 10.502 0 0 0-9.776-9.776.747.747 0 0 1-.7-.798ZM2.84 7.05h-.002a7.002 7.002 0 0 1 6.113 6.111.75.75 0 0 1-1.49.178 5.503 5.503 0 0 0-4.8-4.8.75.75 0 0 1 .179-1.489ZM2 13a1 1 0 1 1 2 0 1 1 0 0 1-2 0Z"/></svg><span class="topnav-feed-text">订阅</span></button>{{end}}</nav>{{end}}{{end}}`
+{{define "topnav"}}{{if or .Pages .HasShelf .FeedURL}}<nav class="topnav">{{/* 图谱是一级入口，与「关于」「资料」并列，并且排在最前：
+    读者打开一条顶栏时，先想知道的是这些笔记怎么连在一起。
+    The graph is a first-class entry beside the page notes and comes first: the question a reader
+    arrives with is how these notes connect. */}}<a href="/blog/graph">图谱</a>{{range .Pages}}<a href="{{.URL}}"{{if eq .Alias "about"}}{{end}}>{{.Title}}</a>{{end}}{{if .HasShelf}}<a href="/blog/shelf">资料</a>{{end}}{{if and .Indexable .FeedURL}}<button type="button" class="topnav-feed" data-feed="{{.FeedURL}}" aria-label="订阅《{{.SiteName}}》"><svg class="topnav-feed-icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.002 2.725a.75.75 0 0 1 .797-.699C8.79 2.42 13.58 7.21 13.974 13.201a.75.75 0 0 1-1.497.098 10.502 10.502 0 0 0-9.776-9.776.747.747 0 0 1-.7-.798ZM2.84 7.05h-.002a7.002 7.002 0 0 1 6.113 6.111.75.75 0 0 1-1.49.178 5.503 5.503 0 0 0-4.8-4.8.75.75 0 0 1 .179-1.489ZM2 13a1 1 0 1 1 2 0 1 1 0 0 1-2 0Z"/></svg><span class="topnav-feed-text">订阅</span></button>{{end}}</nav>{{end}}{{end}}`
 
 // blogFooterLegal is the shared filing-number block.
 //
@@ -479,6 +609,14 @@ const blogNavTree = `
 const blogNavPartial = `
 <aside class="panel sticky nav aside">
   <div class="nav-title">目录</div>
+  <!-- 图谱是一级入口，与文章树并列。
+       它排在最上面而不是最下面：读者打开这张抽屉时，第一个想问的是「这些笔记怎么连在一起」，
+       而一列文章标题回答不了这个问题。
+
+       The graph is a first-class entry beside the article tree. It sits at the top because the first
+       question a reader has when opening this drawer is how the notes connect, and a column of
+       article titles does not answer it. -->
+  <a class="nav-graph" href="/blog/graph"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="m7.775 3.275 1.25-1.25a3.5 3.5 0 1 1 4.95 4.95l-2.5 2.5a3.5 3.5 0 0 1-4.95 0 .751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018 1.998 1.998 0 0 0 2.83 0l2.5-2.5a2.002 2.002 0 0 0-2.83-2.83l-1.25 1.25a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042Zm-4.69 9.64a1.998 1.998 0 0 0 2.83 0l1.25-1.25a.751.751 0 0 1 1.042.018.751.751 0 0 1 .018 1.042l-1.25 1.25a3.5 3.5 0 1 1-4.95-4.95l2.5-2.5a3.5 3.5 0 0 1 4.95 0 .751.751 0 0 1-.018 1.042.751.751 0 0 1-1.042.018 1.998 1.998 0 0 0-2.83 0l-2.5 2.5a1.998 1.998 0 0 0 0 2.83Z"/></svg><span>图谱</span></a>
   {{if .Nav}}
     {{range .Nav}}{{template "navnode" .}}{{end}}
   {{else}}
@@ -563,6 +701,21 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
 <script defer src="/static/katex/katex.min.js?v=0.16.11"></script>
 <script defer src="/static/katex/render.js?v=0.16.11"></script>{{end}}
 <style>{{.CSS}}</style>
+<noscript><style>
+/* 无 JavaScript 时目录全部展开、折叠箭隐藏。
+   服务端已经把长大纲的子树标成收起（data-toc-ready），而收起是脚本驱动的；
+   脚本不跑时若不把这两条撑回来，一篇长讲义的后半段就从目录里消失了。
+
+   Without JavaScript every subtree is expanded and the carets are hidden: the collapse is
+   script-driven, and leaving it on would delete the second half of a long lecture from the outline. */
+.toc-grp>.toc-sub{display:block!important}
+.toc-fold{display:none!important}
+/* 无 JavaScript 时宽表退回自己横滚。
+   脚本会把每张表包进 .table-wrap（外层承载横滚与阴影）；没有脚本时表格仍是 .post-body 的直接子元素，
+   而它的单元格最小宽度加起来可能超过卡片宽度。不退回横滚的话，html 的 overflow-x:clip
+   会把右侧列直接裁掉——那正是 2026-12 之前的问题。 */
+.post-body>table{display:block;overflow-x:auto}
+</style></noscript>
 </head>
 <body class="is-post">
 <div class="backdrop"></div>
@@ -577,6 +730,10 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
     </div>
     <div class="topbar-spacer"></div>
     {{template "topnav" .}}
+    <button type="button" class="nav-search-btn" data-search-trigger aria-label="站内搜索">
+      <svg class="nav-search-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.4"/><path d="m10.4 10.4 3.1 3.1"/></svg>
+      <span class="nav-search-k">⌘K</span>
+    </button>
     <nav class="crumb"><a href="/blog">首页</a><span>/</span><b>{{.PostTitle}}</b></nav>
   </div></header>
 
@@ -590,6 +747,19 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
                 整页最重的视觉元素，而它出现在读者已经点进来之后——此时读者要的是正文，
                 一张横幅只会把标题推下去。 */}}
         <h1 class="pt">{{.PostTitle}}</h1>
+        {{if .Breadcrumbs}}
+        <!-- Where this note lives, as a trail rather than as a raw vault path.
+             The path used to sit in the meta line as plain text ("3-口腔修复学/第6章…"), which told
+             the reader a filesystem fact and gave them nothing to click. The trail says the same
+             thing in the site's own vocabulary and every level above the article is a link.
+
+             这篇笔记在哪，用一条面包屑而不是一段原始仓库路径。
+             那段路径以前作为纯文本摆在 meta 行里（「3-口腔修复学/第6章…」）：它告诉读者一个文件系统
+             事实，却没给任何可点的东西。面包屑用站点自己的词汇说同一件事，且本文之上的每一级都是链接。 -->
+        <nav class="post-crumbs" aria-label="位置">
+          {{range .Breadcrumbs}}{{if .URL}}<a href="{{.URL}}">{{.Name}}</a><span class="pc-sep" aria-hidden="true">›</span>{{else}}<b>{{.Name}}</b>{{end}}{{end}}
+        </nav>
+        {{end}}
         <div class="post-meta">
           {{range .PostMeta}}<span>{{.}}</span>{{end}}
         </div>
@@ -600,6 +770,14 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
         </button>
         {{end}}
         <div class="post-body">{{.Body}}</div>
+        <!-- 正文增强：文末引文卡与宽对比表的外壳。
+             放在正文之后、互动条之前，脚本在解析到这一行时就执行——不等到 DOMContentLoaded，
+             因为那时正文已经画过一帧，卡片与横滚外壳的插入会被看成一整段跳动。
+
+             Body enhancement: the closing citation card and the wide-table shell. It sits directly
+             after the body so it runs while the parser is still here, not at DOMContentLoaded —
+             by then the article has painted a frame and the insertion reads as a jump. -->
+        <script>{{postenhance}}</script>
 
         <!-- Interaction bar.
              Server-rendered, so the counts are in the page before any script runs and a reader
@@ -640,7 +818,7 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
              只在至少有一边存在时渲染，只有一篇文章的博客不会拖着一条空的导航。 -->
         <nav class="post-sib" aria-label="相邻笔记">
           {{if .Prev}}<a class="sib sib-prev" href="/blog/{{.Prev.Slug}}"><span class="sib-k">上一篇</span><strong class="sib-t">{{.Prev.Title}}</strong></a>{{else}}<span class="sib sib-empty" aria-hidden="true"></span>{{end}}
-          {{if .Next}}<a class="sib sib-next" href="/blog/{{.Next.Slug}}"><span class="sib-k">下一篇</span><strong class="sib-t">{{.Next.Title}}</strong></a>{{else}}<span class="sib sib-empty" aria-hidden="true"></span>{{end}}
+          {{if .Next}}<a class="sib sib-next{{if .Next.IsCrossSection}} sib-cross{{end}}" href="/blog/{{.Next.Slug}}"><span class="sib-k">{{if .Next.IsCrossSection}}本专栏已读完 · 前往下一专栏《{{.Next.SectionName}}》首篇{{else}}下一篇{{end}}</span><strong class="sib-t">{{.Next.Title}}</strong></a>{{else}}<span class="sib sib-empty" aria-hidden="true"></span>{{end}}
         </nav>
         {{end}}
         {{if .Quiz}}
@@ -754,10 +932,26 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
 {{if .ReactionJS}}<script>{{.ReactionJS}}</script>{{end}}
 
     <aside class="rail">
-      <div class="panel sticky toc">
+      <div class="panel sticky toc"{{if .TOCFold}} data-toc-fold="1"{{end}} data-toc-ready="1">
         <div class="nav-title">本页目录</div>
-        {{if .TOC}}
-          {{range .TOC}}<a href="#{{.ID}}" class="{{if eq .Level 3}}lv3{{end}}"><span class="t">{{.Text}}</span></a>{{end}}
+        {{if .TOCGroups}}
+          <!-- One group per h2, with its h3/h4 rows inside. The caret is a sibling of the link rather
+               than a child: a button inside an anchor is two controls in one hit area, and the anchor's
+               own overflow:hidden would clip the caret anyway.
+
+               每个 h2 一组，h3/h4 收在组里。折叠箭是链接的兄弟而不是子元素：
+               把按钮放进锚点等于一个命中区里两个控件，而且锚点自己的 overflow:hidden 本来就会把它裁掉。 -->
+          {{range .TOCGroups}}
+          <div class="toc-grp{{if .Children}} has-sub{{if not $.TOCFold}} is-open{{end}}{{end}}" data-grp="{{.Entry.ID}}">
+            {{if .Children}}<button type="button" class="toc-fold" data-toc-fold-btn aria-expanded="{{if $.TOCFold}}false{{else}}true{{end}}" aria-label="展开或收起「{{.Entry.Text}}」的小节"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.4 4.4a.75.75 0 0 1 1.06 0L11.6 8.6a.75.75 0 0 1 0 1.06l-4.14 4.14a.75.75 0 1 1-1.06-1.06L9.9 9.13 6.4 5.46a.75.75 0 0 1 0-1.06Z"/></svg></button>{{end}}
+            <a href="#{{.Entry.ID}}" class="toc-h{{.Entry.Level}}{{if .Entry.IsRefsSection}} toc-refs{{end}}" data-level="{{.Entry.Level}}"{{if .Entry.ParentID}} data-parent="{{.Entry.ParentID}}"{{end}}{{if .Entry.IsRefsSection}} data-refs="1"{{end}}><span class="t">{{.Entry.Text}}</span></a>
+            {{if .Children}}
+            <div class="toc-sub">
+              {{range .Children}}<a href="#{{.ID}}" class="toc-h{{.Level}}{{if .IsRefsSection}} toc-refs{{end}}" data-level="{{.Level}}"{{if .ParentID}} data-parent="{{.ParentID}}"{{end}}{{if .IsRefsSection}} data-refs="1"{{end}}><span class="t">{{.Text}}</span></a>{{end}}
+            </div>
+            {{end}}
+          </div>
+          {{end}}
         {{else}}
           <div class="toc-empty">本文无小节标题</div>
         {{end}}
@@ -788,7 +982,9 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
    会把 d3 的缩放抹掉 —— 读者拖动或滚动时，图看起来"卡住"或跳回原状。
    图谱的平移与缩放现在由 d3-zoom 独家负责（见 graph-engine）；这段代码已删除。 */
 (function () {
+  var toc = document.querySelector('.toc');
   var links = document.querySelectorAll('.toc a[href^="#"]');
+  if (!links.length) { return; }
   var pairs = [];
   Array.prototype.forEach.call(links, function (a) {
     // The template percent-encodes the fragment (the headings are Chinese), so it has to be
@@ -800,25 +996,115 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
     var id = a.getAttribute('href').slice(1);
     try { id = decodeURIComponent(id); } catch (e) {}
     var el = document.getElementById(id);
-    if (el) pairs.push({ a: a, el: el });
+    if (el) {
+      pairs.push({ a: a, el: el, grp: a.closest ? a.closest('.toc-grp') : null });
+    }
   });
+  if (!pairs.length) { return; }
 
   // ── 顶栏两态 + 目录已读 ──────────────────────────────────────────
   //
-  // 一个滚动监听同时喂两件事：顶栏进入「浮动」态、目录的已读标记。
-  // 分成两个监听会让同一帧里读两次布局，而且两者的判断阈值必须一致才有意义。
+  // 一个滚动监听同时喂三件事：顶栏进入「浮动」态、目录的已读标记、当前分支的展开。
+  // 分成多个监听会让同一帧里读多次布局，而且判断阈值必须一致才有意义。
   //
   // 阅读进度环与回顶按钮不在这里：它们由 blogReadProgJS 统一驱动（含让位与唤醒），
   // 那份脚本四种页面共用，并且和胶囊吃同一个 fns:dock-away 信号。
   //
-  // One scroll listener feeds two things: the bar's floating state and the outline's read marks.
-  // Two listeners would read layout twice in one frame, and the thresholds have to agree.
+  // One scroll listener feeds three things: the bar's floating state, the outline's read marks, and
+  // which branch is open. Several listeners would read layout several times a frame, and the
+  // thresholds have to agree for any of it to mean anything.
   //
   // The progress ring and the back-to-top button are NOT here: blogReadProgJS drives both
   // (including hide-and-wake), is shared by all four page kinds, and follows the same
   // fns:dock-away signal the capsule dispatches.
   var bar = document.querySelector('.topbar');
 
+  // The outline scrolls inside its own column, never with the document. Finding that box once is
+  // what makes the follow-scroll below safe: the reader is scrolling the article, and the outline
+  // must not move the page under their finger.
+  //
+  // The search starts at the panel itself, not at its parent: the .toc panel carries the sticky and
+  // overflow rules, so it is the box that actually scrolls. In the mobile drawer those rules are
+  // dropped and the walk continues up to .rail, which is then the scroller.
+  //
+  // 大纲在自己的那一栏里滚动，从不跟随文档。先找到那个盒子，下面的跟随滚动才是安全的：
+  // 读者滚的是正文，大纲绝不能在他的手指下面挪动页面。
+  //
+  // 查找从面板本身开始，而不是从它的父节点：.toc 自己带着 sticky 与 overflow，
+  // 因此真正滚动的就是它。在移动端抽屉里这些规则被撤掉，循环会继续走到 .rail，那时它才是滚动容器。
+  function scrollBox(el) {
+    var p = el;
+    while (p && p.nodeType === 1 && p !== document.body) {
+      var cs = window.getComputedStyle(p);
+      if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') && p.scrollHeight > p.clientHeight + 2) {
+        return p;
+      }
+      p = p.parentNode;
+    }
+    return null;
+  }
+  var box = toc ? scrollBox(toc) : null;
+  // 脚本接手了折叠，才让 CSS 开始收起子树。
+  // 在此之前（脚本未执行、或执行失败）全部展开，目录至少是完整的。
+  //
+  // The CSS only starts folding once the script is running: before that — and if it fails — every
+  // subtree stays open, so the outline is at least complete.
+  if (toc) { toc.setAttribute('data-toc-ready', '1'); }
+
+  function setOpen(grp, on) {
+    if (!grp) { return; }
+    grp.classList.toggle('is-open', on);
+    var btn = grp.querySelector('[data-toc-fold-btn]');
+    if (btn) { btn.setAttribute('aria-expanded', on ? 'true' : 'false'); }
+  }
+
+  // 手工折叠。选择记在组上（data-manual），滚动高亮因此不会把读者亲手展开的那一枝再收回去。
+  // A manual choice is remembered on the group, so the scroll spy never overrules it.
+  if (toc) {
+    Array.prototype.forEach.call(toc.querySelectorAll('[data-toc-fold-btn]'), function (btn) {
+      btn.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        var grp = btn.closest ? btn.closest('.toc-grp') : null;
+        if (!grp) { return; }
+        grp.setAttribute('data-manual', '1');
+        setOpen(grp, !grp.classList.contains('is-open'));
+      });
+    });
+  }
+
+  // 默认折叠只在长讲义上开启（服务端写 data-toc-fold）。短大纲不需要多一次点击。
+  // Folding is opt-in per outline: the server writes data-toc-fold only for long ones.
+  var foldable = !!(toc && toc.getAttribute('data-toc-fold') === '1');
+  var activeGrp = null;
+
+  function follow(grp) {
+    if (!foldable || !grp || grp === activeGrp) { return; }
+    activeGrp = grp;
+    Array.prototype.forEach.call(toc.querySelectorAll('.toc-grp.has-sub'), function (g) {
+      // 读者亲手钉过的组不动：自动展开是便利，不是纠正。
+      // A group the reader pinned stays as they left it: auto-expand is a convenience, not a correction.
+      if (g.getAttribute('data-manual') === '1') { return; }
+      setOpen(g, g === grp);
+    });
+  }
+
+  // 自动滚动居中：只动大纲自己的 scrollTop。
+  // Centre the active row inside the outline's own scroll box — never window.scrollTo.
+  function reveal(a) {
+    if (!box) { return; }
+    var r = a.getBoundingClientRect(), b = box.getBoundingClientRect();
+    var pad = 24;
+    if (r.top >= b.top + pad && r.bottom <= b.bottom - pad) { return; }
+    var target = box.scrollTop + (r.top - b.top) - (b.height - r.height) / 2;
+    if (target < 0) { target = 0; }
+    var max = box.scrollHeight - box.clientHeight;
+    if (target > max) { target = max; }
+    try { box.scrollTo({ top: target, behavior: 'smooth' }); }
+    catch (e) { box.scrollTop = target; }
+  }
+
+  var lastCur = -2;
   function onScroll() {
     var y = window.scrollY || document.documentElement.scrollTop || 0;
     if (bar) { bar.classList.toggle('is-scrolled', y > 8); }
@@ -828,8 +1114,17 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
       if (pairs[i].el.getBoundingClientRect().top + y <= probe) { cur = i; }
     }
     for (var j = 0; j < pairs.length; j++) {
-      pairs[j].a.classList.toggle('on', j === cur);
+      var on = j === cur;
+      pairs[j].a.classList.toggle('on', on);
       pairs[j].a.classList.toggle('readed', j < cur);
+      if (on) { pairs[j].a.setAttribute('aria-current', 'location'); }
+      else { pairs[j].a.removeAttribute('aria-current'); }
+    }
+    if (cur < 0) { return; }
+    follow(pairs[cur].grp);
+    if (cur !== lastCur) {
+      lastCur = cur;
+      reveal(pairs[cur].a);
     }
   }
 
@@ -848,6 +1143,11 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
 <script src="/blog/lightbox.js?v={{assetVer}}" defer></script>
 <script src="/blog/code.js?v={{assetVer}}" defer></script>
 {{if .Audio}}<script src="/blog/audio.js?v={{assetVer}}" defer></script>{{end}}
+<!-- 站内搜索（Worker 2A）。文章页与页面笔记都不走 bloghead 片段，因此各自带上这一行。
+     Site search. Neither the article page nor a page note uses the shared head partial, so they
+     each carry their own line. The token is searchAssetVer (blogSearchAssetVer), so bumping
+     that one constant changes every page's URL at once. -->
+<script defer src="/blog/search.js?v={{searchAssetVer}}"></script>
 
   <!-- Mobile edge tabs and their drawers.
        Only rendered on reading pages: the home page has no in-page outline, and its side columns
@@ -1174,12 +1474,19 @@ type blogPageView struct {
 	Pages []dto.BlogNavPageDTO
 	// HasShelf shows the 资料 entry. See blogHomeView.HasShelf.
 	// HasShelf 决定是否显示「资料」入口。见 blogHomeView.HasShelf。
-	HasShelf   bool
-	Avatar     string
-	UpdatedAt  string
-	Path       string
-	Body       template.HTML
-	TOC        []tocEntry
+	HasShelf  bool
+	Avatar    string
+	UpdatedAt string
+	Path      string
+	Body      template.HTML
+	TOC       []tocEntry
+	// TOCGroups / TOCFold mirror the article page: a page note can be a long document too, and the
+	// outline panel is the same component. See blogPostView.TOCGroups.
+	//
+	// TOCGroups / TOCFold 与文章页一致：页面笔记也可能是一份长文档，而大纲面板是同一个组件。
+	// 见 blogPostView.TOCGroups。
+	TOCGroups  []tocGroup
+	TOCFold    bool
 	AskEnabled bool
 
 	// FriendGroups is the friends page card list, already grouped. Nil for every other alias, and
@@ -1273,6 +1580,14 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
 <script defer src="/static/katex/katex.min.js?v=0.16.11"></script>
 <script defer src="/static/katex/render.js?v=0.16.11"></script>{{end}}
 <style>{{.CSS}}</style>
+<noscript><style>
+/* 无 JavaScript 时目录全部展开、折叠箭隐藏。见文章页同一段注释。
+   Without JavaScript every subtree is expanded and the carets are hidden. */
+.toc-grp>.toc-sub{display:block!important}
+.toc-fold{display:none!important}
+/* 无 JavaScript 时宽表退回自己横滚。见文章页同一段注释。 */
+.post-body>table{display:block;overflow-x:auto}
+</style></noscript>
 </head>
 <body class="is-page">
 <div class="backdrop"></div>
@@ -1287,6 +1602,10 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
     </div>
     <div class="topbar-spacer"></div>
     {{template "topnav" .}}
+    <button type="button" class="nav-search-btn" data-search-trigger aria-label="站内搜索">
+      <svg class="nav-search-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.4"/><path d="m10.4 10.4 3.1 3.1"/></svg>
+      <span class="nav-search-k">⌘K</span>
+    </button>
     <nav class="crumb"><a href="/blog">首页</a><span>/</span><b>{{.PageTitle}}</b></nav>
   </div></header>
 
@@ -1583,9 +1902,23 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
 
 {{if .TOC}}
     <aside class="rail">
-      <div class="panel sticky toc">
+      <div class="panel sticky toc"{{if .TOCFold}} data-toc-fold="1"{{end}} data-toc-ready="1">
         <div class="nav-title">本页目录</div>
-        {{range .TOC}}<a href="#{{.ID}}" class="{{if eq .Level 3}}lv3{{end}}"><span class="t">{{.Text}}</span></a>{{end}}
+        {{if .TOCGroups}}
+          {{range .TOCGroups}}
+          <div class="toc-grp{{if .Children}} has-sub{{if not $.TOCFold}} is-open{{end}}{{end}}" data-grp="{{.Entry.ID}}">
+            {{if .Children}}<button type="button" class="toc-fold" data-toc-fold-btn aria-expanded="{{if $.TOCFold}}false{{else}}true{{end}}" aria-label="展开或收起「{{.Entry.Text}}」的小节"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.4 4.4a.75.75 0 0 1 1.06 0L11.6 8.6a.75.75 0 0 1 0 1.06l-4.14 4.14a.75.75 0 1 1-1.06-1.06L9.9 9.13 6.4 5.46a.75.75 0 0 1 0-1.06Z"/></svg></button>{{end}}
+            <a href="#{{.Entry.ID}}" class="toc-h{{.Entry.Level}}{{if .Entry.IsRefsSection}} toc-refs{{end}}" data-level="{{.Entry.Level}}"{{if .Entry.ParentID}} data-parent="{{.Entry.ParentID}}"{{end}}{{if .Entry.IsRefsSection}} data-refs="1"{{end}}><span class="t">{{.Entry.Text}}</span></a>
+            {{if .Children}}
+            <div class="toc-sub">
+              {{range .Children}}<a href="#{{.ID}}" class="toc-h{{.Level}}{{if .IsRefsSection}} toc-refs{{end}}" data-level="{{.Level}}"{{if .ParentID}} data-parent="{{.ParentID}}"{{end}}{{if .IsRefsSection}} data-refs="1"{{end}}><span class="t">{{.Text}}</span></a>{{end}}
+            </div>
+            {{end}}
+          </div>
+          {{end}}
+        {{else}}
+          {{range .TOC}}<a href="#{{.ID}}" class="toc-h{{.Level}}"><span class="t">{{.Text}}</span></a>{{end}}
+        {{end}}
       </div>
     </aside>
 {{end}}
@@ -1598,8 +1931,15 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
 </div>
 {{if .WaveJS}}<script>{{.WaveJS}}</script>{{end}}
 {{if .TOC}}<script>
-/* 目录滚动高亮 —— 与文章页同一段渐进增强；脚本不执行时目录链接仍可点击跳转。 */
+/* 目录滚动高亮 —— 与文章页同一段渐进增强；脚本不执行时目录链接仍可点击跳转。
+   层级折叠、aria-current 与自动居中跟随也与文章页一致，只是这里更紧凑：
+   页面笔记的目录很少长到需要展开/收起子树，但同一个组件不该在两处表现不同。
+
+   The same enhancement as the article page: folding, aria-current and the centred follow-scroll.
+   Written compactly because a page note's outline is rarely long enough to fold, but the same
+   component must not behave differently in two places. */
 (function () {
+  var toc = document.querySelector('.toc');
   var links = document.querySelectorAll('.toc a[href^="#"]');
   if (!links.length) return;
   var pairs = [];
@@ -1609,15 +1949,84 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
     var id = a.getAttribute('href').slice(1);
     try { id = decodeURIComponent(id); } catch (e) {}
     var el = document.getElementById(id);
-    if (el) pairs.push({ a: a, el: el });
+    if (el) pairs.push({ a: a, el: el, grp: a.closest ? a.closest('.toc-grp') : null });
   });
-  var spy = function () {
-    var y = window.scrollY + 130, cur = null;
-    for (var i = 0; i < pairs.length; i++) {
-      if (pairs[i].el.getBoundingClientRect().top + window.scrollY <= y) cur = pairs[i].a;
+  if (!pairs.length) return;
+
+  function scrollBox(el) {
+    var p = el;
+    while (p && p.nodeType === 1 && p !== document.body) {
+      var cs = window.getComputedStyle(p);
+      if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') && p.scrollHeight > p.clientHeight + 2) return p;
+      p = p.parentNode;
     }
-    Array.prototype.forEach.call(links, function (a) { a.classList.remove('on'); });
-    if (cur) cur.classList.add('on');
+    return null;
+  }
+  var box = toc ? scrollBox(toc) : null;
+  // 脚本接手了折叠，才让 CSS 开始收起子树。
+  // 在此之前（脚本未执行、或执行失败）全部展开，目录至少是完整的。
+  //
+  // The CSS only starts folding once the script is running: before that — and if it fails — every
+  // subtree stays open, so the outline is at least complete.
+  if (toc) { toc.setAttribute('data-toc-ready', '1'); }
+
+  function setOpen(grp, on) {
+    if (!grp) return;
+    grp.classList.toggle('is-open', on);
+    var btn = grp.querySelector('[data-toc-fold-btn]');
+    if (btn) btn.setAttribute('aria-expanded', on ? 'true' : 'false');
+  }
+
+  if (toc) {
+    Array.prototype.forEach.call(toc.querySelectorAll('[data-toc-fold-btn]'), function (btn) {
+      btn.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        var grp = btn.closest ? btn.closest('.toc-grp') : null;
+        if (!grp) return;
+        grp.setAttribute('data-manual', '1');
+        setOpen(grp, !grp.classList.contains('is-open'));
+      });
+    });
+  }
+
+  var foldable = !!(toc && toc.getAttribute('data-toc-fold') === '1');
+  var activeGrp = null;
+  function follow(grp) {
+    if (!foldable || !grp || grp === activeGrp) return;
+    activeGrp = grp;
+    Array.prototype.forEach.call(toc.querySelectorAll('.toc-grp.has-sub'), function (g) {
+      if (g.getAttribute('data-manual') === '1') return;
+      setOpen(g, g === grp);
+    });
+  }
+
+  function reveal(a) {
+    if (!box) return;
+    var r = a.getBoundingClientRect(), b = box.getBoundingClientRect();
+    if (r.top >= b.top + 24 && r.bottom <= b.bottom - 24) return;
+    var target = box.scrollTop + (r.top - b.top) - (b.height - r.height) / 2;
+    if (target < 0) target = 0;
+    var max = box.scrollHeight - box.clientHeight;
+    if (target > max) target = max;
+    try { box.scrollTo({ top: target, behavior: 'smooth' }); } catch (e) { box.scrollTop = target; }
+  }
+
+  var lastCur = -2;
+  var spy = function () {
+    var y = window.scrollY + 130, cur = -1;
+    for (var i = 0; i < pairs.length; i++) {
+      if (pairs[i].el.getBoundingClientRect().top + window.scrollY <= y) cur = i;
+    }
+    for (var j = 0; j < pairs.length; j++) {
+      var on = j === cur;
+      pairs[j].a.classList.toggle('on', on);
+      if (on) pairs[j].a.setAttribute('aria-current', 'location');
+      else pairs[j].a.removeAttribute('aria-current');
+    }
+    if (cur < 0) return;
+    follow(pairs[cur].grp);
+    if (cur !== lastCur) { lastCur = cur; reveal(pairs[cur].a); }
   };
   window.addEventListener('scroll', spy, { passive: true });
   spy();
@@ -1631,6 +2040,10 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
 <script src="/blog/feed.js?v={{assetVer}}" defer></script>
 <script src="/blog/lightbox.js?v={{assetVer}}" defer></script>
 <script src="/blog/code.js?v={{assetVer}}" defer></script>
+<!-- 站内搜索（Worker 2A）。页面笔记不走 bloghead 片段，因此自己带上这一行。
+     Site search. A page note does not use the shared head partial, so it carries its own line.
+     The token is searchAssetVer too, the same constant bloghead and the article page use. -->
+<script defer src="/blog/search.js?v={{searchAssetVer}}"></script>
 
   <!-- Mobile edge tabs and their drawers.
        Only rendered on reading pages: the home page has no in-page outline, and its side columns

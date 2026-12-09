@@ -213,6 +213,19 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 	//
 	// 章末练习。与 lottie.js 同理注册在 "/blog/:slug" 之前：这些是接口，不是笔记。
 	registerBlogQuizRoutes(blog, shareSvc)
+	// Site search (Worker 2A). Its page (/blog/search), its JSON endpoint and its script all live
+	// under literal segments, so they must be registered before the "/blog/:slug" catch-all —
+	// otherwise "search" would be read as a note whose slug happens to be "search".
+	//
+	// 站内搜索（Worker 2A）。它的页面（/blog/search）、JSON 端点与脚本全在字面段下，
+	// 因此必须注册在 "/blog/:slug" 通配之前——否则 "search" 会被当成一篇 slug 恰好叫 search 的笔记。
+	registerBlogSearchRoutes(blog, appContainer)
+	// Wrong-answer book (Worker 2B). Same literal-segment reason: /blog/quiz/wrong-book is a page
+	// rather than a note, and its handler owns the /blog/graph entry the top bar links to.
+	//
+	// 错题本（Worker 2B）。同样是字面段的理由：/blog/quiz/wrong-book 是一个页面而不是笔记，
+	// 而它的处理器拥有顶栏链接到的 /blog/graph 入口。
+	registerBlogWrongBookRoutes(blog, appContainer)
 	// Reading audio. Registered before "/blog/:slug" for the same literal-segment reason as
 	// the feed: /blog/audio.js and /blog/audio/<file> are endpoints, not notes.
 	//
@@ -620,18 +633,23 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 		// The meta line under the title: published, and — when the text really changed on another
 		// day — modified.
 		//
-		// Three sources, and each says exactly one thing:
+		// Two sources, and each says exactly one thing:
 		//   post.CreatedAt  the share record's date, which is what "published" has always meant here;
 		//   post.ChangedAt  Note.ContentChangedAt, advanced only on a content-hash change, and empty
-		//                   when it falls on the same day as CreatedAt;
-		//   post.Path       the vault path, kept because it tells a reader where the note lives.
+		//                   when it falls on the same day as CreatedAt.
 		//
 		// 标题下的那一行：发布于，以及正文确实在另一天变过时的「修改于」。
 		//
-		// 三个来源各说一件事：
+		// 两个来源各说一件事：
 		//   post.CreatedAt  分享记录的日期，也是这里「发布于」一贯的含义；
-		//   post.ChangedAt  Note.ContentChangedAt，只在内容哈希变化时推进，与发布日期同一天时为空；
-		//   post.Path       仓库内路径，留着是因为它告诉读者这篇笔记在哪。
+		//   post.ChangedAt  Note.ContentChangedAt，只在内容哈希变化时推进，与发布日期同一天时为空。
+		//
+		// The vault path used to be the third item. It moved out: a raw filesystem path in the meta
+		// line told the reader a fact about the disk and gave them nothing to click, while the same
+		// information as a breadcrumb is both readable and navigable. See blogPostView.Breadcrumbs.
+		//
+		// 仓库路径原本是第三项。它被移出去了：meta 行里的一段原始文件路径告诉读者一个磁盘事实，
+		// 却没给任何可点的东西；同样的信息做成面包屑之后既可读也可导航。见 blogPostView.Breadcrumbs。
 		meta := []string{}
 		if post.CreatedAt != "" {
 			meta = append(meta, "发布于 "+post.CreatedAt)
@@ -639,8 +657,22 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 		if post.ChangedAt != "" {
 			meta = append(meta, "修改于 "+post.ChangedAt)
 		}
-		if post.Path != "" {
-			meta = append(meta, post.Path)
+
+		// Breadcrumbs from the note's folder. The last crumb is the article itself, appended here
+		// with no URL: the template renders a crumb without a URL as plain text, so the reader is
+		// never offered a link to the page they are already on.
+		//
+		// A note at the vault root has no folder, so the trail would be the title alone — which the
+		// <h1> already says one line below. It gets no trail at all rather than a duplicate.
+		//
+		// 目录生成的面包屑。最后一级是本文本身，在这里追加且不带 URL：模板把没有 URL 的一级渲染成纯文本，
+		// 读者因此永远不会看到一个「通往脚下这一页」的链接。
+		//
+		// 位于仓库根目录的笔记没有目录，面包屑就只剩标题——而标题就在下面一行的 <h1> 里。
+		// 它干脆不渲染面包屑，而不是重复一遍。
+		crumbs := service.BuildBlogBreadcrumbs(blogFolderOf(post.Path))
+		if len(crumbs) > 0 && post.Title != "" {
+			crumbs = append(crumbs, service.BlogBreadcrumb{Name: post.Title})
 		}
 
 		// Same in-memory rendering as the home page, so a template error surfaces instead of
@@ -771,6 +803,9 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 			PostMeta:    meta,
 			Body:        template.HTML(body), //nolint:gosec // rendered by goldmark from the user's own notes
 			TOC:         toc,
+			TOCGroups:   blogTOCGroups(toc),
+			TOCFold:     blogTOCShouldFold(toc),
+			Breadcrumbs: crumbs,
 			AskEnabled:  blogAskEnabled(appContainer),
 			Prev:        prevPost,
 			Next:        nextPost,
@@ -943,6 +978,26 @@ func shareWordCount(html string) string {
 		return ""
 	}
 	return strconv.Itoa(n) + " 字"
+}
+
+// blogFolderOf returns the folder part of a vault path, in the form the breadcrumb builder wants.
+//
+// The note's own filename is dropped, and separators are normalised to `/`. A note at the vault
+// root has no folder, which BuildBlogBreadcrumbs turns into an empty trail — the article then shows
+// its title alone rather than a crumb pointing at a section that does not exist.
+//
+// blogFolderOf 取仓库路径中的目录部分，形式正是面包屑构建器要的那种。
+//
+// 笔记自己的文件名被去掉，分隔符统一成 `/`。位于仓库根目录的笔记没有目录，
+// BuildBlogBreadcrumbs 会把它变成一条空面包屑——文章于是只显示标题，
+// 而不是一个指向不存在版块的面包屑。
+func blogFolderOf(path string) string {
+	p := strings.ReplaceAll(path, "\\", "/")
+	p = strings.Trim(p, "/")
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[:i]
+	}
+	return ""
 }
 
 // shareSection 从笔记路径取顶层目录名，去掉「（5）」这类排序前缀。
@@ -1201,6 +1256,8 @@ func serveBlogPage(c *gin.Context, appContainer *app.App, shareSvc service.Share
 		Path:            page.Path,
 		Body:            template.HTML(pageHTML),
 		TOC:             toc,
+		TOCGroups:       blogTOCGroups(toc),
+		TOCFold:         blogTOCShouldFold(toc),
 		HasMath:         strings.Contains(page.HTML, "math-inline") || strings.Contains(page.HTML, "math-block"),
 		WarpJS:          "", // 已改由 head 的 inkjs 注入；字段留下只为不惊动五个 view 结构体。
 		WaveJS:          template.JS(blogWaveJS),

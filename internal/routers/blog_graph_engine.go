@@ -3,6 +3,7 @@ package routers
 import (
 	"encoding/json"
 	"html/template"
+	"regexp"
 	"strings"
 
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
@@ -58,6 +59,29 @@ func graphEngineJS() template.JS {
 //
 // graphDataJSON 把图谱序列化给客户端模拟使用。
 func graphDataJSON(g *dto.BlogGraphDTO) template.JS {
+	return graphDataJSONWithSections(g, nil)
+}
+
+// graphDataJSONWithSections is graphDataJSON plus the per-node column and degree fields.
+//
+// The column is derived from the note's vault path, which the graph DTO does not carry: a node
+// knows its slug, not where it lives. The caller therefore hands over the slug→path index it
+// already has, and a node whose slug is missing from it is filed under 其他 rather than dropped —
+// a graph must never lose a node because one lookup missed.
+//
+// inDegree and outDegree are counted over the edge set the client is about to receive, not over
+// the whole vault: a node's size has to describe the picture on screen, or a filtered view would
+// keep drawing hubs that are no longer hubs.
+//
+// graphDataJSONWithSections 是 graphDataJSON 加上逐节点的栏目与出入链数。
+//
+// 栏目由笔记的仓库路径推导，而图谱 DTO 并不携带它：节点只知道自己的 slug，不知道自己在哪。
+// 因此调用方把它已经拿到的 slug→path 索引交进来，索引里查不到的节点归入「其他」而不是被丢弃——
+// 图谱绝不能因为一次查找未命中就少掉一个节点。
+//
+// inDegree 与 outDegree 是在客户端即将收到的这份边集上数的，而不是整个仓库：
+// 节点的大小必须描述屏幕上这张图，否则筛选之后图里还画着已经不成立的枢纽。
+func graphDataJSONWithSections(g *dto.BlogGraphDTO, pathBySlug map[string]string) template.JS {
 	if g == nil || len(g.Nodes) == 0 {
 		return template.JS("")
 	}
@@ -71,6 +95,15 @@ func graphDataJSON(g *dto.BlogGraphDTO) template.JS {
 		R     float64 `json:"r"`
 		Hop   int     `json:"hop"`
 		Focus bool    `json:"focus,omitempty"`
+		// Section is the top-level column this note lives in, and SectionIdx its stable index.
+		// Both are additive: a client that ignores them renders exactly what it rendered before.
+		//
+		// Section 是这篇笔记所在的顶层栏目，SectionIdx 是它的稳定下标。两者都是增量字段：
+		// 忽略它们的客户端画出来的东西与之前完全一样。
+		Section    string `json:"section,omitempty"`
+		SectionIdx int    `json:"sectionIdx"`
+		InDegree   int    `json:"inDegree"`
+		OutDegree  int    `json:"outDegree"`
 	}
 	type edge struct {
 		Source string `json:"source"`
@@ -78,26 +111,82 @@ func graphDataJSON(g *dto.BlogGraphDTO) template.JS {
 		Dir    string `json:"dir,omitempty"`
 		Hop    int    `json:"hop"`
 	}
-	payload := struct {
-		Width  int    `json:"w"`
-		Height int    `json:"h"`
-		Nodes  []node `json:"nodes"`
-		Edges  []edge `json:"edges"`
-	}{
-		Width:  g.Width,
-		Height: g.Height,
-		Nodes:  make([]node, 0, len(g.Nodes)),
-		Edges:  make([]edge, 0, len(g.Edges)),
+	// section is one entry of the top-level summary the toolbar builds its pills from.
+	// section 是顶层汇总的一项，工具栏据此生成筛选药丸。
+	type section struct {
+		Name  string `json:"name"`
+		Count int    `json:"count"`
+		Idx   int    `json:"idx"`
 	}
+	payload := struct {
+		Width    int       `json:"w"`
+		Height   int       `json:"h"`
+		Nodes    []node    `json:"nodes"`
+		Edges    []edge    `json:"edges"`
+		Sections []section `json:"sections"`
+	}{
+		Width:    g.Width,
+		Height:   g.Height,
+		Nodes:    make([]node, 0, len(g.Nodes)),
+		Edges:    make([]edge, 0, len(g.Edges)),
+		Sections: make([]section, 0, len(graphSectionOrder)+1),
+	}
+
+	// Degrees first: the node list below reads them, and an edge whose endpoint was dropped by
+	// the node budget simply contributes nothing.
+	// 先数度数：下面的节点列表要读它，而端点被节点预算丢掉的边自然不贡献任何计数。
+	inDeg := make(map[string]int, len(g.Nodes))
+	outDeg := make(map[string]int, len(g.Nodes))
+	for _, e := range g.Edges {
+		if e == nil {
+			continue
+		}
+		// A local graph marks the edge "in" when the frontier note is the link's target, so the
+		// writer is Target rather than Source. Global edges carry no direction because they are
+		// always written source → target.
+		//
+		// 局部图在「边界笔记是链接目标」时把边标成 "in"，此时发出方是 Target 而不是 Source。
+		// 全站图不带方向，因为它永远是 source → target。
+		if e.Dir == "in" {
+			inDeg[e.Source]++
+			outDeg[e.Target]++
+			continue
+		}
+		outDeg[e.Source]++
+		inDeg[e.Target]++
+	}
+
+	counts := make([]int, len(graphSectionOrder)+1)
 	for _, n := range g.Nodes {
+		name, idx := graphSectionOfSlug(n.URL, pathBySlug)
+		counts[idx]++
 		payload.Nodes = append(payload.Nodes, node{
 			ID: n.ID, Label: n.Label, URL: n.URL,
 			X: n.X, Y: n.Y, R: n.R, Hop: n.Hop, Focus: n.Focus,
+			Section: name, SectionIdx: idx,
+			InDegree: inDeg[n.ID], OutDegree: outDeg[n.ID],
 		})
 	}
 	for _, e := range g.Edges {
+		if e == nil {
+			continue
+		}
 		payload.Edges = append(payload.Edges, edge{
 			Source: e.Source, Target: e.Target, Dir: e.Dir, Hop: e.Hop,
+		})
+	}
+
+	// Empty columns are left out: a pill reading "0" filters the picture down to nothing, which
+	// is a control that only ever does harm.
+	// 空栏目不列出：一颗写着「0」的药丸会把图筛成空白，那是一个只会帮倒忙的控件。
+	for i, name := range graphSectionOrder {
+		if counts[i] > 0 {
+			payload.Sections = append(payload.Sections, section{Name: name, Count: counts[i], Idx: i})
+		}
+	}
+	if counts[len(graphSectionOrder)] > 0 {
+		payload.Sections = append(payload.Sections, section{
+			Name: graphOtherSection, Count: counts[len(graphSectionOrder)], Idx: len(graphSectionOrder),
 		})
 	}
 
@@ -106,6 +195,80 @@ func graphDataJSON(g *dto.BlogGraphDTO) template.JS {
 		return template.JS("")
 	}
 	return template.JS(raw)
+}
+
+// graphSectionOrder is the six top-level columns, in reading order. The order is the vault's own
+// numbering and is deliberately hard-coded: it is the shelf's spine, not a derived fact, and a
+// palette index has to stay stable across requests or a reader's filter would change meaning
+// between two page loads.
+//
+// graphSectionOrder 是六大顶层栏目，按阅读顺序。这个顺序刻意写死：它是书架的脊梁而不是推导出来的
+// 事实，而调色板下标必须在请求之间保持稳定，否则读者的筛选会在两次打开之间换掉含义。
+var graphSectionOrder = []string{"杏海无岸", "卿本自然", "心手合一", "投石问路", "羁行散记", "芥舟渡海"}
+
+// graphOtherSection collects everything outside those six: 简历, 其它, the vault root, and any
+// folder added later. Filing them together is honest — the alternative is a seventh colour that
+// means "miscellaneous" and grows a legend nobody reads.
+//
+// graphOtherSection 收纳六大栏目之外的一切：简历、其它、仓库根目录，以及以后新增的目录。
+// 把它们归到一起是诚实的做法——另一种选择是给「杂项」一种第七个颜色，长出一条没人看的图例。
+const graphOtherSection = "其他"
+
+// graphSectionNoise strips the reading-order numbering people put in front of folder names, the
+// same three rules the section pages use (see blogSectionNoise in the service package). Duplicated
+// here rather than exported because the router must not depend on a service-internal detail.
+//
+// The rules are anchored on a bracket or a separator on purpose: a bare leading number is part of
+// the name more often than not ("2024 年总结" is a title, not folder 2024), so stripping digits
+// alone would rename real folders.
+//
+// graphSectionNoise 剥掉人们写在目录名前的阅读顺序编号，与版块页同三条规则
+// （见 service 包的 blogSectionNoise）。在这里重写而不是导出，因为路由层不该依赖 service 的内部细节。
+//
+// 这三条规则刻意锚定在括号或分隔符上：裸的开头数字多半是名字的一部分
+// （「2024 年总结」是一个标题，不是 2024 号目录），只剥数字会把真实目录改名。
+var graphSectionNoise = []*regexp.Regexp{
+	regexp.MustCompile(`^\s*[（(]\s*\d+\s*[）)]\s*`),
+	regexp.MustCompile(`[（(]\s*\d+\s*[）)]\s*$`),
+	regexp.MustCompile(`^\s*\d+\s*[-_.、]\s*`),
+}
+
+// graphSectionClean applies the three rules above.
+//
+// graphSectionClean 应用上面三条规则。
+func graphSectionClean(raw string) string {
+	s := strings.TrimSpace(raw)
+	for _, re := range graphSectionNoise {
+		s = re.ReplaceAllString(s, "")
+	}
+	return strings.TrimSpace(s)
+}
+
+// graphSectionOfSlug resolves a node's column from its URL.
+//
+// graphSectionOfSlug 从节点 URL 解析它所属的栏目。
+func graphSectionOfSlug(url string, pathBySlug map[string]string) (string, int) {
+	slug := strings.TrimPrefix(url, "/blog/")
+	if slug == url || slug == "" {
+		return graphOtherSection, len(graphSectionOrder)
+	}
+	p, ok := pathBySlug[slug]
+	if !ok || p == "" {
+		return graphOtherSection, len(graphSectionOrder)
+	}
+	p = strings.ReplaceAll(p, "\\", "/")
+	p = strings.TrimPrefix(p, "/")
+	seg := p
+	if i := strings.Index(p, "/"); i > 0 {
+		seg = p[:i]
+	}
+	seg = graphSectionClean(seg)
+	for i, name := range graphSectionOrder {
+		if seg == name {
+			return name, i
+		}
+	}
+	return graphOtherSection, len(graphSectionOrder)
 }
 
 // blogGraphEngineJS is the graph's client behaviour: d3 physics, d3 drag, d3 zoom, SVG paint,
@@ -136,7 +299,14 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
   var STILL = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   var root = document.getElementById('graph-root');
-  if (!root) { return; }
+  // The standalone page mounts the same engine into a full-viewport stage and carries its own
+  // toolbar. It has no dock, no depth slider and no fullscreen layer, so everything below that
+  // belongs to the dock is guarded rather than assumed.
+  //
+  // 独立页把同一套引擎挂进满屏舞台，并自带工具栏。它没有停靠区、没有深度滑块、没有全屏浮层，
+  // 因此下面属于停靠区的一切都是「有则用」而不是「假定存在」。
+  var standalone = document.getElementById('graph-standalone');
+  if (!root && !standalone) { return; }
   var fab = document.getElementById('graph-fab');
   var panel = document.getElementById('graph-panel');
   var backdrop = document.getElementById('graph-backdrop');
@@ -168,6 +338,24 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
   }
   var COLOR_MAIN = resolve('--graph-main', '#4b7a43');
   var COLOR_EDGE = resolve('--graph-edge', '#c2c2c2');
+  // One colour per top-level column, plus a neutral for everything else. Read through the same
+  // probe so a theme change is picked up on the next mount rather than baked into the script.
+  //
+  // 每个顶层栏目一种颜色，其余归入中性色。同样经探针读取，因此换主题后下一次挂载就会更新，
+  // 而不是被烤进脚本里。
+  var SECTION_COLORS = [
+    resolve('--gsec-0', '#5f8f8b'),
+    resolve('--gsec-1', '#6f9b5e'),
+    resolve('--gsec-2', '#b07a4e'),
+    resolve('--gsec-3', '#5c7ba0'),
+    resolve('--gsec-4', '#8f6b8e'),
+    resolve('--gsec-5', '#b8913c')
+  ];
+  var SECTION_OTHER = resolve('--gsec-other', '#9a9a9a');
+  function sectionColor(idx) {
+    if (idx == null || idx < 0 || idx >= SECTION_COLORS.length) { return SECTION_OTHER; }
+    return SECTION_COLORS[idx];
+  }
   document.body.removeChild(probe);
 
   // ── data islands ───────────────────────────────────────────────────
@@ -194,6 +382,7 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
   //
   // 滑块范围取自真实存在的数据，因此一个只到深度 2 的图不会提供一个渲染出空白的第三档。
   var DEPTHS = Object.keys(islands).map(Number).sort(function(a, b){ return a - b; });
+  if (standalone) { mountStandalone(); return; }
   if (!DEPTHS.length) { return; }
   var depth = DEPTHS.indexOf(parseInt(slider && slider.value, 10)) >= 0
     ? parseInt(slider.value, 10) : DEPTHS[DEPTHS.length - 1];
@@ -252,6 +441,16 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
       H = ph > 80 ? ph : 380;
     }
 
+    // Touch is decided once per mount, not per event: the pointer type of the first tap is a
+    // reliable signal, while a hybrid laptop reports a mouse on one event and a finger on the
+    // next and would otherwise flip the whole interaction model mid-gesture.
+    //
+    // 触控在每次挂载时判定一次，而不是逐事件判定：第一次按下的指针类型是可靠信号，
+    // 而混合设备会在一个事件上报鼠标、下一个事件上报手指，逐事件判定会让整套交互模型在
+    // 一个手势中途翻转。
+    var TOUCH = opts.touch != null ? !!opts.touch
+      : (window.matchMedia('(pointer: coarse)').matches || window.innerWidth <= 860);
+
     while (host.firstChild) { host.removeChild(host.firstChild); }
 
     var svg = document.createElementNS(NS, 'svg');
@@ -259,6 +458,27 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
     svg.setAttribute('role', 'img');
     svg.setAttribute('aria-label', '知识图谱');
     svg.classList.add('graph-svg');
+    // Forced inline, not left to the stylesheet.
+    //
+    // touch-action:none is what stops a finger dragged across the graph from scrolling the drawer
+    // behind it — the reader believes they are looking at a picture, and the page moving under
+    // their hand is the single most confusing thing this component can do. user-select:none keeps
+    // a long press from starting a text selection over the captions.
+    //
+    // The two rules exist in the shared stylesheet for the dock and the layer, but this element is
+    // also mounted on the standalone page, and the theme file belongs to another workstream. Inline
+    // style is the one place that covers all three mounts without editing it.
+    //
+    // 强制内联，而不是交给样式表。
+    //
+    // touch-action:none 是「手指在图谱上滑动不会把后面的抽屉一起滚」的那一条——读者以为自己只是在看一张图，
+    // 而页面在手下移动是这个组件能犯的最令人困惑的错误。user-select:none 让长按不会在标签上开始选中文本。
+    //
+    // 这两条规则在共用样式表里已经为停靠区与浮层写过，但这个元素也会挂在独立页上，而主题文件属于
+    // 另一条工作线。内联样式是唯一能同时覆盖三处挂载而不改它的地方。
+    svg.style.touchAction = 'none';
+    svg.style.userSelect = 'none';
+    svg.style.webkitUserSelect = 'none';
     var gLinks = document.createElementNS(NS, 'g');
     gLinks.setAttribute('class', 'g-edges');
     var gNodes = document.createElementNS(NS, 'g');
@@ -274,10 +494,28 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
     if (data.w > 0 && data.h > 0) { sc = Math.min(W / data.w, H / data.h); }
     var ox = (W - data.w * sc) / 2, oy = (H - data.h * sc) / 2;
 
+    // Hub scaling: a note many others point at is a concept worth seeing first, so radius grows
+    // with in-degree on a log scale and is clamped. log2 rather than linear because the
+    // distribution is long-tailed — a linear map would turn the top three notes into balloons.
+    //
+    // 枢纽缩放：被很多笔记指向的概念值得先被看到，因此半径按入链数对数增长并夹取上限。
+    // 用 log2 而不是线性，因为分布是长尾的——线性映射会把前三名吹成气球。
+    function hubRadius(n) {
+      var base = n.r || 7;
+      var r = base + 2.6 * Math.log2(1 + (n.inDegree || 0));
+      if (r < base) { r = base; }
+      var cap = base * 2.4;
+      if (r > cap) { r = cap; }
+      return r;
+    }
+
     var nodes = data.nodes.map(function (n) {
       return {
-        id: n.id, label: n.label, url: n.url || '', r: n.r || 7,
+        id: n.id, label: n.label, url: n.url || '', r: hubRadius(n),
         hop: n.hop || 0, focus: !!n.focus,
+        section: n.section || '', sectionIdx: (n.sectionIdx == null ? -1 : n.sectionIdx),
+        inDegree: n.inDegree || 0, outDegree: n.outDegree || 0,
+        hidden: false,
         x: (n.x || 0) * sc + ox, y: (n.y || 0) * sc + oy,
         el: null, body: null, labelEl: null,
         baseAlpha: 1, targetAlpha: 1, curAlpha: 1, active: false
@@ -307,12 +545,18 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
       // 事件到了、closest() 解析成功，循环却什么都没匹配上。
       g.setAttribute('data-node-id', n.id);
 
-      if (n.url) {
+      if (n.url && !TOUCH) {
         var a = document.createElementNS(NS, 'a');
         a.setAttribute('href', n.url);
         a.appendChild(g);
         n.el = a;
       } else {
+        // On touch there is deliberately no anchor at all. A first tap must select and reveal
+        // neighbours, never navigate; the only way out is the card's own button, which is 44px
+        // tall. Leaving the anchor in place was the whole "tapping a dot jumps away" defect.
+        //
+        // 触控下刻意不包 anchor。第一次轻点必须只选中并展示邻居，绝不跳转；唯一出口是卡片自己
+        // 那颗 44px 高的按钮。留着 anchor 正是「点一下就跳走」的全部原因。
         n.el = g;
       }
       n.body = g;
@@ -330,6 +574,14 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
       var c = document.createElementNS(NS, 'circle');
       c.setAttribute('r', n.r);
       c.setAttribute('class', 'g-node-dot');
+      // The dot's colour is its column, set as an inline style rather than as an attribute: the
+      // shared stylesheet already colours every .g-node circle, and a presentation attribute
+      // loses to a stylesheet rule. Inline style is the only way to win without editing the
+      // theme file, which belongs to another workstream.
+      //
+      // 圆点颜色即栏目，用内联样式而不是属性：共用样式表已经给每个 .g-node circle 上了色，
+      // 而表现属性会输给样式表规则。不改主题文件（它属于另一条工作线）的前提下，内联样式是唯一能赢的写法。
+      c.style.fill = sectionColor(n.sectionIdx);
       var t = document.createElementNS(NS, 'title');
       t.textContent = n.label;
       c.appendChild(t);
@@ -355,8 +607,14 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
       gNodes.appendChild(n.el);
     });
 
-    // ── hover ────────────────────────────────────────────────────────
+    // ── focus ────────────────────────────────────────────────────────
+    // One-hop neighbourhood highlight, driven by hover on a pointer device and by a single tap on
+    // touch. Both paths call the same function, so the two cannot describe different graphs.
+    //
+    // 一跳邻居高亮：指针设备由悬停驱动，触控设备由单次轻点驱动。两条路径调同一个函数，
+    // 因此它们不可能描述出两张不同的图。
     var hovered = null;
+    var selected = null;
     function setHover(id) {
       hovered = id;
       var near = {};
@@ -368,13 +626,39 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
       }
       links.forEach(function (l) {
         l.active = id !== null && (l.source === id || l.target === id);
+        var a = byId[l.source], b = byId[l.target];
+        // A filtered-out column stays out, even while something else is highlighted: letting a
+        // hidden node reappear at 14% would make the filter look like it only dims.
+        //
+        // 被筛掉的栏目在高亮别的节点时仍然不在场：让隐藏节点以 14% 重新出现，会让筛选看起来只是变淡了。
+        if ((a && a.hidden) || (b && b.hidden)) { l.targetAlpha = 0; return; }
         l.targetAlpha = id === null ? l.baseAlpha : (l.active ? 0.8 : 0.05);
       });
       nodes.forEach(function (n) {
+        if (n.hidden) { n.targetAlpha = 0; return; }
         n.active = id !== null && !!near[n.id] && n.id !== id;
-        n.targetAlpha = id === null ? n.baseAlpha : (near[n.id] ? 1 : 0.1);
+        n.targetAlpha = id === null ? n.baseAlpha : (near[n.id] ? 1 : 0.14);
+        // A neighbour's name is the point of highlighting it: "these notes are related" is
+        // useless if the reader cannot tell which notes they are.
+        //
+        // 邻居的名字正是高亮它的意义：如果读者看不出这些是哪几篇，「它们相关」这句话就是空的。
+        if (n.labelEl) {
+          if (id === null) { n.labelEl.setAttribute('opacity', labelAlphaFor(currentTransform.k)); }
+          else if (near[n.id]) { n.labelEl.setAttribute('opacity', '1'); }
+          else { n.labelEl.setAttribute('opacity', '0'); }
+        }
       });
+      if (opts.onFocus) { opts.onFocus(id, near); }
       wake();
+    }
+
+    // labelAlphaFor is the zoom-driven caption rule, shared by applyZoom and setHover so the two
+    // cannot disagree about what a node's caption should be right now.
+    // labelAlphaFor 是缩放驱动的标签规则，applyZoom 与 setHover 共用，使两者不会对「此刻标签该多亮」
+    // 产生分歧。
+    function labelAlphaFor(k) {
+      if (!k || k < 1) { return '0.000'; }
+      return Math.max((k - 1) / 3.75, 0).toFixed(3);
     }
 
     function nodeIdFrom(ev) {
@@ -384,14 +668,100 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
       return g ? g.getAttribute('data-node-id') : null;
     }
 
-    function onOver(ev) { var id = nodeIdFrom(ev); if (id) { setHover(id); } }
+    function onOver(ev) {
+      if (TOUCH) { return; }
+      var id = nodeIdFrom(ev);
+      if (id) { setHover(id); }
+    }
     function onOut(ev) {
+      if (TOUCH) { return; }
       var to = ev.relatedTarget;
       if (to && to.closest && to.closest('.g-node')) { return; }
       setHover(null);
     }
     svg.addEventListener('pointerover', onOver, true);
     svg.addEventListener('pointerout', onOut, true);
+
+    // ── tap to select (touch) ───────────────────────────────────────
+    // A tap selects and highlights; it never navigates. The card's button is the only exit, and
+    // it is 44px tall so it can be hit without aiming.
+    //
+    // 轻点只选中并高亮，绝不跳转。卡片上的按钮是唯一出口，它高 44px，不需要瞄准。
+    function clearSelection() {
+      if (selected === null) { return; }
+      selected = null;
+      setHover(null);
+      if (opts.onSelect) { opts.onSelect(null, null); }
+    }
+
+    function selectNode(id) {
+      var n = byId[id];
+      if (!n) { return; }
+      selected = id;
+      setHover(id);
+      if (opts.onSelect) { opts.onSelect(n, neighboursOf(id)); }
+    }
+
+    function neighboursOf(id) {
+      var out = [];
+      links.forEach(function (l) {
+        if (l.source === id) { out.push(byId[l.target]); }
+        else if (l.target === id) { out.push(byId[l.source]); }
+      });
+      return out.filter(Boolean);
+    }
+
+    svg.addEventListener('click', function (ev) {
+      if (moved) { ev.preventDefault(); ev.stopPropagation(); moved = false; return; }
+      var id = nodeIdFrom(ev);
+      if (!id) {
+        // A press on empty canvas restores the full picture. On touch that is the second way
+        // back, the first being the card's own close.
+        // 在空白画布上按下恢复全景。触控下这是第二条退路，第一条是卡片自己的关闭。
+        clearSelection();
+        return;
+      }
+      if (TOUCH) {
+        ev.preventDefault();
+        selectNode(id);
+      }
+    }, true);
+
+    // Exposed so the standalone toolbar's search can centre a node and light its neighbours.
+    // 暴露给独立页工具栏的搜索：居中一个节点并点亮它的邻居。
+    function focusNode(id) {
+      var s = simById[id];
+      if (!s) { return false; }
+      selected = id;
+      setHover(id);
+      if (opts.onSelect) { opts.onSelect(byId[id], neighboursOf(id)); }
+      // Two and a half times the current scale, clamped to the behaviour's own extent. Centring
+      // without zooming is useless on a 120-node graph: the node is one dot among many.
+      //
+      // 当前缩放的两倍半，夹在行为自身的范围内。在 120 个节点的图上只居中不缩放毫无意义：
+      // 那个节点只是众多圆点之一。
+      var k = Math.min(Math.max(currentTransform.k * 2.5, 1.4), 4);
+      var target = zoomIdentity.translate(W / 2 - s.x * k, H / 2 - s.y * k).scale(k);
+      animateTo(target);
+      return true;
+    }
+
+    function animateTo(target) {
+      var start = currentTransform;
+      var t0 = (window.performance && performance.now) ? performance.now() : Date.now();
+      var dur = STILL ? 0 : 520;
+      if (dur === 0) { select(svg).call(zoomBehavior.transform, target); return; }
+      var step = function (now) {
+        var p = Math.min((now - t0) / dur, 1);
+        var e = 1 - Math.pow(1 - p, 3);
+        var k = start.k + (target.k - start.k) * e;
+        var x = start.x + (target.x - start.x) * e;
+        var y = start.y + (target.y - start.y) * e;
+        select(svg).call(zoomBehavior.transform, zoomIdentity.translate(x, y).scale(k));
+        if (p < 1) { window.requestAnimationFrame(step); }
+      };
+      window.requestAnimationFrame(step);
+    }
 
     // ── physics ──────────────────────────────────────────────────────
     // charge / link distance / radial strength / collide iterations follow the reference. The one
@@ -568,11 +938,19 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
       currentTransform = t;
       gLinks.setAttribute('transform', 'translate(' + t.x + ',' + t.y + ') scale(' + t.k + ')');
       gNodes.setAttribute('transform', 'translate(' + t.x + ',' + t.y + ') scale(' + t.k + ')');
-      var labelAlpha = Math.max((t.k - 1) / 3.75, 0);
+      var labelAlpha = labelAlphaFor(t.k);
       nodes.forEach(function (n) {
         if (!n.labelEl) { return; }
-        if (n.id === hovered) { n.labelEl.setAttribute('opacity', '1'); return; }
-        n.labelEl.setAttribute('opacity', labelAlpha.toFixed(3));
+        // While something is highlighted, the highlight owns the captions: the zoom rule would
+        // otherwise fade a neighbour's name out mid-hover, which reads as the highlight breaking.
+        //
+        // 有高亮时，标签由高亮掌握：否则缩放规则会在悬停途中把邻居的名字淡出，读起来像高亮坏了。
+        if (hovered !== null) {
+          var near = n.id === hovered || n.active;
+          n.labelEl.setAttribute('opacity', near ? '1' : '0');
+          return;
+        }
+        n.labelEl.setAttribute('opacity', labelAlpha);
       });
     }
 
@@ -864,7 +1242,14 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
           }
           var dt = Date.now() - dragStartTime;
           var dx = ev.x - dragStartPos.x, dy = ev.y - dragStartPos.y;
-          if (dt < 500 && Math.sqrt(dx * dx + dy * dy) < 5 && subject.node.url) {
+          // A press-and-release on a node navigates on a pointer device. On touch it must not:
+          // the tap is how a reader selects, and the only exit is the card's own button. This
+          // branch is the second half of the "tapping a dot jumps away" defect — the anchor was
+          // the first half, and guarding only one of them would still navigate.
+          //
+          // 指针设备上「按一下节点就松开」会跳转。触控下不行：轻点就是选中的方式，唯一出口是卡片
+          // 自己的按钮。这条分支是「点一下就跳走」缺陷的后一半——anchor 是前一半，只堵一处仍然会跳。
+          if (!TOUCH && dt < 500 && Math.sqrt(dx * dx + dy * dy) < 5 && subject.node.url) {
             window.location = subject.node.url;
           }
         });
@@ -872,12 +1257,6 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
     // One binding per node. See the note above on why this is not a container binding.
     // 逐节点各绑一次。为何不是容器绑定，见上。
     nodes.forEach(function (n) { select(n.body).call(dragBehavior); });
-
-    // Suppress the click that ends a drag so it does not also navigate via the <a> wrapper.
-    // 阻止结束拖动的那次点击经由 <a> 包装再次跳转。
-    svg.addEventListener('click', function (ev) {
-      if (moved) { ev.preventDefault(); ev.stopPropagation(); moved = false; }
-    }, true);
 
     // ── zoom to fit ──────────────────────────────────────────────────
     function fitTarget() {
@@ -946,6 +1325,37 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
     // Public: the fullscreen mount refits on resize.
     function fitNow() { animateFit(); }
 
+    // ── section filter ──────────────────────────────────────────────
+    // Hiding a column is a view operation, not a data one: the simulation keeps every node so
+    // that re-enabling a column does not reshuffle the layout under the reader's hands.
+    //
+    // 隐藏一个栏目是视图操作而不是数据操作：模拟保留全部节点，因此重新启用一个栏目不会在读者手下
+    // 把布局重新洗一遍。
+    function setFilter(keep) {
+      var any = false;
+      if (keep) { for (var k in keep) { if (keep[k]) { any = true; break; } } }
+      nodes.forEach(function (n) {
+        n.hidden = !!keep && any && !keep[n.sectionIdx];
+        var s = simById[n.id];
+        if (s) { s.hidden = n.hidden; }
+        n.targetAlpha = n.hidden ? 0 : n.baseAlpha;
+        if (n.body) { n.body.style.pointerEvents = n.hidden ? 'none' : ''; }
+      });
+      links.forEach(function (l) {
+        var a = byId[l.source], b = byId[l.target];
+        l.targetAlpha = (a && a.hidden) || (b && b.hidden) ? 0 : l.baseAlpha;
+      });
+      // Re-apply the highlight on top of the new visibility: the two are independent views of the
+      // same picture, and leaving a stale highlight would draw a neighbour at full opacity inside
+      // a column the reader just switched off.
+      //
+      // 在新的可见性之上重新应用高亮：两者是同一张图的两个独立视图，留着旧高亮会在读者刚关掉的栏目里
+      // 把一个邻居画成完全不透明。
+      if (hovered !== null) { setHover(hovered); }
+      wake();
+      return nodes.filter(function (n) { return !n.hidden; }).length;
+    }
+
     return {
       // Exposed so the shell can drive the depth slider without rebuilding the container.
       // 暴露给外壳，使深度滑块无需重建容器即可驱动它。
@@ -955,8 +1365,259 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
         select(svg).on('.zoom', null).on('.drag', null);
         while (host.firstChild) { host.removeChild(host.firstChild); }
       },
-      refit: fitNow
+      refit: fitNow,
+      focusNode: focusNode,
+      setFilter: setFilter,
+      clearSelection: clearSelection,
+      // nodes is exposed for the toolbar's search index: it needs labels, and rebuilding that
+      // list from the JSON would duplicate the id mapping.
+      // nodes 暴露给工具栏的搜索索引：它需要标签，而从 JSON 重建那份列表等于把 id 映射再写一遍。
+      nodes: nodes
     };
+  }
+
+  // ── standalone page ───────────────────────────────────────────────
+  // The full-site graph as its own first-class page. It mounts the same engine as the dock and
+  // the fullscreen layer, so the three cannot drift; what it adds is the toolbar above the stage:
+  // column pills, a fuzzy node search, and the touch selection card.
+  //
+  // 全站图谱作为自己的一级页面。它挂载与停靠区、全屏浮层同一套引擎，因此三者不会各自漂移；
+  // 它额外有的是舞台上方的工具栏：栏目药丸、节点模糊搜索，以及触控选中卡片。
+  function mountStandalone() {
+    var data = readIsland('graph-data-global');
+    if (!data || !data.nodes || !data.nodes.length) {
+      var empty = document.getElementById('gs-empty');
+      if (empty) { empty.hidden = false; }
+      return;
+    }
+
+    var pills = document.getElementById('gs-pills');
+    var allBtn = document.getElementById('gs-all');
+    var countOut = document.getElementById('gs-count');
+    var search = document.getElementById('gs-search');
+    var suggest = document.getElementById('gs-suggest');
+    var card = document.getElementById('gs-card');
+    var cardDot = document.getElementById('gs-card-dot');
+    var cardTitle = document.getElementById('gs-card-title');
+    var cardMeta = document.getElementById('gs-card-meta');
+    var cardGo = document.getElementById('gs-card-go');
+    var cardClose = document.getElementById('gs-card-close');
+
+    // keep is keyed by section index. An empty object means "everything", which is the state the
+    // page opens in: a filter that starts applied would hide notes from a reader who never asked.
+    //
+    // keep 以栏目下标为键。空对象表示「全部」，也是页面打开时的状态：一开始就生效的筛选会把笔记
+    // 藏给一个从未提出这个要求的读者。
+    var keep = {};
+    var chosen = null;
+
+    function selectedCount() {
+      var n = 0;
+      for (var k in keep) { if (keep[k]) { n++; } }
+      return n;
+    }
+
+    function paintPills() {
+      if (!pills) { return; }
+      var on = selectedCount();
+      var kids = pills.querySelectorAll('.gs-pill');
+      for (var i = 0; i < kids.length; i++) {
+        var idx = parseInt(kids[i].getAttribute('data-idx'), 10);
+        var active = on === 0 || !!keep[idx];
+        kids[i].setAttribute('data-on', active ? '1' : '0');
+        kids[i].setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+      if (allBtn) { allBtn.setAttribute('data-on', on === 0 ? '1' : '0'); }
+    }
+
+    function applyFilter() {
+      var n = selectedCount();
+      var visible = mount.setFilter(n === 0 ? null : keep);
+      paintPills();
+      if (countOut) {
+        countOut.textContent = n === 0
+          ? '全部 ' + visible + ' 个节点'
+          : visible + ' / ' + data.nodes.length + ' 个节点';
+      }
+    }
+
+    if (pills) {
+      // The pills are already in the HTML — the server renders them so the filter exists without
+      // JavaScript. The script therefore adopts them rather than building a second row: appending
+      // a copy would give every column two buttons, one of which does nothing.
+      //
+      // 药丸已经在 HTML 里了——服务端渲染它们，使筛选在没有 JavaScript 时也存在。因此脚本接管它们，
+      // 而不是再建一行：追加副本会让每个栏目长出两颗按钮，其中一颗什么也不做。
+      var existing = pills.querySelectorAll('.gs-pill');
+      if (existing.length) {
+        for (var pi = 0; pi < existing.length; pi++) {
+          (function (btn) {
+            var idx = parseInt(btn.getAttribute('data-idx'), 10);
+            if (isNaN(idx)) { return; }
+            btn.addEventListener('click', function () {
+              if (keep[idx]) { delete keep[idx]; } else { keep[idx] = true; }
+              applyFilter();
+            });
+          })(existing[pi]);
+        }
+      } else {
+        var list = data.sections || [];
+        list.forEach(function (s) {
+          var b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'gs-pill';
+          b.setAttribute('data-idx', String(s.idx));
+          b.setAttribute('data-on', '1');
+          b.setAttribute('aria-pressed', 'true');
+          var dot = document.createElement('i');
+          dot.className = 'gs-pill-dot';
+          dot.setAttribute('data-gsec', String(s.idx));
+          b.appendChild(dot);
+          b.appendChild(document.createTextNode(s.name));
+          var n = document.createElement('b');
+          n.textContent = String(s.count);
+          b.appendChild(n);
+          b.addEventListener('click', function () {
+            if (keep[s.idx]) { delete keep[s.idx]; } else { keep[s.idx] = true; }
+            applyFilter();
+          });
+          pills.appendChild(b);
+        });
+      }
+    }
+    if (allBtn) {
+      allBtn.addEventListener('click', function () { keep = {}; applyFilter(); });
+    }
+
+    // ── selection card ─────────────────────────────────────────────
+    function hideCard() {
+      if (card) { card.hidden = true; }
+    }
+
+    function showCard(n) {
+      if (!card || !n) { hideCard(); return; }
+      chosen = n;
+      if (cardDot) { cardDot.setAttribute('data-gsec', String(n.sectionIdx)); }
+      if (cardTitle) { cardTitle.textContent = n.label; }
+      if (cardMeta) {
+        cardMeta.textContent = (n.section ? n.section + ' · ' : '') +
+          '入链 ' + n.inDegree + ' · 出链 ' + n.outDegree;
+      }
+      if (cardGo) {
+        // A node with no address has nothing to open. The button is hidden rather than disabled:
+        // a disabled button in a card that exists to offer one action is just an apology.
+        //
+        // 没有地址的节点没有可打开的东西。按钮直接隐藏而不是置灰：一张只为提供一个动作而存在的卡片里，
+        // 置灰的按钮只是一句道歉。
+        if (n.url) { cardGo.hidden = false; cardGo.setAttribute('href', n.url); }
+        else { cardGo.hidden = true; cardGo.removeAttribute('href'); }
+      }
+      card.hidden = false;
+    }
+
+    if (cardGo) {
+      cardGo.addEventListener('click', function (ev) {
+        if (!chosen || !chosen.url) { ev.preventDefault(); }
+      });
+    }
+    if (cardClose) {
+      cardClose.addEventListener('click', function () {
+        hideCard();
+        mount.clearSelection();
+      });
+    }
+
+    // ── search ─────────────────────────────────────────────────────
+    // Substring match over the label, case-folded. Chinese has no word boundaries, so a prefix
+    // match would miss the common case — the concept the reader remembers is in the middle of
+    // the title.
+    //
+    // 在标题上做大小写折叠的子串匹配。中文没有词边界，前缀匹配会漏掉最常见的情形——
+    // 读者记得的那个概念就在标题中间。
+    var pool = data.nodes.map(function (n) {
+      return { id: n.id, label: n.label, url: n.url || '', section: n.section || '',
+               sectionIdx: n.sectionIdx == null ? -1 : n.sectionIdx,
+               inDegree: n.inDegree || 0, outDegree: n.outDegree || 0 };
+    });
+
+    function matches(q) {
+      q = String(q || '').trim().toLowerCase();
+      if (!q) { return []; }
+      var out = [];
+      for (var i = 0; i < pool.length && out.length < 8; i++) {
+        if (pool[i].label.toLowerCase().indexOf(q) >= 0) { out.push(pool[i]); }
+      }
+      return out;
+    }
+
+    function goTo(n) {
+      if (!n) { return; }
+      if (suggest) { suggest.hidden = true; suggest.innerHTML = ''; }
+      // A node hidden by the current filter cannot be centred: it would fly the viewport to a
+      // point that draws nothing. Clearing the filter is the honest answer, and the toolbar says
+      // so by repainting the pills.
+      //
+      // 被当前筛选隐藏的节点无法居中：视口会飞到一个什么都不画的位置。清掉筛选是诚实的做法，
+      // 工具栏会通过重画药丸把这件事说出来。
+      if (keep[n.sectionIdx]) { keep = {}; applyFilter(); }
+      mount.focusNode(n.id);
+      showCard(n);
+    }
+
+    if (search) {
+      search.addEventListener('input', function () {
+        if (!suggest) { return; }
+        var hits = matches(search.value);
+        suggest.innerHTML = '';
+        if (!hits.length) { suggest.hidden = true; return; }
+        hits.forEach(function (h) {
+          var b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'gs-sug';
+          var dot = document.createElement('i');
+          dot.className = 'gs-pill-dot';
+          dot.setAttribute('data-gsec', String(h.sectionIdx));
+          b.appendChild(dot);
+          b.appendChild(document.createTextNode(h.label));
+          b.addEventListener('click', function () { search.value = h.label; goTo(h); });
+          suggest.appendChild(b);
+        });
+        suggest.hidden = false;
+      });
+      search.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Escape') {
+          if (suggest) { suggest.hidden = true; }
+          search.blur();
+          return;
+        }
+        if (ev.key !== 'Enter') { return; }
+        ev.preventDefault();
+        var hits = matches(search.value);
+        if (hits.length) { search.value = hits[0].label; goTo(hits[0]); }
+      });
+      document.addEventListener('click', function (ev) {
+        if (suggest && !suggest.hidden && !suggest.contains(ev.target) && ev.target !== search) {
+          suggest.hidden = true;
+        }
+      });
+    }
+
+    var mount = mountGraph(document.getElementById('graph-standalone'), data, {
+      linkBase: 64,
+      fitPad: 90,
+      onSelect: function (n) { if (n) { showCard(n); } else { hideCard(); } },
+      onFocus: function (id) { if (id === null) { hideCard(); } }
+    });
+    if (!mount) {
+      var empty2 = document.getElementById('gs-empty');
+      if (empty2) { empty2.hidden = false; }
+      return;
+    }
+    applyFilter();
+
+    // The stage is sized by the viewport, so a resize invalidates the fit.
+    // 舞台尺寸由视口决定，因此尺寸变化会让适配失效。
+    window.addEventListener('resize', function () { mount.refit(); });
   }
 
   // ── card mount, driven by the depth slider ─────────────────────────
@@ -1097,7 +1758,7 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
   // 而在桌面上藏起它，等于拿掉了唯一一个「点面板外面就关掉」的入口。
 
   function openPanel() {
-    if (OPEN) { return; }
+    if (OPEN || !root || !panel) { return; }
     OPEN = true;
     if (backdrop) { backdrop.hidden = false; }
     panel.hidden = false;
@@ -1117,7 +1778,7 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
   }
 
   function closePanel() {
-    if (!OPEN) { return; }
+    if (!OPEN || !panel) { return; }
     OPEN = false;
     root.classList.remove('gr-in');
     fab.setAttribute('aria-expanded', 'false');
@@ -1150,7 +1811,13 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
     panel.addEventListener('transitionend', onEnd);
   }
 
-  fab.addEventListener('click', function () { if (OPEN) { closePanel(); } else { openPanel(); } });
+  // The dock's own handlers. Every one of them is guarded because the standalone page mounts the
+  // same engine with no dock at all: an unguarded listener registration on a null element throws
+  // and takes the whole module down with it, which would leave the page with a still picture.
+  //
+  // 停靠区自己的处理器。每一个都有守卫，因为独立页在完全没有停靠区的情况下挂载同一套引擎：
+  // 在 null 上直接注册监听会抛错，并连带整个模块挂掉，页面就只剩一张不动的图。
+  if (fab) { fab.addEventListener('click', function () { if (OPEN) { closePanel(); } else { openPanel(); } }); }
   if (collapseBtn) { collapseBtn.addEventListener('click', closePanel); }
   if (backdrop) { backdrop.addEventListener('click', closePanel); }
 

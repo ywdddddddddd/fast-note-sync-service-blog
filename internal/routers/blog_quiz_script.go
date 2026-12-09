@@ -26,6 +26,21 @@ const blogQuizCSS = `
 .quiz-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:14px}
 .quiz-title{font-size:17px;font-weight:600;letter-spacing:.02em}
 .quiz-sub{font-size:13px;opacity:.62}
+/* 错题本入口。放在标题栏右侧、与副标题同一基线，热区 44px：它是这一块里唯一的导航，
+   而移动端的手指需要一个能对准的目标。 */
+.quiz-book{margin-left:auto;display:inline-flex;align-items:center;gap:.3rem;
+  min-height:44px;padding:0 .7rem;border-radius:999px;border:1px solid var(--line,rgba(120,100,80,.22));
+  font-size:13px;color:inherit;text-decoration:none;white-space:nowrap;
+  transition:background .16s,border-color .16s}
+.quiz-book:hover{background:rgba(120,100,80,.07);border-color:rgba(150,110,70,.45)}
+.quiz-book b{font-variant-numeric:tabular-nums;font-weight:600;opacity:.75}
+/* 单题收藏按钮。与「下一题」同高但更轻：它是旁路，不是主路。 */
+.quiz-star{appearance:none;background:none;border:0;padding:0;margin-top:10px;
+  font:inherit;font-size:12.5px;color:inherit;opacity:.62;cursor:pointer;
+  display:inline-flex;align-items:center;gap:.3rem;min-height:32px}
+.quiz-star:hover{opacity:1}
+.quiz-star[data-on="1"]{opacity:.9;color:#a4703c}
+.quiz-star[data-on="1"]:hover{opacity:1}
 .quiz-actions{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px}
 .quiz-btn{appearance:none;border:1px solid var(--line,rgba(120,100,80,.28));background:transparent;color:inherit;
   font:inherit;font-size:14px;padding:9px 18px;border-radius:999px;cursor:pointer;transition:background .18s,border-color .18s,translate .18s}
@@ -155,6 +170,169 @@ const blogQuizScript = `
     stage.innerHTML = '';
     stage.appendChild(node);
     stage.hidden = false;
+  }
+
+  // ── wrong book ─────────────────────────────────────────────────────────
+  //
+  // Every mistake is written to one localStorage key as it happens, and the page at
+  // /blog/quiz/wrong-book reads that same key. There is no endpoint and no account: a book that
+  // needs a login is a book nobody starts, and the reader's own browser is the only party that
+  // already knows what they got wrong.
+  //
+  // 每道错题在答错的当下就被写进同一个 localStorage 键，/blog/quiz/wrong-book 读的也是这个键。
+  // 没有接口、没有账号：需要登录的错题本没人会开始用，而读者自己的浏览器是唯一已经知道他错在哪的一方。
+  var WB_KEY = 'fns_wrong_book_v1';
+
+  function wbRead() {
+    try {
+      var raw = localStorage.getItem(WB_KEY);
+      if (!raw) { return []; }
+      var v = JSON.parse(raw);
+      return Object.prototype.toString.call(v) === '[object Array]' ? v : [];
+    } catch (e) { return []; }
+  }
+
+  function wbWrite(list) {
+    try { localStorage.setItem(WB_KEY, JSON.stringify(list)); } catch (e) {}
+    wbRefreshLink();
+  }
+
+  // The column a note belongs to, read from the vault path the quiz root already carries
+  // (data-note). The numbering prefix is stripped because it is reading order, not a name.
+  //
+  // 笔记所属的栏目，从练习根节点已经带着的仓库路径（data-note）读出。编号前缀被剥掉，
+  // 因为那是阅读顺序，不是名字。
+  function wbSection() {
+    var note = root.getAttribute('data-note') || '';
+    var seg = note.split('/')[0] || '';
+    seg = seg.replace(/^[\s（(]*\d+[\s）)]*/, '').trim();
+    return seg || '其他';
+  }
+
+  function wbTitle() {
+    var h = document.querySelector('.pt');
+    var t = h ? (h.textContent || '').trim() : '';
+    if (t) { return t; }
+    return (document.title || '').split(' · ')[0].trim() || '未署名文章';
+  }
+
+  function wbFind(list, id) {
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].id === id) { return i; }
+    }
+    return -1;
+  }
+
+  function wbHas(id) { return wbFind(wbRead(), id) >= 0; }
+
+  function wbRecord(q, mine) {
+    var list = wbRead();
+    var at = wbFind(list, q.id);
+    var now = new Date().toISOString();
+    var base = {
+      id: q.id,
+      slug: slug,
+      articleTitle: wbTitle(),
+      section: wbSection(),
+      stem: q.stem || '',
+      options: q.options || [],
+      userChoice: mine || '',
+      answer: q.answer || '',
+      explanation: q.explain || ''
+    };
+    if (at >= 0) {
+      // Re-answering the same question wrong again increments the count instead of duplicating
+      // the row: a reader who keeps missing one question needs to see that it is the same one.
+      //
+      // 同一道题再错一次是累加而不是新增一行：反复错过同一道题的读者需要看出「就是这一道」。
+      list[at].wrongCount = (list[at].wrongCount || 1) + 1;
+      list[at].lastWrongAt = now;
+      list[at].userChoice = mine || list[at].userChoice || '';
+      list[at].articleTitle = base.articleTitle;
+      list[at].section = base.section;
+      list[at].slug = base.slug;
+    } else {
+      base.wrongCount = 1;
+      base.firstWrongAt = now;
+      base.lastWrongAt = now;
+      list.push(base);
+    }
+    wbWrite(list);
+  }
+
+  function wbToggle(q, mine) {
+    var list = wbRead();
+    var at = wbFind(list, q.id);
+    if (at >= 0) {
+      list.splice(at, 1);
+      wbWrite(list);
+      return false;
+    }
+    var now = new Date().toISOString();
+    list.push({
+      id: q.id,
+      slug: slug,
+      articleTitle: wbTitle(),
+      section: wbSection(),
+      stem: q.stem || '',
+      options: q.options || [],
+      userChoice: mine || '',
+      answer: q.answer || '',
+      explanation: q.explain || '',
+      wrongCount: 1,
+      firstWrongAt: now,
+      lastWrongAt: now
+    });
+    wbWrite(list);
+    return true;
+  }
+
+  // The star sits under every explanation, for right answers too: "I got it right but I guessed"
+  // is exactly the question a reader wants to keep, and refusing to file it would make the book
+  // less useful than a notebook.
+  //
+  // 星星在每条解析下面都有，答对的题也有：「蒙对了」正是读者想留下来的那类题，
+  // 不让收藏会让这本错题本还不如一个笔记本。
+  function wbStar(q, mine) {
+    var b = el('button', 'quiz-star');
+    b.type = 'button';
+    function paint(on) {
+      b.setAttribute('data-on', on ? '1' : '0');
+      b.textContent = on ? '✓ 已在错题本' : '⭐ 收入错题本';
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+    paint(wbHas(q.id));
+    b.onclick = function () {
+      var on = wbToggle(q, mine);
+      paint(on);
+    };
+    return b;
+  }
+
+  // The entry in the card's title bar. Its count is live because the reader can add a question
+  // from the very panel they are standing in, and a stale number would make the link look broken.
+  //
+  // 卡片标题栏里的入口。计数是实时的：读者就在当前面板里收藏题目，一个过期的数字会让链接看起来坏了。
+  function wbRefreshLink() {
+    var a = document.getElementById('quiz-book');
+    if (!a) { return; }
+    var n = wbRead().length;
+    a.setAttribute('data-n', String(n));
+    var num = a.querySelector('b');
+    if (num) { num.textContent = '(' + n + ')'; }
+    a.title = n ? '我的错题本：' + n + ' 道' : '我的错题本：还没有错题';
+  }
+
+  function wbMountLink() {
+    var head = root.querySelector('.quiz-head');
+    if (!head || document.getElementById('quiz-book')) { return; }
+    var a = el('a', 'quiz-book');
+    a.id = 'quiz-book';
+    a.href = '/blog/quiz/wrong-book';
+    a.appendChild(document.createTextNode('📕 我的错题本 '));
+    a.appendChild(el('b', null, '(0)'));
+    head.appendChild(a);
+    wbRefreshLink();
   }
 
   // ── identity ───────────────────────────────────────────────────────────
@@ -465,6 +643,8 @@ const blogQuizScript = `
         var s = el('span', 'src', '出处：' + q.source);
         note.appendChild(s);
       }
+      if (!ok) { wbRecord(q, got); }
+      note.appendChild(wbStar(q, got));
       confirmBtn.hidden = true;
       nextBtn.hidden = false;
       nextBtn.focus();
@@ -491,6 +671,8 @@ const blogQuizScript = `
       if (q.source) {
         note.appendChild(el('span', 'src', '出处：' + q.source));
       }
+      if (!ok) { wbRecord(q, raw); }
+      note.appendChild(wbStar(q, raw));
       nextBtn.hidden = false;
       nextBtn.focus();
     }
@@ -538,7 +720,7 @@ const blogQuizScript = `
         list.appendChild(el('li', null, wrong[j].stem));
       }
       view.appendChild(list);
-      view.appendChild(el('div', 'quiz-hint', '答错的题已记入错题本，可在这篇笔记重练，或到排行榜页集中回看。'));
+      view.appendChild(el('div', 'quiz-hint', '答错的题已记入错题本，可在这篇笔记重练，或到「我的错题本」集中回看。'));
     } else {
       view.appendChild(el('div', 'quiz-hint', '全对。'));
     }
@@ -662,6 +844,7 @@ const blogQuizScript = `
 
   startBtn.onclick = start;
   refreshIdentity();
+  wbMountLink();
   if (recallBtn) recallBtn.onclick = recall;
 })();
 `

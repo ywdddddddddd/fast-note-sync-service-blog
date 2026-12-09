@@ -40,6 +40,39 @@ const blogAskScript = `
   if (inWeChat) document.documentElement.classList.add('is-wx');
   var OPEN = false, BUSY = false, CTRL = null;
 
+  // ── Conversation history ───────────────────────────────────────────────────
+  // The panel used to be stateless: every question was a first question, so "它的并发症有哪些？"
+  // reached the server with no "它" to resolve and the model answered from scratch. These two
+  // arrays are the fix on this side — turns are replayed to the server, and the DOM nodes are
+  // what "新对话" has to clear.
+  //
+  // 面板以前是无状态的：每个问题都是首问，于是「它的并发症有哪些？」带着一个无从消解的「它」
+  // 抵达服务端，模型从零开始作答。这两个数组是本侧的修复——轮次被回放给服务端，
+  // 而 DOM 节点是「新对话」需要清掉的东西。
+  var TURNS = [];
+  var INTRO = null; // the intro block, kept so 新对话 can restore it // 引导块，供「新对话」还原
+
+  // The header's 新对话 button is styled from here rather than from blog_theme.go: that file is
+  // owned by another workstream, and a button that only exists when a second file is also edited
+  // is a button that will be missing on some deployment.
+  //
+  // 头部「新对话」按钮的样式写在这里而不是 blog_theme.go：那个文件属于另一条工作线，
+  // 而一个「必须同时改第二个文件才存在」的按钮，就是某个部署上会缺失的按钮。
+  if (!document.getElementById('ask-new-style')) {
+    var st = document.createElement('style');
+    st.id = 'ask-new-style';
+    st.textContent =
+      '.ask-new{display:inline-flex;align-items:center;gap:.3rem;margin-left:auto;' +
+        'min-height:44px;min-width:44px;padding:0 .6rem;border:0;border-radius:.55rem;' +
+        'background:transparent;color:var(--muted-foreground);font:inherit;font-size:.75rem;' +
+        'font-weight:600;cursor:pointer;transition:background .18s ease,color .18s ease}' +
+      '.ask-new:hover{background:var(--accent);color:var(--foreground)}' +
+      '.ask-new:active{transform:scale(.97)}' +
+      '.ask-new svg{width:.95rem;height:.95rem;flex:0 0 .95rem}' +
+      '@media (max-width:420px){.ask-new span{display:none}}';
+    document.head.appendChild(st);
+  }
+
 // ── 三方互斥的唯一约定 ──────────────────────────────────────────────────────
 // 图谱、问答、抽屉是三个独立脚本，各自维护自己的开关状态。它们之间只需要一条消息：
 // 「我开了」。谁开都广播同一个事件，其余各方收到就关自己 —— 谁也不需要知道别人叫什么。
@@ -73,6 +106,10 @@ function broadcastOpen(who) {
           '<span>知识库问答</span>' +
           '<span class="ask-sub">基于已发布笔记</span>' +
         '</div>' +
+        '<button class="ask-new" type="button" aria-label="新对话：清空当前会话">' +
+          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>' +
+          '<span>新对话</span>' +
+        '</button>' +
         '<button class="ask-close" type="button" aria-label="关闭">' +
           '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>' +
         '</button>' +
@@ -107,6 +144,15 @@ function broadcastOpen(who) {
   var input    = host.querySelector('.ask-input');
   var sendBtn  = host.querySelector('.ask-send');
   var closeBtn = host.querySelector('.ask-close');
+  var newBtn   = host.querySelector('.ask-new');
+
+  // The intro block is captured before anything can remove it: 新对话 restores exactly this
+  // markup, which is why the chips keep working after a reset instead of becoming dead text.
+  //
+  // 引导块在任何东西能删掉它之前被捕获：「新对话」还原的正是这段标记，
+  // 这也是重置后芯片仍然可用、而不是变成死文字的原因。
+  INTRO = body.querySelector('.ask-intro');
+  if (INTRO) { INTRO = INTRO.cloneNode(true); }
 
   // ── 外部入口 ────────────────────────────────────────────────────────────────
   // 底部胶囊那一格（以及任何带 data-ask-open 的元素）都能开合面板。
@@ -181,6 +227,30 @@ function broadcastOpen(who) {
   }
   fab.addEventListener('click', function () { OPEN ? close() : open(); });
   closeBtn.addEventListener('click', close);
+
+  // ── 新对话 ────────────────────────────────────────────────────────────────
+  // Clears the transcript and the replayed history, then puts the intro back. An in-flight answer
+  // is aborted first: leaving it streaming into a cleared panel would append a reply to a
+  // conversation the reader has just declared over.
+  //
+  // 清空对话记录与回放历史，然后把引导块放回去。先中断在途的回答：让它继续向一个刚被读者宣告
+  // 结束的、已被清空的面板里流式输出，等于给一段不存在的对话追加回复。
+  function resetConversation() {
+    if (CTRL) { CTRL.abort(); CTRL = null; }
+    BUSY = false;
+    sendBtn.classList.remove('is-busy');
+    TURNS = [];
+    body.innerHTML = '';
+    if (INTRO) {
+      var intro = INTRO.cloneNode(true);
+      intro.hidden = false;
+      body.appendChild(intro);
+    }
+    FOLLOW = true;
+    body.scrollTop = 0;
+    if (OPEN) input.focus();
+  }
+  if (newBtn) newBtn.addEventListener('click', resetConversation);
   backdrop.addEventListener('click', close);
   // 别人打开了，我收自己。延迟 0 让它排在对方那轮同步代码之后 ——
   // 否则我在对方「已经打开但还没稳定」的中间态里执行关闭，动画会打架。
@@ -494,6 +564,14 @@ function broadcastOpen(who) {
       var user = bot.previousElementSibling;
       bot.remove();
       if (user && user.classList.contains('ask-me')) user.remove();
+      // The same has to happen in the history, or the retry would append a second copy of the
+      // same question and the model would see it asked twice. send() records the turn when the
+      // stream ends, so removing the last exchange here is what keeps one question = one turn.
+      //
+      // 历史里也要做同样的事，否则重试会追加同一个问题的第二份副本，模型会看到它被问了两次。
+      // send() 在流结束时记录这一轮，因此在这里去掉上一次问答，才使「一个问题 = 一轮」成立。
+      if (TURNS.length) { TURNS.pop(); }
+      if (TURNS.length && TURNS[TURNS.length - 1].role === 'user') { TURNS.pop(); }
       send(question);
     });
   }
@@ -603,6 +681,15 @@ function broadcastOpen(who) {
     clearIntro();
     addUser(question);
     var bot = addBot();
+
+    // The turn is recorded before the request so a retry replays the same history. The assistant
+    // half is appended when the stream finishes (see the final .then below): a turn that never
+    // produced an answer must not be replayed as if it had.
+    //
+    // 这一轮在请求之前就被记下，使重试回放同一份历史。助手那一半在流结束时追加（见下面的最终
+    // .then）：一轮从未产出回答的对话，不能像产出过一样被回放。
+    var history = TURNS.slice(-8);
+    var answerText = '';
     var trace = bot.querySelector('.ask-trace');
     var answer = bot.querySelector('.ask-answer');
     var citesBox = bot.querySelector('.ask-cites');
@@ -632,7 +719,7 @@ function broadcastOpen(who) {
     fetch('/api/blog/ask', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ question: question }),
+      body: JSON.stringify({ question: question, history: history }),
       signal: CTRL.signal
     }).then(function (res) {
       if (!res.ok) {
@@ -690,6 +777,16 @@ function broadcastOpen(who) {
       sendBtn.classList.remove('is-busy');
       if (curStep) { curStep.classList.remove('is-live'); curStep.classList.add('is-done'); }
       showActions(bot, question, failed ? 'failed' : 'done');
+
+      // Record the exchange for the next question. The user half is always kept (the reader did
+      // ask it); the assistant half only when text actually arrived, so a failed turn does not
+      // get replayed as an answer that never existed.
+      //
+      // 把这次问答记下来供下一个问题使用。用户那一半总是保留（读者确实问了）；
+      // 助手那一半只在真的收到文本时保留，使失败的一轮不会被当作一个从未存在的回答回放。
+      TURNS.push({ role: 'user', content: question });
+      if (answerText) TURNS.push({ role: 'assistant', content: answerText });
+      if (TURNS.length > 8) TURNS = TURNS.slice(-8);
     });
 
     function handle(ev) {
@@ -729,6 +826,7 @@ function broadcastOpen(who) {
         if (!minimized) { minimized = true; scheduleMinimize(trace); }
         finishThought(trace);
         raw += ev.text;
+        answerText = raw;
         feedAnswer(answer, stream, raw);
         scroll();
         return;

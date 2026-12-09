@@ -1,8 +1,9 @@
-﻿package service
+package service
 
 import (
 	"context"
 	"html"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -240,6 +241,22 @@ var (
 	fmCoverRegex      = regexp.MustCompile(`(?mi)^cover:[ \t]*(.+?)[ \t]*$`)
 	fmCoverFocusRegex = regexp.MustCompile(`(?mi)^cover-focus:[ \t]*(.+?)[ \t]*$`)
 	fmCoverZoomRegex  = regexp.MustCompile(`(?mi)^cover-zoom:[ \t]*(.+?)[ \t]*$`)
+
+	// Layout keys. `pinned` accepts a boolean or a number, `order` a signed integer, and
+	// `summary` a free line of text; all three are read from the frontmatter block only.
+	//
+	// The two numeric keys are deliberately separate rather than one `weight:`: pinning answers
+	// "which one first", ordering answers "in what sequence", and a note can want either without
+	// the other. Folding them into one number would make an ordered course impossible to pin.
+	//
+	// 排版键。`pinned` 接受布尔值或数字，`order` 接受带符号整数，`summary` 是一行自由文本；
+	// 三者都只从 frontmatter 块里读取。
+	//
+	// 两个数值键刻意分开而不是合成一个 `weight:`：置顶回答「谁在最前」，排序回答「按什么顺序」，
+	// 一篇笔记可能只要其中一个。合成一个数字会让一门有顺序的课程无法置顶。
+	fmPinnedRegex  = regexp.MustCompile(`(?mi)^pinned:[ \t]*(.*?)[ \t]*$`)
+	fmOrderRegex   = regexp.MustCompile(`(?mi)^order:[ \t]*(.*?)[ \t]*$`)
+	fmSummaryRegex = regexp.MustCompile(`(?mi)^summary:[ \t]*(.*?)[ \t]*$`)
 )
 
 // blogPageAliases is the whitelist of page aliases this server actually renders a route for.
@@ -360,6 +377,184 @@ func blogNoteTitle(content, fallback string) string {
 	return t
 }
 
+// blogNotePinned reads the `pinned:` key out of a note's frontmatter.
+//
+// Three spellings mean the same thing to an author and all three are accepted: a bare boolean
+// (`pinned: true`), a number (`pinned: 10`, which pins harder than `pinned: 1`), and the YAML
+// spellings people actually type (`yes`, `on`). A value that is none of those is treated as "not
+// pinned" rather than as an error: layout metadata must never be able to break a page, and a
+// typo'd pin is a missing pin, not a missing article.
+//
+// blogNotePinned 从笔记 frontmatter 里读出 `pinned:` 键。
+//
+// 作者眼里同一个意思有三种写法，三种都接受：裸布尔（`pinned: true`）、数字
+// （`pinned: 10` 比 `pinned: 1` 钉得更硬），以及人们真的会敲的 YAML 写法（`yes`、`on`）。
+// 三者都不是的值按「未置顶」处理而不是报错：排版元数据绝不能让页面出错，
+// 而写错的置顶就是没有置顶，不是没有文章。
+func blogNotePinned(content string) (pinned bool, weight int) {
+	block := frontmatterRegex.FindString(content)
+	if block == "" {
+		return false, 0
+	}
+	raw := strings.Trim(strings.TrimSpace(frontmatterValue(block, fmPinnedRegex)), `"'`)
+	if raw == "" {
+		return false, 0
+	}
+	switch strings.ToLower(raw) {
+	case "false", "no", "off", "0":
+		return false, 0
+	case "true", "yes", "on":
+		return true, 1
+	}
+	if n, err := strconv.Atoi(raw); err == nil {
+		if n > 0 {
+			return true, n
+		}
+		return false, 0
+	}
+	return false, 0
+}
+
+// blogNoteOrder reads the `order:` key out of a note's frontmatter.
+//
+// ok is separate from the value because 0 is a perfectly good order — "put this first" — and a
+// bare int cannot tell that apart from "this note declared nothing". A non-numeric value is
+// ignored for the same reason a bad `pinned:` is: metadata must not be able to fail a render.
+//
+// blogNoteOrder 从笔记 frontmatter 里读出 `order:` 键。
+//
+// ok 与值分开返回，因为 0 是完全合法的排序号——「把它放最前」——而一个裸 int 无法把这种
+// 情况与「这篇什么都没声明」区分开。非数字值被忽略，理由与写错的 `pinned:` 相同：
+// 元数据不该有能力让一次渲染失败。
+func blogNoteOrder(content string) (order int, ok bool) {
+	block := frontmatterRegex.FindString(content)
+	if block == "" {
+		return 0, false
+	}
+	raw := strings.Trim(strings.TrimSpace(frontmatterValue(block, fmOrderRegex)), `"'`)
+	if raw == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// blogNoteSummary reads the `summary:` key out of a note's frontmatter.
+//
+// A non-empty result replaces the generated excerpt everywhere the entry is used — the list card,
+// the home entry, the archive, and the article's own preview — because those all read the same
+// Summary field. The author wrote that line precisely because the first ninety characters of the
+// body were not the sentence they wanted a reader to see.
+//
+// blogNoteSummary 从笔记 frontmatter 里读出 `summary:` 键。
+//
+// 非空结果会替换自动生成的摘录，作用于条目出现的每一处——列表卡片、首页条目、归档，
+// 以及文章自己的预览——因为它们读的是同一个 Summary 字段。
+// 作者写下那一行，正是因为正文的前九十个字不是他想让读者看到的那句话。
+func blogNoteSummary(content string) string {
+	block := frontmatterRegex.FindString(content)
+	if block == "" {
+		return ""
+	}
+	raw := strings.TrimSpace(frontmatterValue(block, fmSummaryRegex))
+	if raw == "" {
+		return ""
+	}
+	// Quoted values are unquoted, unquoted values are taken as written. Frontmatter writers add
+	// quotes freely and they are not part of the sentence.
+	//
+	// 带引号的值去掉引号，不带引号的按原样使用。写 frontmatter 的人会随手加引号，
+	// 而引号不属于那句话。
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		if unquoted, err := strconv.Unquote(raw); err == nil {
+			return strings.TrimSpace(unquoted)
+		}
+	}
+	if len(raw) >= 2 && raw[0] == '\'' && raw[len(raw)-1] == '\'' {
+		return strings.TrimSpace(strings.ReplaceAll(raw[1:len(raw)-1], "''", "'"))
+	}
+	return raw
+}
+
+// BlogBreadcrumb is one step of the folder trail an article sits under.
+//
+// URL is cumulative: the second crumb of `（1）杏海无岸/修复笔记` points at
+// /blog/c/杏海无岸/修复笔记, not at /blog/c/修复笔记. A breadcrumb whose middle step links to a
+// page that does not exist is worse than no breadcrumb at all.
+//
+// BlogBreadcrumb 是文章所在目录链上的一步。
+//
+// URL 是累积的：`（1）杏海无岸/修复笔记` 的第二段指向 /blog/c/杏海无岸/修复笔记，
+// 而不是 /blog/c/修复笔记。一个中间步骤链到不存在页面的面包屑，比没有面包屑更糟。
+type BlogBreadcrumb struct {
+	Name string
+	URL  string
+}
+
+// BuildBlogBreadcrumbs turns a folder path into clickable crumbs.
+//
+// Each segment is normalized with blogSectionName, so the numbering people put in front of folder
+// names (`（1）`, `3-`) is stripped exactly once, in the same place the section pages strip it. The
+// URL is therefore the same string the section page matches on — a crumb cannot 404 while the
+// section it names exists.
+//
+// blogSectionName never returns an empty string (it falls back to 未分类), so a folder named only
+// `（1）` still produces a crumb that resolves.
+//
+// BuildBlogBreadcrumbs 把目录路径变成可点击的面包屑。
+//
+// 每一段都用 blogSectionName 归一化，因此人们写在目录名前的编号（`（1）`、`3-`）只被剥一次，
+// 而且剥在版块页剥它的同一个地方。于是 URL 与版块页匹配的字符串完全一致——
+// 只要它指名的版块存在，面包屑就不可能 404。
+//
+// blogSectionName 从不返回空串（会回退到「未分类」），因此一个只叫 `（1）` 的目录
+// 仍然产出一个能解析到的面包屑。
+func BuildBlogBreadcrumbs(folderPath string) []BlogBreadcrumb {
+	p := strings.ReplaceAll(folderPath, "\\", "/")
+	p = strings.Trim(p, "/")
+	if p == "" || p == "." {
+		return nil
+	}
+	segs := strings.Split(p, "/")
+	out := make([]BlogBreadcrumb, 0, len(segs))
+	names := make([]string, 0, len(segs))
+	for _, seg := range segs {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		names = append(names, blogSectionName(seg))
+		var b strings.Builder
+		b.WriteString("/blog/c")
+		for _, name := range names {
+			b.WriteByte('/')
+			b.WriteString(url.PathEscape(name))
+		}
+		out = append(out, BlogBreadcrumb{Name: names[len(names)-1], URL: b.String()})
+	}
+	return out
+}
+
+// BlogSectionDisplayName normalizes one folder name the way the section pages do.
+//
+// It exists so the routers package can label a section without re-implementing the numbering
+// rules: two copies of that regex set would eventually disagree, and the visible symptom would be
+// a "next section" label that names a section the URL does not open.
+//
+// BlogSectionDisplayName 按版块页的方式归一化单个目录名。
+//
+// 它存在是为了让 routers 包不必重新实现编号规则就能给栏目起名：两份正则早晚会不一致，
+// 而可见的症状会是「下一栏目」的名字指向一个 URL 打不开的栏目。
+func BlogSectionDisplayName(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return blogRootSectionLabel
+	}
+	return blogSectionName(raw)
+}
+
 // blogNavName renders a folder path into a short group label.
 // blogNavName 把目录路径渲染成简短的导航分组名。
 func blogNavName(dir string) string {
@@ -446,6 +641,15 @@ type blogHomeSource struct {
 	// Locked 记录该分享受密码保护。这类分享绝不能进入公开页面；loadBlogSources 已经丢弃它，
 	// 而这个字段让每个消费者可以自行复查这条不变量，而不是信任加载器。
 	Locked bool
+	// Pinned / PinWeight / HasOrder / Order are the author's layout controls, parsed once here so
+	// the home page, the list pages and the folder tree all read the same numbers.
+	//
+	// 排版控制：Pinned / PinWeight / HasOrder / Order。在这里解析一次，
+	// 使首页、列表页与目录树读到的是同一组数字。
+	Pinned    bool
+	PinWeight int
+	HasOrder  bool
+	Order     int
 }
 
 // loadBlogSources resolves every published note the blog may render.
@@ -527,6 +731,19 @@ func (s *shareService) loadBlogSources(ctx context.Context, uid int64) ([]*blogH
 			createdAt = sh.CreatedAt.Format("2006-01-02")
 		}
 
+		// Layout metadata is read before the source is built so the summary override can replace
+		// the generated excerpt in one place. Everything downstream — the card, the home entry,
+		// the archive, the preview — reads this one Summary field.
+		//
+		// 排版元数据在构建来源之前读出，摘要覆盖因此只发生在一处。下游的卡片、首页条目、
+		// 归档与预览读的都是这同一个 Summary 字段。
+		pinned, pinWeight := blogNotePinned(note.Content)
+		order, hasOrder := blogNoteOrder(note.Content)
+		summary := blogPlainText(note.Content, 90)
+		if custom := blogNoteSummary(note.Content); custom != "" {
+			summary = custom
+		}
+
 		src := &blogHomeSource{
 			NoteID:   note.ID,
 			VaultID:  note.VaultID,
@@ -555,11 +772,15 @@ func (s *shareService) loadBlogSources(ctx context.Context, uid int64) ([]*blogH
 			// 可能坍缩到仓库首次导入的那几天，所以它只作最后的兜底。
 			MTime:     firstNonZero(note.Ctime, note.Mtime, note.UpdatedTimestamp),
 			CreatedAt: createdAt,
-			Summary:   blogPlainText(note.Content, 90),
+			Summary:   summary,
 			Words:     blogCountChars(note.Content),
 			Page:      blogNotePage(note.Content),
 			Avatar:    blogNoteAvatar(note.Content),
 			Locked:    strings.TrimSpace(sh.Password) != "",
+			Pinned:    pinned,
+			PinWeight: pinWeight,
+			HasOrder:  hasOrder,
+			Order:     order,
 		}
 
 		// Cover resolution is deliberately best-effort and silent: a note whose cover points at
@@ -734,6 +955,10 @@ func (s *shareService) GetBlogHome(ctx context.Context, uid int64, baseURL strin
 			Cover:      blogCoverDTO(src.Cover),
 			Initial:    initial,
 			InitialHue: hue,
+			Pinned:     src.Pinned,
+			PinWeight:  src.PinWeight,
+			HasOrder:   src.HasOrder,
+			Order:      src.Order,
 		})
 		home.Stats.Words += src.Words
 		if src.MTime > 0 && (earliestMTime == 0 || src.MTime < earliestMTime) {
@@ -752,15 +977,7 @@ func (s *shareService) GetBlogHome(ctx context.Context, uid int64, baseURL strin
 		// Insert the note into the folder tree one path segment at a time, so the sidebar can
 		// render genuine nesting instead of a flat list of top-level groups.
 		// 按路径逐级插入目录树，让侧栏能渲染真正的层级嵌套，而不是平铺的一层分组。
-		segs := strings.Split(filepath.ToSlash(src.Path), "/")
-		node := root
-		for i, seg := range segs {
-			if i == len(segs)-1 {
-				node.addNote(src.Title, src.Slug)
-			} else if seg != "" {
-				node = node.child(seg)
-			}
-		}
+		blogTreeInsert(root, src.Path, src.Title, src.Slug, src.HasOrder, src.Order)
 	}
 
 	// Only the tree is written back here. The constructor above already filled Nav.Pages from
@@ -770,6 +987,19 @@ func (s *shareService) GetBlogHome(ctx context.Context, uid int64, baseURL strin
 	// 这里只写回目录树。上面构造时已经从 `all` 填好了 Nav.Pages；
 	// 整个替换结构体会把它们丢掉——这正是首页顶栏没有页面入口、
 	// 而文章页（读的是 GetBlogNav）却有的原因。
+	//
+	// The entry list is ordered by the author's own controls before it leaves this function: the
+	// list pages slice this slice directly, so sorting here is what makes a pinned note lead
+	// /blog/all and a section page without re-sorting in three callers. The sort is stable and
+	// only compares pin weight and explicit order, so everything else keeps the recency order the
+	// share list arrived in — which is what the card page's "latest" strip and the feed rely on.
+	//
+	// 条目清单在离开本函数之前先按作者的控制排一次：列表页直接切这份切片，
+	// 因此在这里排序就让置顶笔记领衔 /blog/all 与版块页，而不必在三个调用方各排一遍。
+	// 排序是稳定的，且只比较置顶权重与显式排序号，其余条目保持分享列表到达时的先后，
+	// 而这正是名片页「最新」条与订阅源所依赖的顺序。
+	blogSortByPinnedOrder(home.Entries)
+
 	home.Nav.Tree = root.toDTO()
 	home.Nav.Total = len(sources)
 	// The heat map windows on the earliest article date, parsed back into a midnight timestamp in
@@ -874,7 +1104,7 @@ func (s *shareService) GetBlogHome(ctx context.Context, uid int64, baseURL strin
 // GetGlobalBlogGraph 构建全站知识图谱。
 //
 // 名片页不再组装图谱之后，它是逐篇出链查询与力导向布局的唯一调用方。
-///blog/graph?scope=global 按需索取，结果由路由层的渲染缓存缓存，因此代价只在读者真正打开
+// /blog/graph?scope=global 按需索取，结果由路由层的渲染缓存缓存，因此代价只在读者真正打开
 // 图谱浮层时支付，而不是每次访问首页都支付。
 //
 // publishedOnly 把图谱限制在本身已发布的笔记上；为 false 时，指向未发布笔记的链接会变成
@@ -1084,18 +1314,11 @@ func (s *shareService) GetBlogNav(ctx context.Context, uid int64) (*dto.BlogNavD
 	sources := articlesOnly(all)
 	root := &blogTreeNode{name: "", children: map[string]*blogTreeNode{}}
 	for _, src := range sources {
-		segs := strings.Split(filepath.ToSlash(src.Path), "/")
-		node := root
-		for i, seg := range segs {
-			if i == len(segs)-1 {
-				node.addNote(src.Title, src.Slug)
-			} else if seg != "" {
-				node = node.child(seg)
-			}
-		}
+		blogTreeInsert(root, src.Path, src.Title, src.Slug, src.HasOrder, src.Order)
 	}
+	tree := root.toDTO()
 	return &dto.BlogNavDTO{
-		Tree:  root.toDTO(),
+		Tree:  tree,
 		Total: len(sources),
 		// Pages ride along because this function has already read every published note: listing
 		// them here costs nothing extra, while a separate call would re-read the whole set on
@@ -1104,6 +1327,15 @@ func (s *shareService) GetBlogNav(ctx context.Context, uid int64) (*dto.BlogNavD
 		// 页面入口随它一起返回，因为这个函数已经读过全部已发布笔记：在这里列出它们不额外花钱，
 		// 而单独再查一次，会在每次文章浏览时为「有没有简历」这件事把整份清单重读一遍。
 		Pages: blogPageLinks(all),
+		// Sections are derived from the tree that was just built, exactly as GetBlogHome does it.
+		// That is what keeps the top bar's dropdown and the mobile drawer describing one taxonomy:
+		// a caller that assembles its own list from a different source can offer a folder the tree
+		// does not have, and the two views then disagree about what the site contains.
+		//
+		// Sections 由刚刚建好的这棵树推导，与 GetBlogHome 完全一致。这正是让顶栏下拉与移动端抽屉
+		// 描述同一套分类的原因：从另一个来源自建清单的调用方，会给出一个树里并不存在的文件夹，
+		// 两种视图于是对「站点里有什么」各说一套。
+		Sections: buildBlogSections(tree),
 	}, nil
 }
 
@@ -1178,6 +1410,17 @@ type blogTreeNode struct {
 	slug     string // non-empty ⇒ this node is a note // 非空表示这是笔记节点
 	children map[string]*blogTreeNode
 	order    []string // insertion order, keeps output stable // 插入顺序，保证输出稳定
+
+	// hasOrder / customOrder carry the author's `order:` down to the sort. A folder has no
+	// frontmatter of its own, so its position is decided by the smallest explicit order among the
+	// notes it contains: that is the only ordering the vault actually declares, and inventing a
+	// second one for folders would let the sidebar disagree with the list page.
+	//
+	// hasOrder / customOrder 把作者的 `order:` 带到排序处。文件夹自己没有 frontmatter，
+	// 因此它的位置由它内部笔记中最小的显式排序号决定：那是仓库唯一真正声明过的顺序，
+	// 为文件夹另造一套只会让侧栏与列表页互相矛盾。
+	hasOrder    bool
+	customOrder int
 }
 
 func (n *blogTreeNode) child(name string) *blogTreeNode {
@@ -1193,15 +1436,63 @@ func (n *blogTreeNode) child(name string) *blogTreeNode {
 	return c
 }
 
-func (n *blogTreeNode) addNote(title, slug string) {
+func (n *blogTreeNode) addNote(title, slug string, hasOrder bool, order int) {
 	if n.children == nil {
 		n.children = map[string]*blogTreeNode{}
 	}
 	if _, ok := n.children[title]; ok {
 		return
 	}
-	n.children[title] = &blogTreeNode{name: title, slug: slug}
+	n.children[title] = &blogTreeNode{name: title, slug: slug, hasOrder: hasOrder, customOrder: order}
 	n.order = append(n.order, title)
+}
+
+// noteOrder records an explicit order on a folder node, keeping the smallest one seen.
+//
+// The smallest rather than the first: a folder whose notes say 3, 4, 5 belongs where a folder
+// whose notes say 1, 2 does not, and a folder whose notes say 1, 9 still starts at 1.
+//
+// noteOrder 在文件夹节点上记录一个显式排序号，保留见过的最小值。
+//
+// 取最小而不是第一个：笔记写着 3、4、5 的文件夹，位置不该和写着 1、2 的一样；
+// 而写着 1、9 的文件夹仍然从 1 开始。
+func (n *blogTreeNode) noteOrder(order int) {
+	if !n.hasOrder || order < n.customOrder {
+		n.hasOrder = true
+		n.customOrder = order
+	}
+}
+
+// blogTreeInsert folds one note's vault path into the tree, recording the author's order on the
+// note and on every folder above it.
+//
+// The insertion lives in one function because the home page and the article page both build this
+// tree: two copies of the loop is how the sidebar of one page drifts away from the sidebar of the
+// other, and the drift is invisible until a reader notices the same note in two places.
+//
+// blogTreeInsert 把一篇笔记的仓库路径折进目录树，并把作者的排序号记在笔记与它上面的每一层目录上。
+//
+// 插入只写一处，因为首页与文章页都会建这棵树：两份循环正是两个页面侧栏走散的方式，
+// 而这种走散在读者发现同一篇笔记出现在两个位置之前都是看不见的。
+func blogTreeInsert(root *blogTreeNode, vaultPath, title, slug string, hasOrder bool, order int) {
+	if root == nil {
+		return
+	}
+	segs := strings.Split(filepath.ToSlash(vaultPath), "/")
+	node := root
+	for i, seg := range segs {
+		if i == len(segs)-1 {
+			node.addNote(title, slug, hasOrder, order)
+			return
+		}
+		if seg == "" {
+			continue
+		}
+		node = node.child(seg)
+		if hasOrder {
+			node.noteOrder(order)
+		}
+	}
 }
 
 // toDTO converts the tree into the template-facing shape: folders first, notes after, with
@@ -1230,16 +1521,39 @@ func (n *blogTreeNode) toDTOAt(depth int) []dto.BlogNavNode {
 			node.Children = c.toDTOAt(depth + 1)
 			for _, ch := range node.Children {
 				node.Count += ch.Count
+				// A folder inherits the smallest explicit order below it, so an ordered course
+				// moves its whole folder with it instead of leaving the folder where it was.
+				//
+				// 文件夹继承其下最小的显式排序号，于是一门有顺序的课程会连文件夹一起移动，
+				// 而不是把文件夹留在原地。
+				if ch.HasOrder && (!node.HasOrder || ch.Order < node.Order) {
+					node.HasOrder, node.Order = true, ch.Order
+				}
 			}
 		} else {
 			node.Count = 1
+			node.HasOrder, node.Order = c.hasOrder, c.customOrder
 		}
 		out = append(out, node)
 	}
+	// Folders first (the sidebar's shape), then the author's explicit order, then the existing
+	// numeric-aware name order. The order key sits between the two because it is a stronger
+	// statement than a name: a note that says `order: 1` asked to be first in its folder, while a
+	// name that starts with 1 merely happens to sort first.
+	//
+	// 文件夹在前（侧栏的形状），然后是作者的显式排序号，最后是既有的数字感知名称序。
+	// 排序号夹在两者之间，因为它比名字是更强的声明：写着 `order: 1` 的笔记要求排在自己
+	// 文件夹的最前，而以 1 开头的名字只是恰好排在最前。
 	sort.SliceStable(out, func(i, j int) bool {
 		fi, fj := len(out[i].Children) > 0, len(out[j].Children) > 0
 		if fi != fj {
 			return fi
+		}
+		if out[i].HasOrder != out[j].HasOrder {
+			return out[i].HasOrder
+		}
+		if out[i].HasOrder && out[i].Order != out[j].Order {
+			return out[i].Order < out[j].Order
 		}
 		return blogNaturalLess(out[i].Name, out[j].Name)
 	})

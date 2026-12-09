@@ -98,6 +98,16 @@ type AskOptions struct {
 	SystemPrompt     string
 	MaxQuestionChars int
 
+	// History is the conversation so far, oldest first, already cleaned by the router (see
+	// SanitizeAskHistory). It does two jobs: it resolves references in the current question
+	// ("它的并发症有哪些？") during retrieval, and it is replayed to the upstream model so the
+	// answer reads as a continuation rather than as a first question.
+	//
+	// History 是到目前为止的对话，最早的在前，已由路由层清洗（见 SanitizeAskHistory）。
+	// 它做两件事：检索时消解当前问题里的指代（「它的并发症有哪些？」），以及回放给上游模型，
+	// 使回答读起来是对话的延续而不是第一个问题。
+	History []AskTurn
+
 	// Embedding and Rerank are optional. When either is unset the pipeline degrades to the
 	// channel that is available, ending at BM25 alone — a partially configured deployment
 	// must still answer questions, just with weaker recall.
@@ -105,6 +115,155 @@ type AskOptions struct {
 	// 最差退到纯 BM25——配置不完整的部署仍须能回答问题，只是召回弱一些。
 	Embedding *AskEmbeddingConfig
 	Rerank    *AskRerankConfig
+}
+
+// AskTurn is one prior message of the conversation: "user" or "assistant".
+//
+// It is its own type rather than reusing upstreamMessage because the two have opposite
+// trust directions: AskTurn arrives from the browser and must be sanitised, upstreamMessage is
+// built here and sent out. Sharing one type is how a field that is safe to send becomes a
+// field that is safe to accept.
+//
+// AskTurn 是对话里的一条既有消息："user" 或 "assistant"。
+//
+// 它自成一个类型而不是复用 upstreamMessage，因为两者的信任方向相反：AskTurn 来自浏览器、必须
+// 被清洗，upstreamMessage 在这里构造并发出。共用一个类型，正是「发出去安全的字段」变成
+// 「收进来安全」的原因。
+type AskTurn struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// askHistoryMaxTurns bounds how much conversation is replayed: the last four exchanges.
+//
+// Four is enough for a follow-up chain ("它是什么" → "有什么并发症" → "怎么处理" → "预后呢")
+// and small enough that the prompt does not grow with the session. Without a bound, a reader who
+// keeps a tab open all afternoon eventually sends a transcript instead of a question.
+//
+// askHistoryMaxTurns 限制回放的对话长度：最近四轮。
+//
+// 四轮足够支撑一条追问链（「它是什么」→「有什么并发症」→「怎么处理」→「预后呢」），
+// 又小到提示词不会随会话增长。没有上限时，一个开着标签页一下午的读者最后发来的是整份记录
+// 而不是一个问题。
+const askHistoryMaxTurns = 8
+
+// askHistoryMaxChars bounds one replayed message. A model answer can be thousands of characters;
+// replaying it whole would crowd out the retrieved passages, which are what the next answer must
+// be grounded in.
+//
+// askHistoryMaxChars 限制单条回放消息的长度。模型的回答可能有几千字；整条回放会把检索到的
+// 资料片段挤出去，而下一轮回答必须以那些片段为依据。
+const askHistoryMaxChars = 600
+
+// askHistoryContextChars bounds the previous question that is folded into retrieval.
+//
+// It is much smaller than a replayed message because it is a *query*, not context: a long
+// question contributes hundreds of bigrams that dilute the current one's IDF weights.
+//
+// askHistoryContextChars 限制折进检索的上一轮问题长度。
+//
+// 它比回放消息小得多，因为它是一个**查询**而不是上下文：一个长问题会贡献数百个 bigram，
+// 稀释当前问题的 IDF 权重。
+const askHistoryContextChars = 120
+
+// SanitizeAskHistory keeps only the turns the pipeline can use, in order, bounded in count and
+// length.
+//
+// It is exported because the router owns the request body: cleaning there means the value that
+// reaches AskOptions is already the one that gets replayed, so there is no second place where a
+// longer or stranger history could enter.
+//
+// The rules, and why each exists:
+//   - role must be exactly "user" or "assistant": an upstream that receives "system" from a
+//     browser visitor has just been handed its instructions by that visitor;
+//   - empty content is dropped: it carries no meaning and only adds a turn;
+//   - the last askHistoryMaxTurns turns survive: the beginning of a long session is not what a
+//     follow-up refers to;
+//   - each message is truncated to askHistoryMaxChars runes, not bytes, so a Chinese answer is
+//     cut at a character boundary.
+//
+// SanitizeAskHistory 只保留管线用得上的轮次，按顺序，并对数量与长度设限。
+//
+// 它被导出是因为请求体归路由层所有：在那里清洗意味着抵达 AskOptions 的值就是会被回放的值，
+// 于是不存在第二个能塞进更长或更奇怪历史的地方。
+//
+// 规则及各自的理由：
+//   - role 必须恰好是 "user" 或 "assistant"：一个收到浏览器访客发来的 "system" 的上游，
+//     等于让那位访客给它下指令；
+//   - 空内容被丢弃：它不携带意义，只多占一轮；
+//   - 只保留最后 askHistoryMaxTurns 轮：长会话的开头并不是追问所指的东西；
+//   - 每条消息按 rune 而非字节截断到 askHistoryMaxChars，使中文回答在字符边界上被切。
+func SanitizeAskHistory(in []AskTurn) []AskTurn {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]AskTurn, 0, len(in))
+	for _, t := range in {
+		role := strings.ToLower(strings.TrimSpace(t.Role))
+		if role != "user" && role != "assistant" {
+			continue
+		}
+		content := strings.TrimSpace(t.Content)
+		if content == "" {
+			continue
+		}
+		if r := []rune(content); len(r) > askHistoryMaxChars {
+			content = strings.TrimRight(string(r[:askHistoryMaxChars]), " ，,。.") + "…"
+		}
+		out = append(out, AskTurn{Role: role, Content: content})
+	}
+	if len(out) > askHistoryMaxTurns {
+		out = out[len(out)-askHistoryMaxTurns:]
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// askLastUserTurn returns the most recent user message, or "".
+// askLastUserTurn 返回最近一条用户消息，没有则返回空串。
+func askLastUserTurn(history []AskTurn) string {
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].Role == "user" {
+			return strings.TrimSpace(history[i].Content)
+		}
+	}
+	return ""
+}
+
+// askRetrievalQuestion folds the previous question into the current one for recall.
+//
+// This is the whole of reference resolution, and it is deliberately not a model call: a follow-up
+// like "它的并发症有哪些？" carries no searchable term of its own, while the previous question
+// ("拔牙的适应证") carries all of them. Concatenating the two gives the retriever something to
+// match, and because BM25 weights rarer terms higher, the current question's own words still
+// dominate when they exist.
+//
+// The previous question is truncated hard (askHistoryContextChars) because this string is a query:
+// every extra character contributes bigrams that dilute the ones that matter.
+//
+// askRetrievalQuestion 把上一轮问题折进当前问题，用于召回。
+//
+// 这就是指代消解的全部，且刻意不调用模型：像「它的并发症有哪些？」这样的追问本身不含任何
+// 可检索的词，而上一轮问题（「拔牙的适应证」）含有全部。拼接两者让检索器有东西可匹配；
+// 由于 BM25 给更罕见的词更高权重，当前问题自己的词只要存在就仍然占主导。
+//
+// 上一轮问题被狠狠截断（askHistoryContextChars），因为这个字符串是查询：每多一个字符就多
+// 贡献一些稀释关键 bigram 的 bigram。
+func askRetrievalQuestion(question string, history []AskTurn) string {
+	prev := askLastUserTurn(history)
+	if prev == "" {
+		return question
+	}
+	if r := []rune(prev); len(r) > askHistoryContextChars {
+		prev = string(r[:askHistoryContextChars])
+	}
+	prev = strings.TrimSpace(prev)
+	if prev == "" || prev == question {
+		return question
+	}
+	return prev + " " + question
 }
 
 // AskEmbeddingConfig carries the vector channel's settings.
@@ -132,18 +291,18 @@ type AskRerankConfig struct {
 // AskEvent is one Server-Sent Event frame. Type drives how the browser renders it.
 // AskEvent 一帧 Server-Sent Event，Type 决定浏览器如何渲染。
 type AskEvent struct {
-	Type      string         `json:"type"`                // retrieval | delta | citations | done | error
-	Query     string         `json:"query,omitempty"`     // echoed question
-	Terms     []string       `json:"terms,omitempty"`     // tokens actually used
-	Stage     string         `json:"stage,omitempty"`     // human-readable progress line
+	Type  string   `json:"type"`            // retrieval | delta | citations | done | error
+	Query string   `json:"query,omitempty"` // echoed question
+	Terms []string `json:"terms,omitempty"` // tokens actually used
+	Stage string   `json:"stage,omitempty"` // human-readable progress line
 	// Icon names the pictogram for this step. Derived here rather than in the browser:
 	// matching Chinese keywords to icons breaks the moment a line is reworded, and it did
 	// ("翻遍了 147 篇…" contains no 检索, so it silently fell back to the generic icon).
 	// Icon 指定这一步的图标。由服务端给出而不是浏览器猜：用中文关键词匹配图标，
 	// 文案一改就失灵，事实上已经失灵过——「翻遍了 147 篇…」不含「检索」，于是落到了通用图标。
-	Icon      string         `json:"icon,omitempty"`
-	Sources   []*AskSource   `json:"sources,omitempty"`   // retrieved notes
-	Text      string         `json:"text,omitempty"`      // streamed answer fragment
+	Icon    string       `json:"icon,omitempty"`
+	Sources []*AskSource `json:"sources,omitempty"` // retrieved notes
+	Text    string       `json:"text,omitempty"`    // streamed answer fragment
 	// ThoughtChars is the running count of reasoning characters seen so far; it lets the
 	// browser show progress during a long thinking phase without the server forwarding every
 	// reasoning token twice.
@@ -151,10 +310,10 @@ type AskEvent struct {
 	// 而服务端无需把每个推理 token 再转一遍。
 	ThoughtChars int            `json:"thoughtChars,omitempty"`
 	Citations    []*AskCitation `json:"citations,omitempty"` // cited notes, in display order
-	Model     string         `json:"model,omitempty"`     // upstream model that answered
-	Route     string         `json:"route,omitempty"`     // upstream route name
-	ElapsedMS int64          `json:"elapsedMs,omitempty"`
-	Message   string         `json:"message,omitempty"` // error text
+	Model        string         `json:"model,omitempty"`     // upstream model that answered
+	Route        string         `json:"route,omitempty"`     // upstream route name
+	ElapsedMS    int64          `json:"elapsedMs,omitempty"`
+	Message      string         `json:"message,omitempty"` // error text
 }
 
 // AskSource one retrieved note, shown while the answer streams.
@@ -936,12 +1095,41 @@ const defaultAskSystemPrompt = `你是这个博客的知识库助手。你只能
 4. 不要输出资料片段以外的链接或文件名。
 5. 如果资料之间说法不一致，指出分歧并分别标注来源。`
 
-// askBuildMessages assembles the system + user turns.
-// askBuildMessages 组装 system 与 user 两条消息。
+// askBuildMessages assembles the conversation sent upstream: system, then the replayed history,
+// then the current turn carrying the retrieved passages.
+//
+// The history sits between the system prompt and the passages on purpose. Upstream models read
+// messages positionally: instructions first, then what was already said, then the material for
+// this answer. Putting the passages before the history would make the previous answer look like
+// part of the material, and a model that has been told to answer only from the material would
+// then quote its own earlier reply as a source.
+//
+// askBuildMessages 组装发往上游的对话：system、回放的历史、然后是携带检索资料的当前轮。
+//
+// 历史刻意夹在 system 提示与资料之间。上游模型按位置读消息：先是指令，再是已经说过的话，
+// 然后是本次回答的材料。把资料放在历史之前，会让上一轮的回答看起来像材料的一部分，
+// 而一个被告知「只能依据材料作答」的模型就会把自己的上一句话当作来源引用。
 func askBuildMessages(opts AskOptions, hits []*askHit, excerpts map[int64]string) []upstreamMessage {
 	sys := strings.TrimSpace(opts.SystemPrompt)
 	if sys == "" {
 		sys = defaultAskSystemPrompt
+	}
+
+	msgs := make([]upstreamMessage, 0, 2+len(opts.History))
+	msgs = append(msgs, upstreamMessage{Role: "system", Content: sys})
+	for _, t := range opts.History {
+		// SanitizeAskHistory already dropped everything else; re-checking here keeps the
+		// invariant true for a caller that built AskOptions by hand (every test does).
+		//
+		// SanitizeAskHistory 已经丢掉了其它一切；这里再查一次，使手工构造 AskOptions 的调用方
+		// （每个测试都是）也满足这条不变量。
+		if t.Role != "user" && t.Role != "assistant" {
+			continue
+		}
+		if strings.TrimSpace(t.Content) == "" {
+			continue
+		}
+		msgs = append(msgs, upstreamMessage{Role: t.Role, Content: t.Content})
 	}
 
 	var b strings.Builder
@@ -951,10 +1139,8 @@ func askBuildMessages(opts AskOptions, hits []*askHit, excerpts map[int64]string
 	}
 	fmt.Fprintf(&b, "【问题】\n%s\n\n请依据上述资料回答，并按规则标注来源编号。", opts.Question)
 
-	return []upstreamMessage{
-		{Role: "system", Content: sys},
-		{Role: "user", Content: b.String()},
-	}
+	msgs = append(msgs, upstreamMessage{Role: "user", Content: b.String()})
+	return msgs
 }
 
 // ── Upstream streaming ───────────────────────────────────────────────────────
@@ -1286,7 +1472,15 @@ func (s *shareService) Ask(ctx context.Context, opts AskOptions, emit func(AskEv
 	if err := emit(AskEvent{Type: "stage", Icon: "question", Stage: "先看清楚你问的是哪件事…"}); err != nil {
 		return err
 	}
-	tokens := askTokenize(question)
+
+	// Retrieval runs on the question *plus* the previous one. A follow-up like "它的并发症有
+	// 哪些？" has no searchable term of its own, and without this fold the retriever would return
+	// whatever "并发症" happens to match site-wide instead of the note the reader was reading.
+	//
+	// 检索跑在「当前问题 + 上一轮问题」上。像「它的并发症有哪些？」这样的追问本身不含可检索的词，
+	// 没有这次拼接，检索器会返回全站碰巧匹配「并发症」的东西，而不是读者正在看的那篇笔记。
+	retrievalQuestion := askRetrievalQuestion(question, opts.History)
+	tokens := askTokenize(retrievalQuestion)
 	if len(tokens) == 0 {
 		return emit(AskEvent{Type: "error", Message: "没能在问题里识别出可用于检索的关键词"})
 	}
@@ -1325,8 +1519,16 @@ func (s *shareService) Ask(ctx context.Context, opts AskOptions, emit func(AskEv
 	// 它在检索闸之后运行：同一时刻最多 askRetrievalConcurrency 次检索，因为这些秒数是每次提问
 	// 真金白银的那部分。闸在检索返回的瞬间就归还——随后的流式输出很长但几乎免费，
 	// 若跨过它继续持闸，一个 2 名额的限制就会退化成「一次只服务一个人，其余人 30 秒内都收 503」。
+	// The copy carries the folded question so the vector channel and the reranker also see the
+	// reference, not just BM25. The prompt still uses the reader's own words: a spliced question
+	// in 【问题】 would be answered as if the reader had typed both.
+	//
+	// 副本携带拼接后的问题，使向量通道与重排器也能看到指代，而不只是 BM25。提示词里仍然是读者
+	// 自己的话：把拼接结果写进【问题】，模型会当成读者把两句都打了一遍去回答。
+	retrievalOpts := opts
+	retrievalOpts.Question = retrievalQuestion
 	hits, channels, gateErr := s.askRetrieveGuarded(func() ([]*askHit, string) {
-		return s.askHybridRetrieve(ctx, opts, corpus, tokens, topK)
+		return s.askHybridRetrieve(ctx, retrievalOpts, corpus, tokens, topK)
 	})
 	if gateErr != nil {
 		// Capacity, not failure. Said in the answer area because the SSE headers were already

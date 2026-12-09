@@ -1,0 +1,465 @@
+package routers
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	"github.com/haierkeys/fast-note-sync-service/internal/app"
+	"github.com/haierkeys/fast-note-sync-service/internal/dto"
+	"github.com/haierkeys/fast-note-sync-service/internal/service/mocks"
+)
+
+// ── graph data layer ─────────────────────────────────────────────────
+
+// TestGraphSectionOfSlug pins the column derivation: the vault's folders are literally named
+// "（1）杏海无岸", and a section name that still carries the numbering would never match the
+// palette, so every node would fall into 其他 and the whole colour coding would be one grey.
+//
+// TestGraphSectionOfSlug 钉住栏目推导：仓库目录字面就叫「（1）杏海无岸」，而一个还带着编号的
+// 栏目名永远对不上调色板，于是每个节点都会落进「其他」，整套分色就变成一片灰。
+func TestGraphSectionOfSlug(t *testing.T) {
+	idx := map[string]string{
+		"1.a-aaaaaaaaaa": "（1）杏海无岸/修复笔记/嵌体.md",
+		"1.b-bbbbbbbbbb": "（2）卿本自然/正畸/开窗.md",
+		"1.c-cccccccccc": "（6）芥舟渡海/文献/综述.md",
+		"1.d-dddddddddd": "简历/我的简历.md",
+		"1.e-eeeeeeeeee": "根目录笔记.md",
+		"1.f-ffffffffff": "（3）心手合一/外科/拔牙.md",
+	}
+
+	cases := []struct {
+		url       string
+		wantName  string
+		wantIndex int
+	}{
+		{"/blog/1.a-aaaaaaaaaa", "杏海无岸", 0},
+		{"/blog/1.b-bbbbbbbbbb", "卿本自然", 1},
+		{"/blog/1.c-cccccccccc", "芥舟渡海", 5},
+		{"/blog/1.f-ffffffffff", "心手合一", 2},
+		// Everything outside the six is filed together rather than given a seventh colour.
+		// 六大之外的一切归到一起，而不是给第七种颜色。
+		{"/blog/1.d-dddddddddd", graphOtherSection, len(graphSectionOrder)},
+		{"/blog/1.e-eeeeeeeeee", graphOtherSection, len(graphSectionOrder)},
+		// A node with no address, or one the index does not know, must still be drawn.
+		// 没有地址的节点，或索引里不存在的节点，仍然必须被画出来。
+		{"", graphOtherSection, len(graphSectionOrder)},
+		{"/blog/unknown", graphOtherSection, len(graphSectionOrder)},
+	}
+
+	for _, c := range cases {
+		name, i := graphSectionOfSlug(c.url, idx)
+		if name != c.wantName || i != c.wantIndex {
+			t.Errorf("graphSectionOfSlug(%q) = (%q, %d), want (%q, %d)",
+				c.url, name, i, c.wantName, c.wantIndex)
+		}
+	}
+}
+
+// TestGraphSectionOfSlugHandlesWindowsPaths: note paths come from the vault and may carry
+// backslashes on a Windows-hosted vault. A separator the code does not expect means the first
+// segment is the whole path, which matches no section at all.
+//
+// TestGraphSectionOfSlugHandlesWindowsPaths：笔记路径来自仓库，在 Windows 上可能带反斜杠。
+// 代码没预料到的分隔符意味着第一段就是整条路径，与任何栏目都不匹配。
+func TestGraphSectionOfSlugHandlesWindowsPaths(t *testing.T) {
+	idx := map[string]string{"s": `（4）投石问路\影像\读片.md`}
+	name, i := graphSectionOfSlug("/blog/s", idx)
+	if name != "投石问路" || i != 3 {
+		t.Fatalf("got (%q, %d), want (投石问路, 3)", name, i)
+	}
+}
+
+// TestGraphDataJSONCarriesSectionsAndDegrees pins the three additive fields the client relies on,
+// and the direction rule that makes in-degree mean "cited by" rather than "connected to".
+//
+// TestGraphDataJSONCarriesSectionsAndDegrees 钉住客户端依赖的三个增量字段，以及那条让入链数
+// 表示「被引用」而不是「相连」的方向规则。
+func TestGraphDataJSONCarriesSectionsAndDegrees(t *testing.T) {
+	g := &dto.BlogGraphDTO{
+		Width:  100,
+		Height: 100,
+		Nodes: []*dto.BlogGraphNode{
+			{ID: "n1", Label: "牙本质", URL: "/blog/a", X: 1, Y: 2, R: 7},
+			{ID: "n2", Label: "牙釉质", URL: "/blog/b", X: 3, Y: 4, R: 7},
+			{ID: "n3", Label: "未公开笔记", X: 5, Y: 6, R: 7},
+		},
+		Edges: []*dto.BlogGraphEdge{
+			{Source: "n2", Target: "n1"},
+			{Source: "n3", Target: "n1"},
+			{Source: "n1", Target: "n2"},
+		},
+	}
+	idx := map[string]string{
+		"a": "（1）杏海无岸/口组/牙本质.md",
+		"b": "（2）卿本自然/口组/牙釉质.md",
+	}
+
+	raw := string(graphDataJSONWithSections(g, idx))
+	if raw == "" {
+		t.Fatal("graphDataJSONWithSections returned empty")
+	}
+
+	var payload struct {
+		Nodes []struct {
+			ID         string `json:"id"`
+			Section    string `json:"section"`
+			SectionIdx int    `json:"sectionIdx"`
+			InDegree   int    `json:"inDegree"`
+			OutDegree  int    `json:"outDegree"`
+		} `json:"nodes"`
+		Sections []struct {
+			Name  string `json:"name"`
+			Count int    `json:"count"`
+			Idx   int    `json:"idx"`
+		} `json:"sections"`
+	}
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		t.Fatalf("payload is not valid JSON: %v\n%s", err, raw)
+	}
+
+	byID := map[string]int{}
+	for i, n := range payload.Nodes {
+		byID[n.ID] = i
+	}
+
+	// n1 is cited by two notes and cites one.
+	// n1 被两篇引用、发出一篇。
+	n1 := payload.Nodes[byID["n1"]]
+	if n1.InDegree != 2 || n1.OutDegree != 1 {
+		t.Errorf("n1 in/out = %d/%d, want 2/1", n1.InDegree, n1.OutDegree)
+	}
+	if n1.Section != "杏海无岸" || n1.SectionIdx != 0 {
+		t.Errorf("n1 section = (%q, %d), want (杏海无岸, 0)", n1.Section, n1.SectionIdx)
+	}
+
+	// n3 has no URL at all — an unpublished neighbour — and must still be present.
+	// n3 完全没有 URL——未发布的邻居——仍然必须在场。
+	n3, ok := byID["n3"]
+	if !ok {
+		t.Fatal("n3 was dropped from the payload")
+	}
+	if payload.Nodes[n3].Section != graphOtherSection {
+		t.Errorf("n3 section = %q, want %q", payload.Nodes[n3].Section, graphOtherSection)
+	}
+
+	// Two columns have nodes, so exactly two pills — and no pill for a column with zero notes.
+	// 有两个栏目有节点，因此正好两颗药丸——没有笔记的栏目不给药丸。
+	if len(payload.Sections) != 3 {
+		t.Fatalf("sections = %+v, want 3 entries (two columns + 其他)", payload.Sections)
+	}
+	if payload.Sections[0].Name != "杏海无岸" || payload.Sections[0].Idx != 0 {
+		t.Errorf("first section = %+v, want 杏海无岸 at idx 0", payload.Sections[0])
+	}
+	if payload.Sections[2].Name != graphOtherSection {
+		t.Errorf("last section = %+v, want %q", payload.Sections[2], graphOtherSection)
+	}
+}
+
+// TestGraphDataJSONDirectionInEdge: a local graph marks an edge "in" when the frontier note is the
+// link's target, so the writer is Target. Counting it as an outlink would invert every backlink —
+// the hub would look like a leaf and the leaf like a hub.
+//
+// TestGraphDataJSONDirectionInEdge：局部图在「边界笔记是链接目标」时把边标成 "in"，
+// 此时发出方是 Target。把它算作出链会把每条反向链接都反过来——枢纽看起来像叶子，叶子像枢纽。
+func TestGraphDataJSONDirectionInEdge(t *testing.T) {
+	g := &dto.BlogGraphDTO{
+		Nodes: []*dto.BlogGraphNode{
+			{ID: "n1", Label: "本文"},
+			{ID: "n2", Label: "引用本文的那篇"},
+		},
+		Edges: []*dto.BlogGraphEdge{{Source: "n1", Target: "n2", Dir: "in"}},
+	}
+	var payload struct {
+		Nodes []struct {
+			ID        string `json:"id"`
+			InDegree  int    `json:"inDegree"`
+			OutDegree int    `json:"outDegree"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal([]byte(string(graphDataJSONWithSections(g, nil))), &payload); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	for _, n := range payload.Nodes {
+		switch n.ID {
+		case "n1":
+			if n.InDegree != 1 || n.OutDegree != 0 {
+				t.Errorf("n1 in/out = %d/%d, want 1/0", n.InDegree, n.OutDegree)
+			}
+		case "n2":
+			if n.InDegree != 0 || n.OutDegree != 1 {
+				t.Errorf("n2 in/out = %d/%d, want 0/1", n.InDegree, n.OutDegree)
+			}
+		}
+	}
+}
+
+// TestGraphDataJSONBackwardCompatible: the old fields must keep their names and types. A client
+// that predates the section work is a cached page, and it must not break against a new server.
+//
+// TestGraphDataJSONBackwardCompatible：旧字段必须保持名字与类型。早于栏目改造的客户端是一张
+// 已缓存的页面，它不能在新服务端上崩掉。
+func TestGraphDataJSONBackwardCompatible(t *testing.T) {
+	g := &dto.BlogGraphDTO{
+		Width:  1120,
+		Height: 760,
+		Nodes:  []*dto.BlogGraphNode{{ID: "n1", Label: "a", URL: "/blog/x", X: 1.5, Y: 2.5, R: 7, Hop: 1, Focus: true}},
+		Edges:  []*dto.BlogGraphEdge{{Source: "n1", Target: "n1", Dir: "out", Hop: 1}},
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(string(graphDataJSON(g))), &payload); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	for _, k := range []string{"w", "h", "nodes", "edges", "sections"} {
+		if _, ok := payload[k]; !ok {
+			t.Errorf("payload is missing key %q", k)
+		}
+	}
+}
+
+// ── request shape ────────────────────────────────────────────────────
+
+// TestGraphWantsPage pins the compatibility rule: only a bare address is the page. Every existing
+// caller passes format or fragment, so no current behaviour changes — and asking for JSON must
+// still get JSON.
+//
+// TestGraphWantsPage 钉住兼容规则：只有裸地址才是页面。所有既有调用方都会带 format 或 fragment，
+// 因此现有行为一个也不变——而要 JSON 的请求必须仍然拿到 JSON。
+func TestGraphWantsPage(t *testing.T) {
+	cases := map[string]bool{
+		"":                          true,
+		"?fragment=1":               false,
+		"?format=json":              false,
+		"?format=svg":               false,
+		"?format=json&fragment=1":   false,
+		"?scope=global":             true,
+		"?scope=global&format=json": false,
+	}
+	for query, want := range cases {
+		gin.SetMode(gin.TestMode)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodGet, "/blog/graph"+query, nil)
+		if got := graphWantsPage(c); got != want {
+			t.Errorf("graphWantsPage(%q) = %v, want %v", query, got, want)
+		}
+	}
+}
+
+// TestParseGraphFragmentQueryDefaultsToGlobal: an empty scope is the standalone page, which is
+// the global graph. A scope that is merely misspelled is still rejected — the two cases look the
+// same to a reader and must not be treated the same by the parser.
+//
+// TestParseGraphFragmentQueryDefaultsToGlobal：空 scope 是独立页面，也就是全站图。
+// 仅仅是拼错的 scope 仍然被拒绝——这两种情况在读者眼里一样，解析器不能把它们当成一回事。
+func TestParseGraphFragmentQueryDefaultsToGlobal(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/blog/graph", nil)
+	q, ok := parseGraphFragmentQuery(c)
+	if !ok || q.Scope != "global" {
+		t.Fatalf("bare request: ok=%v scope=%q, want true/global", ok, q.Scope)
+	}
+
+	c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c2.Request = httptest.NewRequest(http.MethodGet, "/blog/graph?scope=glboal", nil)
+	if _, ok := parseGraphFragmentQuery(c2); ok {
+		t.Error("a misspelled scope was accepted; it must be rejected, not defaulted")
+	}
+
+	c3, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c3.Request = httptest.NewRequest(http.MethodGet, "/blog/graph?scope=local", nil)
+	if _, ok := parseGraphFragmentQuery(c3); ok {
+		t.Error("local without a slug was accepted")
+	}
+}
+
+// ── page rendering ───────────────────────────────────────────────────
+
+// TestGraphPageTemplateRenders is the guard for the one failure mode a template has: it compiles
+// and then fails at execute time, on a field some other page's view happens to lack. That is
+// exactly how /blog/archives turned into a 500 once.
+//
+// TestGraphPageTemplateRenders 是针对模板唯一失败模式的守卫：它编译通过，然后在执行时因为某个
+// 别的页面的 view 恰好缺少的字段而失败。/blog/archives 曾经就是这样变成一个 500 的。
+func TestGraphPageTemplateRenders(t *testing.T) {
+	v := graphPageView{
+		blogChrome: blogChrome{
+			Title:       "知识图谱 · 测试站",
+			SiteName:    "测试站",
+			Canonical:   "https://example.test/blog/graph",
+			Description: "d",
+			CSS:         "body{}.gs-wrap{}",
+			Pages:       []dto.BlogNavPageDTO{{Alias: "about", Title: "关于", URL: "/blog/about"}},
+			Sections:    []*dto.BlogSectionDTO{{Name: "杏海无岸", Slug: "杏海无岸", Count: 3}},
+			Nav:         []dto.BlogNavNode{{Name: "杏海无岸", Depth: 1, Count: 3}},
+		},
+		GraphJS:   "console.log(1)",
+		GraphSVG:  `<svg viewBox="0 0 10 10"></svg>`,
+		GraphNote: "说明",
+		GraphJSON: `{"nodes":[],"edges":[],"sections":[]}`,
+		NodeCount: 2,
+		EdgeCount: 1,
+		Pills:     []graphPageSection{{Name: "杏海无岸", Count: 2, Idx: 0}},
+	}
+
+	var sb strings.Builder
+	if err := blogGraphPageTmpl.Execute(&sb, v); err != nil {
+		t.Fatalf("graph page template failed to execute: %v", err)
+	}
+	html := sb.String()
+
+	for _, want := range []string{
+		`id="graph-standalone"`,  // the stage the engine mounts into
+		`id="gs-pills"`,          // the column filter
+		`id="gs-search"`,         // the node search
+		`id="gs-card"`,           // the touch selection card
+		`id="graph-data-global"`, // the JSON island
+		`id="graph-engine"`,      // the engine module
+		`data-gsec="0"`,          // the column palette index on the pill
+		`gs-pill`,                // a server-rendered pill, so the filter exists without JS
+		`<b>2</b> 个节点`,           // the size is stated server-side
+		`前往阅读 →`,                 // the only exit from a touch selection
+		`class="topbar"`,         // the site's own chrome, not a bare viewer
+		`class="footer`,          // and its footer
+		`type="module"`,          // the engine is an ES module
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("rendered page is missing %q", want)
+		}
+	}
+}
+
+// TestGraphPageServesFullDocument covers the route: a bare GET /blog/graph is a complete page,
+// and the same address with format=json is still the island.
+//
+// TestGraphPageServesFullDocument 覆盖路由：裸的 GET /blog/graph 是一个完整页面，
+// 而同一个地址加 format=json 仍然返回数据岛。
+func TestGraphPageServesFullDocument(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	container := app.NewTestApp(&app.Services{ShareService: new(mocks.MockShareService)})
+	on := true
+	container.Config().Blog.Enabled = &on
+	container.Config().Blog.ShowGraph = &on
+
+	r := gin.New()
+	r.GET("/blog/graph", func(c *gin.Context) { serveGraphFragment(c, container) })
+
+	// With no share service able to produce a graph, the page path must answer with the blog's
+	// own error page rather than a bare status line — that is the difference between "broken"
+	// and "broken, here is the way home".
+	//
+	// 在分享服务拿不出图谱的情况下，页面路径必须以博客自己的错误页作答，而不是一行状态——
+	// 这就是「坏了」与「坏了，出口在这边」的区别。
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/blog/graph", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status %d, want 404", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("Content-Type = %q, want an HTML error page", ct)
+	}
+}
+
+// TestGraphDisabledIs404: the switch is a consistency guard, and it must answer 404 rather than
+// render an empty stage.
+//
+// TestGraphDisabledIs404：开关是一致性守卫，它必须以 404 作答，而不是渲染一个空舞台。
+func TestGraphDisabledIs404(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	container := app.NewTestApp(&app.Services{ShareService: new(mocks.MockShareService)})
+	on, off := true, false
+	container.Config().Blog.Enabled = &on
+	container.Config().Blog.ShowGraph = &off
+
+	r := gin.New()
+	r.GET("/blog/graph", func(c *gin.Context) { serveGraphFragment(c, container) })
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/blog/graph", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status %d, want 404", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "graph is disabled") {
+		t.Errorf("body = %q, want the plain-text disabled notice", rec.Body.String())
+	}
+}
+
+// TestGraphPageTopBarMatchesEveryOtherPage is the guard for the defect this page shipped with: its
+// dropdown was derived from the graph's filter pills, so a column with no notes in the picture had
+// no entry in the top bar, and 关于 / 友链 were missing entirely because they are page notes rather
+// than sections. The top bar is the site's own, so it must come from the same navigation read as
+// every other page's.
+//
+// TestGraphPageTopBarMatchesEveryOtherPage 是这个页面曾经带出去的缺陷的守卫：它的下拉由图谱的
+// 筛选药丸推导，于是图里没有笔记的栏目在顶栏就没有入口，而「关于」「友链」因为属于页面笔记
+// 而不是栏目，干脆整个消失。顶栏是站点自己的，因此它必须与其他页面出自同一次导航读取。
+func TestGraphPageTopBarMatchesEveryOtherPage(t *testing.T) {
+	v := graphPageView{
+		blogChrome: blogChrome{
+			Title:     "知识图谱 · 测试站",
+			SiteName:  "测试站",
+			Canonical: "https://example.test/blog/graph",
+			CSS:       "body{}",
+			// The nav read supplies all three: page entries, the section list and the folder tree.
+			// 导航读取同时给出三者：页面入口、栏目清单与目录树。
+			Pages: []dto.BlogNavPageDTO{
+				{Alias: "about", Title: "关于", URL: "/blog/about"},
+				{Alias: "friends", Title: "友链", URL: "/blog/friends"},
+			},
+			Sections: []*dto.BlogSectionDTO{
+				{Name: "杏海无岸", Slug: "杏海无岸", Count: 40},
+				{Name: "卿本自然", Slug: "卿本自然", Count: 12},
+			},
+			Nav: []dto.BlogNavNode{{Name: "杏海无岸", Depth: 1, Count: 40}},
+		},
+		GraphJS:   "console.log(1)",
+		GraphSVG:  `<svg viewBox="0 0 10 10"></svg>`,
+		GraphJSON: `{"nodes":[],"edges":[],"sections":[]}`,
+		NodeCount: 1,
+		EdgeCount: 0,
+		// The pill row is the graph's own filter and is deliberately a different, shorter list:
+		// only columns that actually have nodes in the picture.
+		// 药丸行是图谱自己的筛选，刻意是另一份更短的清单：只含图里真有节点的栏目。
+		Pills: []graphPageSection{{Name: "杏海无岸", Count: 1, Idx: 0}},
+	}
+
+	var sb strings.Builder
+	if err := blogGraphPageTmpl.Execute(&sb, v); err != nil {
+		t.Fatalf("graph page template failed to execute: %v", err)
+	}
+	html := sb.String()
+
+	for _, want := range []string{
+		`href="/blog/c/%e6%9d%8f%e6%b5%b7%e6%97%a0%e5%b2%b8"`, // a section in the dropdown (html/template percent-encodes, lowercase hex)
+		`href="/blog/c/%e5%8d%bf%e6%9c%ac%e8%87%aa%e7%84%b6"`, // one the pills do NOT contain — the defect this pins
+		`href="/blog/about"`,   // 关于
+		`href="/blog/friends"`, // 友链
+		`id="gs-pills"`,        // and the graph filter is still its own row
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("the top bar is missing %q", want)
+		}
+	}
+
+	// The pill row must not have grown the nav's entries: a filter over a picture and a menu of
+	// the site are different things, and merging them is what hid the missing links.
+	//
+	// 药丸行不得长出导航的条目：对一张图的筛选与站点的菜单是两回事，
+	// 而把它们合并正是那些链接消失的原因。
+	pillsStart := strings.Index(html, `id="gs-pills"`)
+	if pillsStart < 0 {
+		t.Fatal("no pill row")
+	}
+	pillsEnd := strings.Index(html[pillsStart:], `</div>`)
+	if pillsEnd < 0 {
+		t.Fatal("unterminated pill row")
+	}
+	pills := html[pillsStart : pillsStart+pillsEnd]
+	if strings.Contains(pills, "卿本自然") {
+		t.Error("the pill row picked up a column with no nodes in the graph")
+	}
+}

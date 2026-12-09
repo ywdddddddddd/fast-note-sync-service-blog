@@ -1,4 +1,4 @@
-﻿package routers
+package routers
 
 import "html/template"
 
@@ -40,6 +40,13 @@ var blogChromePartials = `
 {{if .JSONLD}}<script type="application/ld+json">{{.JSONLD}}</script>{{end}}
 <script>{{themejs}}</script>
 <script>{{inkjs}}</script>
+<!-- 站内搜索（Worker 2A）。defer：它不参与首屏布局，但必须早于读者第一次敲 ⌘K。
+     版本令牌来自 searchAssetVer（即 blogSearchAssetVer）：改那一个常量，全站 URL 同时失效旧缓存。
+
+     Site search. Deferred because it takes no part in the first paint, but it still has to be
+     there before the reader presses ⌘K. The token is searchAssetVer (blogSearchAssetVer): one
+     constant to bump, and every page's URL changes with it. -->
+<script defer src="/blog/search.js?v={{searchAssetVer}}"></script>
 <style>{{.CSS}}</style>
 </head>
 {{end}}
@@ -59,10 +66,22 @@ var blogChromePartials = `
         <a href="/blog/archives">归档</a>
       </div>
     </div>
+    <a href="/blog/graph">图谱</a>
     {{range .Pages}}<a href="{{.URL}}">{{.Title}}</a>{{end}}
     {{if .HasShelf}}<a href="/blog/shelf">资料</a>{{end}}
     {{if and .Indexable .FeedURL}}<button type="button" class="topnav-feed" data-feed="{{.FeedURL}}" aria-label="订阅《{{.SiteName}}》"><svg class="topnav-feed-icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.002 2.725a.75.75 0 0 1 .797-.699C8.79 2.42 13.58 7.21 13.974 13.201a.75.75 0 0 1-1.497.098 10.502 10.502 0 0 0-9.776-9.776.747.747 0 0 1-.7-.798ZM2.84 7.05h-.002a7.002 7.002 0 0 1 6.113 6.111.75.75 0 0 1-1.49.178 5.503 5.503 0 0 0-4.8-4.8.75.75 0 0 1 .179-1.489ZM2 13a1 1 0 1 1 2 0 1 1 0 0 1-2 0Z"/></svg><span class="topnav-feed-text">订阅</span></button>{{end}}
   </nav>
+  <!-- 站内搜索触发。放在主导航之外：窄屏上 .topnav 整条隐藏，而放大镜必须还在。
+       桌面显示一个轻量图标加 ⌘K 提示，手机只显示图标（热区 ≥44px，见样式表）。
+       Worker 2A 的 /blog/search.js 接管点击，这里只负责渲染那个按钮。
+
+       The search trigger sits outside .topnav: that whole row is hidden on narrow screens, and the
+       magnifier has to survive that. Desktop shows a light icon plus a ⌘K hint; a phone shows the
+       icon alone, with a ≥44px hit area from the stylesheet. -->
+  <button type="button" class="nav-search-btn" data-search-trigger aria-label="站内搜索">
+    <svg class="nav-search-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.4"/><path d="m10.4 10.4 3.1 3.1"/></svg>
+    <span class="nav-search-k">⌘K</span>
+  </button>
   <button type="button" class="theme-btn" id="fns-theme" data-mode="system" aria-label="切换主题" title="主题：跟随系统">
     <span class="tl tl-system" data-state="system" data-src="/blog/lottie/smartphone.json" aria-hidden="true"></span>
     <span class="tl tl-dark" data-state="dark" data-src="/blog/lottie/moon.json" aria-hidden="true"></span>
@@ -76,6 +95,7 @@ var blogChromePartials = `
 <div class="mnav" id="fns-mnav" hidden>
   <div class="mnav-title">博客</div>
   <a href="/blog/all">全部笔记</a>
+  <a href="/blog/graph">图谱</a>
   {{range .Sections}}<a href="/blog/c/{{.Slug}}">{{.Name}}<span class="dd-n">{{.Count}}</span></a>{{end}}
   <a href="/blog/archives">归档</a>
   <div class="mnav-title">页面</div>
@@ -120,6 +140,7 @@ var blogChromePartials = `
     {{if .Cover}}{{if eq .Cover.Kind "video"}}<video class="cover" src="{{.Cover.URL}}" muted playsinline preload="metadata" aria-hidden="true"></video>{{else}}<img class="cover" src="{{.Cover.URL}}" alt="" loading="lazy" width="1200" height="630" style="object-position:{{.Cover.FocusX}}% {{.Cover.FocusY}}%;transform:scale({{.Cover.Zoom}});transform-origin:{{.Cover.FocusX}}% {{.Cover.FocusY}}%">{{end}}<span class="cover-loading" aria-hidden="true"></span>{{else}}<div class="cover-ph" style="--ph:{{.InitialHue}}" aria-hidden="true"><b>{{.Initial}}</b></div>{{end}}
     <span class="card-date">{{.CreatedAt}}</span>
     <div class="card-body">
+      {{if .Pinned}}<span class="card-pin" aria-label="置顶">置顶</span>{{end}}
       <h2 class="card-h">{{.Title}}</h2>
       {{if .Summary}}<p class="card-sum">{{.Summary}}</p>{{end}}
       <div class="card-meta"><span>{{.Words}} 字</span>{{if .Vault}}<span>{{.Vault}}</span>{{end}}<span>出链 {{.LinksOut}}</span></div>

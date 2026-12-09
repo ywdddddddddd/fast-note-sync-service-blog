@@ -58,11 +58,22 @@ func TestExtractTOCSkipsEmptyHeadings(t *testing.T) {
 	}
 }
 
-// TestBlogLinkHrefRegexAcceptsFragment: a deep link must still produce a hover card. The fragment
-// says where inside the article the reader lands, not which article it is.
+// TestBlogLinkHrefRegexAcceptsFragment: a deep link must still produce a card, and the fragment is
+// now part of the captured target rather than something to throw away.
 //
-// TestBlogLinkHrefRegexAcceptsFragment：深链接仍然必须能出悬停卡片。片段说明的是读者落到文章
-// 里的哪个位置，而不是这是哪一篇文章。
+// The two are not in conflict. A fragment says where inside the article the reader lands, not which
+// article it is — so the share is resolved from the slug half alone (service.shareIDFromSlug strips
+// the fragment before parsing) while the fragment half is what lets the card describe the section
+// instead of only the article. Dropping it here would make the precise card impossible to build
+// without a second pass over the body.
+//
+// TestBlogLinkHrefRegexAcceptsFragment：深链接仍然必须能出卡片，而片段现在是被捕获的目标的一部分，
+// 而不是要丢掉的东西。
+//
+// 两者并不冲突。片段说明的是读者落到文章里的哪个位置，而不是这是哪一篇文章——
+// 因此分享是从 slug 那一半解析出来的（service.shareIDFromSlug 在解析前会剥掉片段），
+// 而片段那一半正是让卡片能描述小节、而不只是描述文章的依据。
+// 在这里丢掉它，就等于让精确的那张卡片必须再扫一遍正文才能建出来。
 func TestBlogLinkHrefRegexAcceptsFragment(t *testing.T) {
 	body := `<a href="/blog/1.135-94e527cec3#b-step-1">甲</a>` +
 		`<a href="/blog/1.137-99975c2826">乙</a>` +
@@ -72,22 +83,36 @@ func TestBlogLinkHrefRegexAcceptsFragment(t *testing.T) {
 	if len(ms) != 3 {
 		t.Fatalf("匹配到 %d 条链接，期望 3 条: %+v", len(ms), ms)
 	}
-	want := []string{"1.135-94e527cec3", "1.137-99975c2826", "1.139-abcdef1234"}
+	want := []string{
+		"1.135-94e527cec3#b-step-1",
+		"1.137-99975c2826",
+		"1.139-abcdef1234#%E7%89%99%E6%A0%B9",
+	}
 	for i, slug := range want {
 		if ms[i][1] != slug {
-			t.Errorf("第 %d 条的 slug = %q，期望 %q", i+1, ms[i][1], slug)
+			t.Errorf("第 %d 条的目标 = %q，期望 %q", i+1, ms[i][1], slug)
 		}
 	}
 }
 
-// TestBlogLinkPreviewJSStripsFragment keeps the script and the regex in agreement: the island is
-// keyed by slug, so the fragment has to come off before the lookup.
+// TestBlogLinkPreviewJSStripsFragment keeps the script and the island in agreement: the island is
+// keyed by `slug#anchor`, so the lookup tries the exact key first and only then the bare slug.
 //
-// TestBlogLinkPreviewJSStripsFragment 让脚本与正则保持一致：数据岛按 slug 索引，
-// 因此查表之前必须去掉片段。
+// The old script stripped the fragment unconditionally, which was right when the island was keyed by
+// slug alone. It is now wrong in the other direction: stripping first would make every section card
+// fall back to the article card, and the precise preview would never appear.
+//
+// TestBlogLinkPreviewJSStripsFragment 让脚本与数据岛保持一致：数据岛按 `slug#anchor` 索引，
+// 因此查表先试精确键，之后才试裸 slug。
+//
+// 旧脚本无条件剥离片段，在数据岛只按 slug 索引时是对的。现在它错在另一个方向：
+// 先剥离会让每张小节卡都回退成文章卡，精确预览永远不会出现。
 func TestBlogLinkPreviewJSStripsFragment(t *testing.T) {
-	if !strings.Contains(blogLinkPreviewJS, `.split('#')[0]`) {
-		t.Fatal("悬停预览脚本没有剥离 URL 片段，带锚点的链接会查不到条目")
+	if !strings.Contains(blogLinkPreviewJS, "split('#')") {
+		t.Fatal("悬停预览脚本没有从 href 里分出片段，精确键无从查起")
+	}
+	if !strings.Contains(blogLinkPreviewJS, "data[t.bare]") {
+		t.Fatal("悬停预览脚本没有裸 slug 兜底，没有小节信息的链接会完全没有卡片")
 	}
 }
 

@@ -527,3 +527,171 @@ const blogThemeScript = `
   }
 })();
 `
+
+// blogPostEnhanceJS is the article page's own progressive enhancement: the closing citation card and
+// the wide comparison tables. Both are structural rewrites of server-rendered HTML, so they run once,
+// immediately, before the first paint of the body — a card that appears a frame late reads as a jump.
+//
+// Neither half is required for reading: without JavaScript the reference list stays a plain list and
+// a wide table keeps its own horizontal scroll. That is the whole point of doing it here rather than
+// in the renderer — the server output is already correct, this only makes it more comfortable.
+//
+// blogPostEnhanceJS 是文章页自己的渐进增强：文末引文卡与宽对比表。
+// 两半都是对服务端渲染结果的「结构改写」，因此只跑一次、立即执行、在正文首次绘制之前——
+// 一张晚一帧才出现的卡片，读起来就是一次跳动。
+//
+// 两半都不是阅读的必需品：没有 JavaScript 时参考列表仍是一个普通列表，宽表也仍有自己的横向滚动。
+// 这正是把它放在这里而不是渲染器里的理由——服务端输出本来就是对的，这里只负责让它更舒服。
+const blogPostEnhanceJS = `
+(function () {
+  var body = document.querySelector('.post-body');
+  if (!body) { return; }
+
+  // ── 1. 文末引文卡 ─────────────────────────────────────────────────────
+  // 找文本含「延伸串联与站内参考」的 h2，把它与紧随的列表包进一张学术引文卡。
+  // 条目超过 6 条时默认折叠，底部给一个 ≥44px 的展开按钮。
+  //
+  // The closing reference section is a citation block, not a body section: it gets its own paper
+  // tint, a hairline border and tighter leading, so the eye reads it as apparatus rather than prose.
+  (function () {
+    var heads = body.querySelectorAll('h2');
+    var head = null;
+    for (var i = 0; i < heads.length; i++) {
+      var txt = heads[i].textContent || '';
+      if (txt.indexOf('延伸串联与站内参考') >= 0) { head = heads[i]; break; }
+    }
+    if (!head) { return; }
+
+    var list = head.nextElementSibling;
+    while (list && list.nodeType === 1 && !/^(OL|UL)$/.test(list.tagName)) {
+      // 遇到另一个标题说明这一段没有列表，不硬包。
+      if (/^H[1-6]$/.test(list.tagName)) { list = null; break; }
+      list = list.nextElementSibling;
+    }
+
+    var card = document.createElement('section');
+    card.className = 'post-refs-card';
+    head.parentNode.insertBefore(card, head);
+    card.appendChild(head);
+    if (list) { card.appendChild(list); }
+
+    var items = list ? list.children : [];
+    if (items.length <= 6) { return; }
+
+    // 从站内搜索跳过来、或 hash 指向该区时，读者要的正是那几条，不折叠。
+    var open = false;
+    if (location.hash) {
+      var id = location.hash.slice(1);
+      try { id = decodeURIComponent(id); } catch (e) {}
+      var target = document.getElementById(id);
+      if (target && card.contains(target)) { open = true; }
+    }
+    if (!open && /[?&](q|from=search)/.test(location.search)) { open = true; }
+    if (!open && document.referrer && document.referrer.indexOf('/blog/search') >= 0) { open = true; }
+    if (open) { return; }
+
+    card.classList.add('is-folded');
+    var more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'refs-more';
+    more.setAttribute('aria-expanded', 'false');
+    more.textContent = '展开全部 ' + items.length + ' 条站内串联参考';
+    card.appendChild(more);
+    more.addEventListener('click', function () {
+      var on = !card.classList.contains('is-folded');
+      card.classList.toggle('is-folded', on);
+      more.setAttribute('aria-expanded', on ? 'false' : 'true');
+      more.textContent = on
+        ? '展开全部 ' + items.length + ' 条站内串联参考'
+        : '收起站内串联参考';
+    });
+  })();
+
+  // ── 2. 宽对比表 ────────────────────────────────────────────────────────
+  // 每张表包进 .table-wrap-outer > .table-wrap，由外层承载横滚与阴影提示。
+  // 表格本身恢复 display:table，列宽才不会被「块级表格」压扁。
+  //
+  // Each table gets a scroll shell. The table keeps its native layout; the shell owns the horizontal
+  // scroll, the edge shadows that say "there are more columns", and the fullscreen control.
+  (function () {
+    var tables = body.querySelectorAll('table');
+    if (!tables.length) { return; }
+
+    var layer = null;
+    function closeFull() {
+      if (!layer) { return; }
+      layer.hidden = true;
+      document.documentElement.classList.remove('table-full-open');
+      document.body.style.overflow = '';
+    }
+    function openFull(src) {
+      if (!layer) {
+        layer = document.createElement('div');
+        layer.className = 'table-full-layer';
+        layer.id = 'fns-table-full';
+        layer.hidden = true;
+        layer.innerHTML = '<div class="table-full-panel" role="dialog" aria-modal="true" aria-label="宽表对照">' +
+          '<div class="table-full-head"><span class="table-full-title">对比表 · 全屏对照</span>' +
+          '<button type="button" class="table-full-close" aria-label="关闭全屏对照">✕</button></div>' +
+          '<div class="table-full-body"></div></div>';
+        document.body.appendChild(layer);
+        layer.addEventListener('click', function (ev) {
+          if (ev.target === layer) { closeFull(); }
+        });
+        layer.querySelector('.table-full-close').addEventListener('click', closeFull);
+        document.addEventListener('keydown', function (ev) {
+          if (ev.key === 'Escape') { closeFull(); }
+        });
+      }
+      var holder = layer.querySelector('.table-full-body');
+      holder.innerHTML = '';
+      var clone = src.cloneNode(true);
+      clone.removeAttribute('style');
+      holder.appendChild(clone);
+      layer.hidden = false;
+      document.documentElement.classList.add('table-full-open');
+      document.body.style.overflow = 'hidden';
+      layer.querySelector('.table-full-close').focus();
+    }
+
+    Array.prototype.forEach.call(tables, function (table) {
+      var parent = table.parentNode;
+      if (parent && parent.classList && parent.classList.contains('table-wrap')) { return; }
+
+      var outer = document.createElement('div');
+      outer.className = 'table-wrap-outer';
+      var wrap = document.createElement('div');
+      wrap.className = 'table-wrap';
+      parent.insertBefore(outer, table);
+      outer.appendChild(wrap);
+      wrap.appendChild(table);
+
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'table-full';
+      btn.setAttribute('aria-label', '全屏展开这张对比表');
+      btn.textContent = '⤢ 全屏展开';
+      btn.hidden = true;
+      btn.addEventListener('click', function () { openFull(table); });
+      outer.appendChild(btn);
+
+      // 阴影只在真的有东西可滚的那一侧出现，用伪元素画，不占布局。
+      // A shadow appears only on a side that actually has more to scroll.
+      function sync() {
+        var max = wrap.scrollWidth - wrap.clientWidth;
+        outer.classList.toggle('can-scroll-l', wrap.scrollLeft > 2);
+        outer.classList.toggle('can-scroll-r', max > 2 && wrap.scrollLeft < max - 2);
+        btn.hidden = !(max > 8);
+      }
+      wrap.addEventListener('scroll', sync, { passive: true });
+      if (window.ResizeObserver) {
+        try { new ResizeObserver(sync).observe(wrap); } catch (e) {}
+      }
+      window.addEventListener('resize', sync, { passive: true });
+      // 图片落地会改变列宽，量两次：一次立即，一次在 load 之后。
+      sync();
+      window.addEventListener('load', sync);
+    });
+  })();
+})();
+`

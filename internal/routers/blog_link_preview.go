@@ -19,19 +19,27 @@ import (
 // 页面本身已经链接到其它文章；悬停其中一条应当说明它背后是什么。数据在这里、在渲染时收集，
 // 并以 JSON 岛写入文档——为什么不在悬停时获取，见 service.GetLinkPreviews。
 
-// blogLinkHrefRegex pulls the slug out of an internal article link in the rendered body.
+// blogLinkHrefRegex pulls the target out of an internal article link in the rendered body.
 //
 // It matches the href this service itself emits (`/blog/<uid>.<sid>-<hmac>`), so there is no
-// guessing about link shapes written by hand. A deep link carries a fragment after the slug
-// (`/blog/<slug>#b-step-1`), and it must still resolve to a card: the anchor says where inside
-// the article the reader lands, not which article it is.
+// guessing about link shapes written by hand. The fragment is part of the captured target on
+// purpose: `/blog/<slug>#小节` and `/blog/<slug>` are two different previews — one describes the
+// section the reader lands in, the other only the article — and dropping the fragment here would
+// make the precise one impossible to build without another pass over the body.
 //
-// blogLinkHrefRegex 从已渲染正文里的内部文章链接中取出 slug。
+// The slug parser (service.shareIDFromSlug) strips the fragment before parsing, so a captured
+// `slug#anchor` still resolves to the right share.
+//
+// blogLinkHrefRegex 从已渲染正文里的内部文章链接中取出目标。
 //
 // 它匹配的是本服务自己输出的 href 形态（`/blog/<uid>.<sid>-<hmac>`），因此不需要猜测手写的
-// 链接形态。深链接会在 slug 之后带一个片段（`/blog/<slug>#b-step-1`），它仍然必须能解析出
-// 预览卡片：锚点说明的是读者落到文章里的哪个位置，而不是这是哪一篇文章。
-var blogLinkHrefRegex = regexp.MustCompile(`href="/blog/(\d+\.\d+-[0-9a-fA-F]{4,})(?:#[^"]*)?"`)
+// 链接形态。片段刻意包含在被捕获的目标里：`/blog/<slug>#小节` 与 `/blog/<slug>` 是两种不同的
+// 预览——一个描述读者落到的小节，另一个只描述文章——在这里丢掉片段，
+// 就等于让精确的那种必须再扫一遍正文才能建出来。
+//
+// slug 解析器（service.shareIDFromSlug）在解析前会剥掉片段，因此捕获到的 `slug#anchor`
+// 仍然解析到正确的分享。
+var blogLinkHrefRegex = regexp.MustCompile(`href="/blog/(\d+\.\d+-[0-9a-fA-F]{4,}(?:#[^"]*)?)"`)
 
 // blogPreviewMaxLinks bounds how many link targets a single page will resolve.
 //
@@ -47,54 +55,175 @@ const blogPreviewMaxLinks = 40
 
 // linkPreviewJSONFrom serialises an already-resolved preview map into the page's JSON island.
 //
-// The article page now builds previews from the same index load that produces its graphs, so
-// this function only encodes. Every failure path returns an empty island rather than an error: a
-// hover card is a convenience, and it must never be able to break the article it decorates.
+// An empty map still produces `{}` rather than an empty island. The template only emits the
+// script when the island is non-empty, and the script is no longer only about hover cards: it also
+// carries the cross-article trail capsule and the mobile bottom sheet, both of which must work on
+// an article that happens to link nowhere. Emitting `{}` is what keeps that behaviour without
+// touching the template, which belongs to another workstream.
+//
+// Every failure path returns an empty island rather than an error: a hover card is a convenience,
+// and it must never be able to break the article it decorates.
 //
 // linkPreviewJSONFrom 把已解析的预览映射序列化为页面的 JSON 岛。
 //
-// 文章页现在用构建图谱的同一次索引加载来生成预览，因此这个函数只负责编码。所有失败路径都返回
-// 空岛而不是错误：悬停卡片是一种便利，它绝不能破坏它所装饰的文章。
+// 空映射仍然产出 `{}` 而不是空岛。模板只在岛非空时才输出脚本，而脚本已经不只是悬停卡片：
+// 它还承载跨篇回溯胶囊与手机端底部预览卡，两者在一篇恰好没有外链的文章上也必须工作。
+// 输出 `{}` 就是不动模板（那是另一条工作线的文件）而保住这个行为的办法。
+//
+// 所有失败路径都返回空岛而不是错误：悬停卡片是一种便利，它绝不能破坏它所装饰的文章。
 func linkPreviewJSONFrom(previews map[string]*dto.BlogPreviewDTO) template.JS {
 	if len(previews) == 0 {
-		return template.JS("")
+		// json.Marshal escapes <, > and & by default, so the payload cannot close the surrounding
+		// <script> element. That is the reason no manual escaping appears here.
+		//
+		// json.Marshal 默认转义 <、> 与 &，因此该载荷无法闭合外层的 <script> 元素。
+		// 这就是这里没有手写转义的原因。
+		return template.JS("{}")
 	}
-
-	// json.Marshal escapes <, > and & by default, so the payload cannot close the surrounding
-	// <script> element. That is the reason no manual escaping appears here.
-	//
-	// json.Marshal 默认转义 <、> 与 &，因此该载荷无法闭合外层的 <script> 元素。
-	// 这就是这里没有手写转义的原因。
 	payload, err := json.Marshal(previews)
 	if err != nil {
-		return template.JS("")
+		return template.JS("{}")
 	}
 	return template.JS(payload)
 }
 
-// blogLinkPreviewJS renders the hover card.
+// blogLinkPreviewJS renders the hover card, the mobile section sheet and the back-trail capsule.
 //
-// Desktop only, and it follows the same rules as the graph layer: no JavaScript means the links
-// still work (they are ordinary anchors), and reduced motion means the card appears without a
-// transition. No backticks appear below because this is a Go raw string.
+// Behaviour, in one place because the three pieces share the same island and the same link scan:
 //
-// blogLinkPreviewJS 渲染悬停卡片。
+//   - Desktop (≥861px): hovering an internal link shows a card with the target's column, its title
+//     plus `› #小节` when the link is a deep link, and that section's own opening lines.
+//   - Mobile (≤860px, or any coarse pointer): the first tap on an in-body internal link is
+//     intercepted and opens a bottom sheet with the same information plus a 44px 「前往该小节 →」
+//     button. A second tap on the same link, or the button, navigates. The sheet closes on the
+//     scrim, on 「关闭」, or on Escape — it never traps the reader.
+//   - Both: following an internal link pushes {fromUrl, fromTitle, scrollY, ts} onto a five-deep
+//     sessionStorage stack, and the target page shows a translucent 「↩ 来自《原文章》· 返回原处」
+//     capsule. Following it pops the entry, records the scroll offset, and the source page restores
+//     that offset on load.
 //
-// 仅桌面端，且遵循与图谱浮层相同的规则：没有 JavaScript 时链接照常工作（它们本来就是普通锚点），
-// 减少动效时卡片直接出现、没有过渡。下面没有反引号，因为这是 Go 原始字符串。
+// No backticks appear below because this is a Go raw string. No JavaScript means the links still
+// work (they are ordinary anchors) and reduced motion means everything appears without a
+// transition.
+//
+// blogLinkPreviewJS 渲染悬停卡片、手机端小节预览卡与跨篇回溯胶囊。
+//
+// 行为写在一处，因为三块共用同一个数据岛与同一次链接扫描：
+//
+//   - 桌面端（≥861px）：悬停站内链接显示卡片，含目标栏目、标题（深链接时加 `› #小节`）
+//     以及该小节自己的开头几行。
+//   - 手机端（≤860px 或任意粗指针）：首次轻点正文内站内链接会被拦截，弹出底部预览卡，
+//     信息相同，另有 44px 高的「前往该小节 →」。再次点击同一条链接或按该按钮才跳转。
+//     点遮罩、「关闭」或按 Esc 收起——它绝不困住读者。
+//   - 双端：通过站内链接跳转时把 {fromUrl, fromTitle, scrollY, ts} 压入五层深的 sessionStorage 栈，
+//     目标页浮现半透明胶囊「↩ 来自《原文章》· 返回原处」。点击它会弹出栈顶、记下滚动位置，
+//     源文章加载时再恢复那个位置。
+//
+// 下面没有反引号，因为这是 Go 原始字符串。没有 JavaScript 时链接照常工作（它们本来就是普通锚点），
+// 减少动效时所有东西直接出现、没有过渡。
 const blogLinkPreviewJS string = `(function(){
   'use strict';
 
   var island = document.getElementById('link-previews');
-  if (!island) { return; }
-
-  var data;
-  try { data = JSON.parse(island.textContent || '{}'); } catch (e) { return; }
-  if (!data || typeof data !== 'object') { return; }
+  var data = {};
+  if (island) {
+    try { data = JSON.parse(island.textContent || '{}') || {}; } catch (e) { data = {}; }
+  }
+  if (!data || typeof data !== 'object') { data = {}; }
 
   var DESKTOP = window.matchMedia('(min-width: 861px)');
+  var COARSE = window.matchMedia('(hover: none)');
   var STILL = window.matchMedia('(prefers-reduced-motion: reduce)');
 
+  var TRAIL_KEY = 'fns_link_trail_v1';
+  var RESTORE_KEY = 'fns_restore_scroll_v1';
+  var TRAIL_TTL = 30 * 60 * 1000;
+  var TRAIL_MAX = 5;
+
+  // ── styles ───────────────────────────────────────────────────────────
+  // Injected from here rather than added to blog_theme.go: the theme is another workstream's
+  // file, and these rules are only meaningful together with this script.
+  //
+  // 样式从这里注入而不是加进 blog_theme.go：主题属于另一条工作线，
+  // 而这些规则只有和本脚本在一起才有意义。
+  function injectStyle() {
+    if (document.getElementById('fns-lpreview-enh')) { return; }
+    var css = [
+      '.lpreview-sec{font-size:.625rem;letter-spacing:.09em;color:var(--muted-foreground);margin-bottom:.15rem}',
+      '.lpreview-head{margin-top:.2rem;font-size:.75rem;font-weight:600;color:var(--foreground);line-height:1.4}',
+      '.lpreview-ex{display:block;margin-top:.35rem;font-size:.75rem;line-height:1.6;color:var(--muted-foreground);',
+      'display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}',
+      '.lpreview.lpsheet{position:fixed;left:0;right:0;bottom:0;top:auto;width:auto;max-width:none;z-index:80;',
+      'pointer-events:auto;padding:.9rem 1rem calc(.9rem + env(safe-area-inset-bottom));',
+      'border:1px solid var(--border);border-bottom:0;border-radius:1rem 1rem 0 0;background:var(--card);',
+      'box-shadow:0 -16px 44px -14px #00000059;transform:translateY(102%);opacity:1;',
+      'transition:transform .24s cubic-bezier(.22,1,.36,1)}',
+      '.lpreview.lpsheet.is-in{transform:translateY(0)}',
+      '.lpreview.lpsheet[hidden]{display:none}',
+      '.lpsheet-scrim{position:fixed;left:0;right:0;top:0;bottom:0;z-index:79;background:#0000003d;',
+      'opacity:0;transition:opacity .2s ease}',
+      '.lpsheet-scrim.is-in{opacity:1}',
+      '.lpsheet-scrim[hidden]{display:none}',
+      '.lpsheet-acts{display:flex;gap:.5rem;margin-top:.85rem}',
+      '.lpsheet-btn{flex:1 1 auto;display:inline-flex;align-items:center;justify-content:center;',
+      'min-height:44px;padding:.55rem .9rem;border-radius:.6rem;border:1px solid var(--border);',
+      'background:var(--accent);color:var(--foreground);font:inherit;font-size:.8125rem;font-weight:600;',
+      'text-decoration:none;cursor:pointer}',
+      '.lpsheet-go{background:var(--primary);color:var(--primary-foreground);border-color:transparent}',
+      '.lptrail{position:fixed;left:50%;transform:translateX(-50%);',
+      'bottom:calc(1rem + env(safe-area-inset-bottom));z-index:78;display:flex;align-items:center;',
+      'padding:.2rem .2rem .2rem .8rem;border:1px solid var(--border);border-radius:999px;',
+      'background:var(--card);box-shadow:0 10px 30px -10px #00000040;opacity:.95;max-width:92vw}',
+      '.lptrail[hidden]{display:none}',
+      '.lptrail-go{display:inline-flex;align-items:center;min-height:44px;padding:0 .4rem;',
+      'font-size:.75rem;color:var(--foreground);text-decoration:none;white-space:nowrap;',
+      'overflow:hidden;text-overflow:ellipsis}',
+      '.lptrail-x{display:inline-flex;align-items:center;justify-content:center;min-width:44px;',
+      'min-height:44px;border:0;background:transparent;color:var(--muted-foreground);',
+      'font-size:1rem;line-height:1;cursor:pointer;border-radius:999px}',
+      '@media (max-width:860px){.lpreview.lpsheet{display:block}}',
+      '@media (prefers-reduced-motion:reduce){.lpreview.lpsheet,.lpsheet-scrim{transition:none}}',
+      '@media print{.lpsheet,.lpsheet-scrim,.lptrail{display:none!important}}'
+    ].join('');
+    var el = document.createElement('style');
+    el.id = 'fns-lpreview-enh';
+    el.appendChild(document.createTextNode(css));
+    (document.head || document.documentElement).appendChild(el);
+  }
+
+  // ── target parsing ───────────────────────────────────────────────────
+  function targetOf(a) {
+    var href = a.getAttribute('href') || '';
+    if (href.indexOf('/blog/') !== 0) { return null; }
+    var rest = href.slice('/blog/'.length);
+    var bare = rest.split('#')[0];
+    if (!bare) { return null; }
+    var at = rest.indexOf('#');
+    var hash = at >= 0 ? rest.slice(at + 1) : '';
+    var decoded = hash;
+    if (hash) { try { decoded = decodeURIComponent(hash); } catch (e) { decoded = hash; } }
+    return { bare: bare, hash: hash, decoded: decoded };
+  }
+
+  function lookup(t) {
+    if (!t) { return null; }
+    if (t.decoded) {
+      var exact = data[t.bare + '#' + t.decoded];
+      if (!exact && t.hash && t.hash !== t.decoded) { exact = data[t.bare + '#' + t.hash]; }
+      if (exact) { return exact; }
+    }
+    return data[t.bare] || null;
+  }
+
+  function labelFor(item, t) {
+    var title = (item && item.title) || '';
+    if (!title) { return ''; }
+    if (item && item.heading) { return title + ' › #' + item.heading; }
+    if (t && t.decoded) { return title + ' › #' + t.decoded; }
+    return title;
+  }
+
+  // ── desktop card ─────────────────────────────────────────────────────
   var card = null, hideTimer = null, showTimer = null, current = null;
 
   function build() {
@@ -103,9 +232,32 @@ const blogLinkPreviewJS string = `(function(){
     card.setAttribute('role', 'tooltip');
     card.hidden = true;
     card.innerHTML =
+      '<div class="lpreview-sec"></div>' +
       '<div class="lpreview-title"></div>' +
+      '<div class="lpreview-ex"></div>' +
       '<div class="lpreview-path"></div>';
     document.body.appendChild(card);
+  }
+
+  function fill(el, item, t) {
+    var sec = (item && item.section) || '';
+    var secEl = el.querySelector('.lpreview-sec');
+    secEl.textContent = sec;
+    secEl.hidden = !sec;
+
+    var title = labelFor(item, t);
+    el.querySelector('.lpreview-title').textContent = title;
+
+    var ex = (item && item.excerpt) || '';
+    var exEl = el.querySelector('.lpreview-ex');
+    exEl.textContent = ex;
+    exEl.hidden = !ex;
+
+    var meta = (item && item.path) || '';
+    if (!ex && item && item.vault) { meta = item.vault + (meta ? ' · ' + meta : ''); }
+    var metaEl = el.querySelector('.lpreview-path');
+    metaEl.textContent = ex ? '' : meta;
+    metaEl.hidden = !!ex;
   }
 
   function position(anchor) {
@@ -134,17 +286,13 @@ const blogLinkPreviewJS string = `(function(){
     card.style.left = Math.round(left + window.scrollX) + 'px';
   }
 
-  function show(anchor, item) {
-    if (!DESKTOP.matches) { return; }
+  function show(anchor, item, t) {
+    if (!DESKTOP.matches || COARSE.matches) { return; }
     if (!card) { build(); }
     if (showTimer) { clearTimeout(showTimer); }
     if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
 
-    card.querySelector('.lpreview-title').textContent = item.title || '';
-    var meta = item.path || '';
-    if (item.vault) { meta = item.vault + (meta ? ' · ' + meta : ''); }
-    card.querySelector('.lpreview-path').textContent = meta;
-
+    fill(card, item, t);
     current = anchor;
     // A short delay keeps a card from flashing as the pointer crosses a paragraph of links.
     // 短暂延迟避免指针扫过一整段链接时卡片不断闪出。
@@ -177,18 +325,14 @@ const blogLinkPreviewJS string = `(function(){
   document.addEventListener('mouseover', function(e) {
     var a = e.target && e.target.closest ? e.target.closest('a[href^="/blog/"]') : null;
     if (!a) { return; }
-    var href = a.getAttribute('href') || '';
-    // Strip the fragment: "#b-step-1" says where inside the article to land, while the preview
-    // data is keyed by article slug alone.
-    // 去掉片段："#b-step-1" 说明落到文章里的哪个位置，而预览数据只按文章 slug 索引。
-    var slug = href.slice('/blog/'.length).split('#')[0];
-    var item = data[slug];
+    var t = targetOf(a);
     // A link with no entry is not a failure: it points at an unpublished or unknown note, and
     // the correct behaviour is to show nothing at all.
     //
     // 没有条目的链接不是失败：它指向未发布或未知的笔记，正确行为是什么都不显示。
+    var item = lookup(t);
     if (!item) { return; }
-    show(a, item);
+    show(a, item, t);
   });
 
   document.addEventListener('mouseout', function(e) {
@@ -204,4 +348,205 @@ const blogLinkPreviewJS string = `(function(){
   if (DESKTOP.addEventListener) {
     DESKTOP.addEventListener('change', function(e) { if (!e.matches) { hide(true); } });
   }
+
+  // ── mobile sheet ─────────────────────────────────────────────────────
+  var sheet = null, scrim = null, sheetAnchor = null;
+
+  function buildSheet() {
+    if (sheet) { return; }
+    scrim = document.createElement('div');
+    scrim.className = 'lpsheet-scrim';
+    scrim.hidden = true;
+    scrim.addEventListener('click', function() { closeSheet(); });
+    document.body.appendChild(scrim);
+
+    sheet = document.createElement('div');
+    sheet.className = 'lpreview lpsheet';
+    sheet.setAttribute('role', 'dialog');
+    sheet.setAttribute('aria-modal', 'true');
+    sheet.hidden = true;
+    sheet.innerHTML =
+      '<div class="lpreview-sec"></div>' +
+      '<div class="lpreview-title"></div>' +
+      '<div class="lpreview-ex"></div>' +
+      '<div class="lpsheet-acts">' +
+        '<a class="lpsheet-btn lpsheet-go" href="#"></a>' +
+        '<button type="button" class="lpsheet-btn lpsheet-close">关闭</button>' +
+      '</div>';
+    document.body.appendChild(sheet);
+
+    sheet.querySelector('.lpsheet-close').addEventListener('click', function() { closeSheet(); });
+    sheet.querySelector('.lpsheet-go').addEventListener('click', function(ev) {
+      ev.preventDefault();
+      var a = sheetAnchor;
+      closeSheet();
+      if (a) { navigate(a); }
+    });
+  }
+
+  function openSheet(a, item, t) {
+    buildSheet();
+    sheetAnchor = a;
+    fill(sheet, item, t);
+    var go = sheet.querySelector('.lpsheet-go');
+    go.textContent = t && t.decoded ? '前往该小节 →' : '前往这篇文章 →';
+    go.setAttribute('href', a.getAttribute('href') || '#');
+    scrim.hidden = false;
+    sheet.hidden = false;
+    void sheet.offsetWidth;
+    scrim.classList.add('is-in');
+    sheet.classList.add('is-in');
+  }
+
+  function closeSheet() {
+    if (!sheet || sheet.hidden) { return; }
+    sheet.classList.remove('is-in');
+    scrim.classList.remove('is-in');
+    sheetAnchor = null;
+    var done = function() { sheet.hidden = true; scrim.hidden = true; };
+    if (STILL.matches) { done(); return; }
+    setTimeout(done, 240);
+  }
+
+  document.addEventListener('keydown', function(ev) {
+    if (ev.key === 'Escape' || ev.keyCode === 27) { closeSheet(); }
+  });
+
+  // ── trail ────────────────────────────────────────────────────────────
+  function here() {
+    return location.pathname + location.search + location.hash;
+  }
+
+  function readTrail() {
+    var list;
+    try { list = JSON.parse(sessionStorage.getItem(TRAIL_KEY) || '[]'); } catch (e) { return []; }
+    if (!list || typeof list.length !== 'number') { return []; }
+    var now = Date.now(), out = [];
+    for (var i = 0; i < list.length; i++) {
+      var it = list[i];
+      if (it && it.fromUrl && it.ts && now - it.ts < TRAIL_TTL) { out.push(it); }
+    }
+    return out;
+  }
+
+  function writeTrail(list) {
+    try { sessionStorage.setItem(TRAIL_KEY, JSON.stringify(list.slice(-TRAIL_MAX))); } catch (e) {}
+  }
+
+  function remember() {
+    var list = readTrail();
+    list.push({
+      fromUrl: here(),
+      fromTitle: document.title,
+      scrollY: Math.round(window.scrollY || 0),
+      ts: Date.now()
+    });
+    writeTrail(list);
+  }
+
+  function navigate(a) {
+    remember();
+    window.location.href = a.href;
+  }
+
+  function trailTitle(raw) {
+    var s = String(raw || '');
+    var cut = s.indexOf(' · ');
+    if (cut > 0) { s = s.slice(0, cut); }
+    return s || '上一页';
+  }
+
+  function showTrail() {
+    var list = readTrail();
+    if (!list.length) { return; }
+    var top = list[list.length - 1];
+    if (!top || top.fromUrl === here()) { return; }
+
+    var bar = document.createElement('div');
+    bar.className = 'lptrail';
+    bar.setAttribute('role', 'status');
+
+    var go = document.createElement('a');
+    go.className = 'lptrail-go';
+    go.setAttribute('href', top.fromUrl);
+    go.textContent = '↩ 来自《' + trailTitle(top.fromTitle) + '》· 返回原处';
+    go.addEventListener('click', function(ev) {
+      ev.preventDefault();
+      var cur = readTrail();
+      var last = cur.length ? cur[cur.length - 1] : null;
+      if (!last) { return; }
+      cur.pop();
+      writeTrail(cur);
+      try {
+        sessionStorage.setItem(RESTORE_KEY, JSON.stringify({
+          url: last.fromUrl, scrollY: last.scrollY || 0, ts: Date.now()
+        }));
+      } catch (e) {}
+      window.location.href = last.fromUrl;
+    });
+
+    var x = document.createElement('button');
+    x.type = 'button';
+    x.className = 'lptrail-x';
+    x.setAttribute('aria-label', '关闭返回提示');
+    x.textContent = '×';
+    x.addEventListener('click', function() {
+      var cur = readTrail();
+      cur.pop();
+      writeTrail(cur);
+      if (bar.parentNode) { bar.parentNode.removeChild(bar); }
+    });
+
+    bar.appendChild(go);
+    bar.appendChild(x);
+    document.body.appendChild(bar);
+  }
+
+  function restoreScroll() {
+    var raw;
+    try { raw = sessionStorage.getItem(RESTORE_KEY); } catch (e) { return; }
+    if (!raw) { return; }
+    var rec;
+    try { rec = JSON.parse(raw); } catch (e) { return; }
+    if (!rec || !rec.url || rec.url !== here()) { return; }
+    try { sessionStorage.removeItem(RESTORE_KEY); } catch (e) {}
+    try { if ('scrollRestoration' in history) { history.scrollRestoration = 'manual'; } } catch (e) {}
+    var y = Math.max(0, rec.scrollY || 0);
+    var jump = function() { window.scrollTo(0, y); };
+    if (document.readyState === 'complete') { jump(); }
+    else { window.addEventListener('load', jump); }
+    setTimeout(jump, 120);
+  }
+
+  // ── click routing ────────────────────────────────────────────────────
+  document.addEventListener('click', function(ev) {
+    if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) { return; }
+    var a = ev.target && ev.target.closest ? ev.target.closest('a[href^="/blog/"]') : null;
+    if (!a) { return; }
+    if (a.target && a.target !== '' && a.target !== '_self') { return; }
+    // Only the article body is intercepted. The sidebar, the top bar and the pager are navigation
+    // furniture: a reader tapping 「全部笔记」 wants to go there, not to preview it.
+    //
+    // 只拦截正文。侧栏、顶栏与分页器是导航家具：读者点「全部笔记」就是想去那里，不是想预览它。
+    if (!a.closest('.post-body')) { return; }
+    var t = targetOf(a);
+    if (!t) { return; }
+    var item = lookup(t);
+    var touch = !DESKTOP.matches || COARSE.matches;
+    if (!touch) {
+      // Desktop navigates on the first click; the trail is recorded so the target page can offer
+      // the way back.
+      //
+      // 桌面端第一次点击就跳转；记录回溯栈，使目标页能提供回来的路。
+      remember();
+      return;
+    }
+    if (sheetAnchor === a) { navigate(a); return; }
+    ev.preventDefault();
+    openSheet(a, item, t);
+  }, false);
+
+  injectStyle();
+  restoreScroll();
+  showTrail();
 })();`

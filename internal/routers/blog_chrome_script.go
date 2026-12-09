@@ -26,7 +26,14 @@ const blogDockAwayJS = `
     function hide(on) {
       if (on === away) { return; }
       away = on;
-      dock.classList.toggle('is-away', on);
+      // 隐藏态写在 body 上，而不是胶囊自己身上。
+      // 理由：胶囊只是那条栏里的一个盒子，而「读者正在往下读」是一个页面级事实——
+      // 进度环、图谱钮、问答钮吃的是同一个事实，挂在 body 上才能让它们读到同一份状态。
+      //
+      // The hidden state lives on body rather than on the capsule: the capsule is one box in the
+      // row, while "the reader is scrolling down" is a page-level fact that the progress ring and
+      // the two corner buttons also act on.
+      document.body.classList.toggle('dock-hidden', on);
       // Every floating control in the bottom corner(s) goes with the row. The graph and question
       // keys sit over the same lines; one leaving while the other stays reads as a stuck control.
       // The progress ring is driven by the same signal — see blogReadProgJS.
@@ -51,19 +58,48 @@ const blogDockAwayJS = `
       }
       try { document.dispatchEvent(new CustomEvent('fns:dock-away', { detail: { away: on } })); } catch (e) {}
     }
+    var ticking = false;
     function onScroll() {
-      // iOS 的橡皮筋会把 scrollY 拉成负数：按 0 处理，否则顶部附近会被当成「在上滚」。
-      // iOS rubber-banding makes scrollY negative; clamp it or the top of the page reads as
-      // "scrolling up".
-      var y = Math.max(0, window.scrollY || window.pageYOffset || 0);
-      if (dock.classList.contains('is-open') || y < 80) {
-        hide(false);              // 抽屉打开、或靠近顶部：一定出现
-      } else if (y > lastY + 6 && y > 160) {
-        hide(true);               // 明确在下滚，且已离开首屏
-      } else if (y < lastY - 6) {
-        hide(false);              // 明确在上滚
-      }
-      lastY = y;
+      // rAF 节流：滚动事件每帧可能来好几次，而这里要读三个值（scrollY、innerHeight、
+      // scrollHeight）。不节流的话，这些读取会把一次滚动拆成多次强制布局。
+      //
+      // rAF-throttled: a scroll burst can fire several times per frame, and this reads three values
+      // (scrollY, innerHeight, scrollHeight). Unthrottled, those reads force layout more than once
+      // per frame for a decision that only changes at most once.
+      if (ticking) { return; }
+      ticking = true;
+      window.requestAnimationFrame(function () {
+        ticking = false;
+        // iOS 的橡皮筋会把 scrollY 拉成负数：按 0 处理，否则顶部附近会被当成「在上滚」。
+        // iOS rubber-banding makes scrollY negative; clamp it or the top of the page reads as
+        // "scrolling up".
+        var y = Math.max(0, window.scrollY || window.pageYOffset || 0);
+        var vh = window.innerHeight || 0;
+        var doc = document.documentElement;
+        var room = (doc.scrollHeight || 0) - y - vh;
+        var narrow = !window.matchMedia || window.matchMedia('(max-width:860px)').matches;
+        var drawer = document.body.classList.contains('drawer-nav') ||
+                     document.body.classList.contains('drawer-toc');
+        if (drawer || dock.classList.contains('is-open')) {
+          hide(false);              // 抽屉打开：一定出现
+        } else if (!narrow) {
+          // 桌面：胶囊本身不显示，但两个角落浮钮吃同一个信号，阈值保持原样。
+          // Desktop: the capsule is hidden by CSS, but the two corner buttons follow the same
+          // signal, so their thresholds stay as they were.
+          if (y < 80) { hide(false); }
+          else if (y > lastY + 6 && y > 160) { hide(true); }
+          else if (y < lastY - 6) { hide(false); }
+        } else if (y < 120) {
+          hide(false);              // 还在首屏：一定出现
+        } else if (room < 80) {
+          hide(false);              // 到底了：正文已经读完，该把入口还给他
+        } else if (y > lastY + 12) {
+          hide(true);               // 明确在下滚
+        } else if (y < lastY - 8) {
+          hide(false);              // 向上轻滑
+        }
+        lastY = y;
+      });
     }
     // passive 是硬要求：这个监听从不阻止默认行为，但浏览器不知道；
     // 非 passive 的滚动监听会让移动端滚动卡顿（Chrome 会警告 non-passive listener）。

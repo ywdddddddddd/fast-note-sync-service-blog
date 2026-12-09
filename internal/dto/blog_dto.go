@@ -38,6 +38,29 @@ type BlogEntryDTO struct {
 	// 而一篇笔记一旦有了真封面，占位块就不再渲染。
 	Initial    string `json:"initial,omitempty"`
 	InitialHue int    `json:"initialHue,omitempty"`
+
+	// Pinned / PinWeight / HasOrder / Order are the author's own layout controls, read from the
+	// note's frontmatter. They are carried on the entry rather than applied and forgotten so the
+	// template can draw a pin badge, and so a caller that re-sorts (the list pages do) still has
+	// the values that decided the order.
+	//
+	// Pinned is true when the note asked to be at the top; PinWeight is that request as a number
+	// (pinned: true ⇒ 1, pinned: 10 ⇒ 10, unset ⇒ 0), which is what makes "pin harder" expressible
+	// without a second key. HasOrder is true only when the note declared `order:`, and Order is its
+	// value — 0 is a legitimate order, so a zero cannot be used to mean "absent".
+	//
+	// Pinned / PinWeight / HasOrder / Order 是作者自己的排版控制，从笔记 frontmatter 读出。
+	// 它们留在条目上而不是「排完就丢」，模板才能画置顶标记；而会重新排序的调用方（列表页）
+	// 也仍然拿得到当初决定顺序的那几个值。
+	//
+	// Pinned 表示笔记要求排在最前；PinWeight 是这条要求的数值形式
+	// （pinned: true ⇒ 1，pinned: 10 ⇒ 10，未设 ⇒ 0），有了它就不必再加第二个键来表达「钉得更硬」。
+	// HasOrder 只在笔记声明了 `order:` 时为真，Order 是它的值——0 是合法的排序号，
+	// 因此不能用 0 表示「没有声明」。
+	Pinned    bool `json:"pinned,omitempty"`
+	PinWeight int  `json:"pinWeight,omitempty"`
+	HasOrder  bool `json:"hasOrder,omitempty"`
+	Order     int  `json:"order,omitempty"`
 }
 
 // BlogCoverDTO is one article's cover plus the crop the author chose.
@@ -92,6 +115,15 @@ type BlogNavNode struct {
 	// Depth 在顶层文件夹为 1。模板用它决定哪些文件夹默认展开：
 	// 全部展开会让读者滚过一屏文字才能到达某个栏目；全不展开则每篇文章都要两次点击。
 	Depth int `json:"depth,omitempty"`
+
+	// HasOrder / Order mirror the author's `order:` on a note, and on a folder they are the
+	// smallest explicit order found below it. They are carried so a template can show the sequence
+	// number the author chose instead of re-deriving it from the name.
+	//
+	// HasOrder / Order 对应作者写在笔记上的 `order:`；在文件夹上则是其下最小的显式排序号。
+	// 带上它们，模板就能显示作者选定的序号，而不必再从名字里重新推导。
+	HasOrder bool `json:"hasOrder,omitempty"`
+	Order    int  `json:"order,omitempty"`
 }
 
 // BlogDayDTO one day of the activity heat map.
@@ -144,6 +176,17 @@ type BlogNavDTO struct {
 	Tree  []BlogNavNode    `json:"tree"`
 	Total int              `json:"total"`
 	Pages []BlogNavPageDTO `json:"pages"`
+	// Sections is the top level of Tree, normalized and ordered by note count. It rides along
+	// because every caller that renders the top bar needs it, and deriving it from Tree is the
+	// only way the dropdown and the tree can be guaranteed to describe the same taxonomy. A
+	// caller that built its own list from a different source eventually offers a folder the tree
+	// does not contain — which is how /blog/graph ended up with a dropdown missing 关于 and 友链.
+	//
+	// Sections 是 Tree 的顶层，已归一化并按笔记数排序。它随导航一起返回，因为每个渲染顶栏的
+	// 调用方都需要它，而由 Tree 推导是「下拉与目录树必然描述同一套分类」的唯一保证。
+	// 从另一个来源自建清单的调用方，早晚会给出一个树里并不存在的文件夹——
+	// /blog/graph 的下拉里少了「关于」与「友链」，正是这样发生的。
+	Sections []*BlogSectionDTO `json:"sections,omitempty"`
 }
 
 // BlogGraphNode one node of the knowledge graph
@@ -229,6 +272,33 @@ type BlogPreviewDTO struct {
 	Title string `json:"title"`
 	Path  string `json:"path"`
 	Vault string `json:"vault"`
+
+	// Section is the column the target lives in, already joined the way the card shows it
+	// ("杏海无岸 · 修复笔记"). It answers "where am I going" before the title does, which is what a
+	// reader hovering a link out of a long article actually needs.
+	//
+	// Section 是目标所属的栏目，已按卡片展示的方式拼好（"杏海无岸 · 修复笔记"）。
+	// 它比标题更早回答「我要去哪里」，而这正是读者在长文里悬停一条链接时真正需要的信息。
+	Section string `json:"section,omitempty"`
+
+	// Heading and Excerpt are the section-level preview: the clean heading of the target's
+	// `#小节` (or 「对应段落」 for a block id), and about 110 characters of that section's own text.
+	// They are empty on an article-level entry, and the card then shows the article path as
+	// before — a link without a fragment has no section to describe.
+	//
+	// Heading 与 Excerpt 是小节级预览：目标 `#小节` 的干净标题（块 id 则为「对应段落」），
+	// 以及那一节自己的约 110 字正文。文章级条目上两者为空，卡片照旧显示文章路径——
+	// 不带片段的链接没有小节可描述。
+	Heading string `json:"heading,omitempty"`
+	Excerpt string `json:"excerpt,omitempty"`
+
+	// Anchor is the fragment this entry was built for, without the leading '#'. It is carried so
+	// the client can tell an exact `slug#anchor` hit from the bare-slug fallback without parsing
+	// the key it looked up.
+	//
+	// Anchor 是这条条目所对应的片段（不含前导 '#'）。带上它，客户端就能分辨
+	// 「精确命中 slug#anchor」与「回退到裸 slug」，而不必去解析自己查表用的那个键。
+	Anchor string `json:"anchor,omitempty"`
 }
 
 // BlogGraphEdge a directed link between two notes

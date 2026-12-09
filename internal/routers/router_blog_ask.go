@@ -188,6 +188,21 @@ func registerBlogAskRoutes(r *gin.Engine, appContainer *app.App) {
 			return
 		}
 
+		// The history used to be decoded and then dropped, which is exactly why follow-up
+		// questions behaved like first questions: the model never saw the previous turn, and
+		// retrieval never saw the subject the pronoun referred to. It is sanitised here rather
+		// than in the service because the request body belongs to this layer — the value that
+		// reaches AskOptions is then the only one that can be replayed.
+		//
+		// 历史以前是解析完就扔掉的，这正是追问表现得像首问的原因：模型从未看到上一轮，
+		// 检索也从未看到代词所指的对象。清洗放在这一层而不是服务层，因为请求体归这里所有——
+		// 抵达 AskOptions 的值于是就是唯一会被回放的值。
+		history := make([]service.AskTurn, 0, len(req.History))
+		for _, h := range req.History {
+			history = append(history, service.AskTurn{Role: h.Role, Content: h.Content})
+		}
+		history = service.SanitizeAskHistory(history)
+
 		routes := buildAskRoutes(aiCfg)
 
 		// The upstream call can outlive the browser's patience; the per-route timeout governs,
@@ -196,6 +211,7 @@ func registerBlogAskRoutes(r *gin.Engine, appContainer *app.App) {
 			UID:              blogUID(appContainer.Config().Blog.UID),
 			SiteName:         blogSiteTitle(appContainer.Config().Blog.Title),
 			Question:         req.Question,
+			History:          history,
 			Routes:           routes,
 			TopK:             aiCfg.TopK,
 			MaxContextChars:  aiCfg.MaxContextChars,

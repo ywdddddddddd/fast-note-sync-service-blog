@@ -116,6 +116,10 @@ html.light{
 }
 *,*::before,*::after{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%;scroll-behavior:smooth;
+  /* 预留滚动条槽位。
+     桌面与平板上，短页面没有滚动条、长页面有：两者宽度相差 15px，
+     于是从一页跳到另一页时整个版面会横向跳一下。stable 让槽位永远存在。 */
+  scrollbar-gutter:stable;
   /* 横向裁剪兜住被 transform 撑出去的东西。
      卡片 3D 倾斜时，旋转后的包围盒会比原矩形宽几个像素，而变换后的元素是计入可滚动区域的——
      鼠标停在靠右的卡片上，页面底部就会冒出一条横向滚动条。
@@ -297,6 +301,20 @@ img{max-width:100%;height:auto;border-radius:.5rem}
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
 .nav-item:hover{background:var(--accent);color:var(--foreground)}
+/* 目录顶部的图谱入口。
+   与文章项区分开：它是导航而不是一篇笔记，所以带图标、字重更重、下方一条细线把它与树分开。 */
+.nav-graph{
+  display:flex;align-items:center;gap:.5rem;
+  margin:.1rem .35rem .5rem;padding:.45rem .6rem;
+  border-radius:.5rem;
+  font-size:.8125rem;font-weight:600;color:var(--foreground);
+  border-bottom:1px solid var(--border);border-radius:.5rem .5rem 0 0;
+  transition:background-color .16s ease,color .16s ease;
+}
+.nav-graph svg{width:13px;height:13px;flex:0 0 13px;color:var(--muted-foreground)}
+.nav-graph:hover{background:var(--accent)}
+.nav-graph:hover svg{color:var(--foreground)}
+.nav-graph:focus-visible{outline:2px solid var(--primary);outline-offset:-2px}
 .nav-item.on{
   color:var(--primary);background:color-mix(in srgb,var(--primary) 5%,transparent);
   border-left-color:var(--primary);font-weight:600;
@@ -709,8 +727,61 @@ html.wheel-open,html.wheel-open body{overflow:hidden}
 .toc a.on .t::after{transform:scaleX(1);opacity:.9}
 /* 键盘可达性：Tab 到某一项时同样展开，否则只有鼠标用户能看到这个反馈。 */
 .toc a:focus-visible .t::after{transform:scaleX(1);opacity:.9}
-.toc a.lv3{padding-left:1.9rem;font-size:.78125rem}
-.toc a.lv3::before{left:1.09rem}
+/* ── 目录的层级与折叠 ────────────────────────────────────────────────
+   层级用 data-level 表达，而不是三个写死的类：
+   大纲可能有 h2/h3/h4 三级，而类名只服务样式——层级本身是数据，应该能被脚本读到。
+   缩进按级递增，字号递减，菱形标记跟着文字走。 */
+.toc a.toc-h3{padding-left:1.9rem;font-size:.78125rem}
+.toc a.toc-h3::before{left:1.09rem}
+.toc a.toc-h4{padding-left:2.65rem;font-size:.75rem;opacity:.92}
+.toc a.toc-h4::before{left:1.84rem}
+/* 文末参考区在目录里单独一档：它是附录，不是正文的一节。 */
+.toc a.toc-refs{font-style:italic}
+.toc a.toc-refs .t::before{content:"§";margin-right:.3em;opacity:.6;font-style:normal}
+
+/* 折叠箭：一个 22px 的方钮，压在 h2 行的右侧。
+   它必须比行高矮、比字小，否则一条长目录会被一排箭头切碎；
+   但热区用伪元素撑到 32px，手指点得中。
+
+   脚本未执行时不显示：一枚不接线的箭头比没有箭头更糟——
+   读者会一直点它，而子树永远打不开。 */
+.toc-grp{position:relative}
+.toc-grp.has-sub>.toc-h2{padding-right:1.9rem}
+.toc-fold{
+  display:none;
+  position:absolute;top:.18rem;right:.15rem;z-index:2;
+  align-items:center;justify-content:center;
+  width:22px;height:22px;padding:0;margin:0;
+  border:0;border-radius:.35rem;background:transparent;
+  color:var(--muted-foreground);cursor:pointer;
+  -webkit-appearance:none;appearance:none;
+  transition:color .16s ease,background-color .16s ease;
+}
+.toc[data-toc-ready="1"] .toc-fold{display:inline-flex}
+.toc-fold::after{content:"";position:absolute;inset:-5px}
+.toc-fold svg{width:12px;height:12px;transition:transform .24s cubic-bezier(.22,1,.36,1)}
+.toc-fold:hover{color:var(--foreground);background:var(--muted)}
+.toc-fold:focus-visible{outline:2px solid var(--primary);outline-offset:1px}
+/* 展开时箭头向下，收起时向右。用 rotate 而不是换图标：两个状态是同一个形状的两种朝向。 */
+.toc-grp.is-open>.toc-fold svg{transform:rotate(90deg)}
+/* 子树：默认展开（短大纲），data-toc-fold 的长大纲默认收起。
+   收起用 display:none 而不是 max-height 过渡：目录的折叠是「一下子少掉十几行」，
+   中间态只会让滚动高亮的测量拿到一堆半高盒子；而胶囊与抽屉要的是连续动作，两者不是一回事。
+
+   状态只看组自己有没有 .is-open，不再看容器的 data-toc-fold：
+   模板在短大纲上给每一组预先写了 .is-open，因此同一个折叠箭在两种大纲上都能用——
+   若只认 data-toc-fold，短大纲上那枚箭就变成一个点了没反应的按钮。
+
+   收起只在脚本就绪（data-toc-ready）时生效，不区分长短大纲：
+   短大纲的每一组由模板预先写成 .is-open，因此它们一开始就是展开的，
+   而那枚折叠箭在两种大纲上都能真的收起来。
+   没有 JavaScript 时全部展开：一份默认折叠、却无法展开的大纲，
+   等于把长讲义的后半段从目录里删掉。 */
+.toc-sub{overflow:hidden}
+.toc[data-toc-ready="1"] .toc-grp:not(.is-open)>.toc-sub{display:none}
+@media (prefers-reduced-motion:reduce){
+  .toc-fold svg{transition:none}
+}
 
 @media (prefers-reduced-motion:reduce){
   .toc a::before,.toc a .t::after{transition:none}
@@ -724,6 +795,73 @@ html.wheel-open,html.wheel-open body{overflow:hidden}
   display:flex;flex-wrap:wrap;gap:.9rem;font-size:.75rem;color:var(--muted-foreground);
   padding-bottom:1.4rem;margin-bottom:1.6rem;border-bottom:1px solid var(--border);
 }
+
+/* ── 文章头部的面包屑 ────────────────────────────────────────────────
+   取代了原本直接暴露的仓库路径。颜色比正文轻、比 meta 行重：它是导航，不是注脚。
+   分隔符用 › 而不是 /：后者与路径的斜杠同形，读起来仍像一段文件路径。 */
+.post-crumbs{
+  display:flex;flex-wrap:wrap;align-items:center;gap:.15rem .35rem;
+  margin:0 0 .55rem;font-size:.8125rem;line-height:1.5;
+  color:var(--muted-foreground);
+}
+.post-crumbs a{
+  color:var(--muted-foreground);text-decoration:none;
+  border-radius:.3rem;padding:.05rem .1rem;
+  transition:color .16s ease;
+}
+.post-crumbs a:hover{color:var(--primary)}
+.post-crumbs a:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.post-crumbs .pc-sep{opacity:.45;font-size:.75rem;margin:0 .1rem}
+.post-crumbs b{color:var(--foreground);font-weight:600;min-width:0}
+
+/* ── 文末引文卡 ────────────────────────────────────────────────────────
+   宣纸微底色 + 细边框 + 紧凑行距：它是附录，不是正文。
+   底色用 --muted 的极淡一档，在暗色主题下自然变成一层浅灰。
+
+   每条选择器都带 .post-body 前缀：卡里的 h2/ol/li 同时命中正文的基础规则
+   （.post-body h2 / .post-body ol），而基础规则在文件更靠后处定义。
+   同特异性下后者胜出，卡片会变回普通正文的样子——前缀是让这条规则真正生效的那一步。 */
+.post-body .post-refs-card{
+  margin:2rem 0 .5rem;padding:1rem 1.1rem 1.05rem;
+  border:1px solid color-mix(in srgb,var(--border) 80%,var(--foreground) 6%);
+  border-radius:.85rem;
+  background:color-mix(in srgb,var(--muted) 55%,transparent);
+}
+.post-body .post-refs-card>h2{
+  margin:0 0 .55rem;font-size:1rem;font-weight:700;letter-spacing:-.01em;
+  padding-bottom:.5rem;
+  border-bottom:1px dashed color-mix(in srgb,var(--border) 85%,transparent);
+}
+.post-body .post-refs-card ol,.post-body .post-refs-card ul{
+  margin:0;padding-left:1.35rem;
+}
+.post-body .post-refs-card li{
+  margin:.3rem 0;line-height:1.6;font-size:.875rem;
+  color:color-mix(in srgb,var(--foreground) 84%,transparent);
+}
+.post-body .post-refs-card li a{font-weight:500}
+/* 折叠：只留前 6 条。渐变提示「下面还有」，而不是硬切一刀。 */
+.post-refs-card.is-folded ol>*:nth-child(n+7),
+.post-refs-card.is-folded ul>*:nth-child(n+7){display:none}
+.post-refs-card.is-folded ol,
+.post-refs-card.is-folded ul{
+  -webkit-mask-image:linear-gradient(#000 72%,transparent 100%);
+  mask-image:linear-gradient(#000 72%,transparent 100%);
+}
+.refs-more{
+  display:flex;align-items:center;justify-content:center;gap:.35rem;
+  width:100%;min-height:44px;margin:.7rem 0 0;
+  border:1px solid var(--border);border-radius:.6rem;
+  background:color-mix(in srgb,var(--card) 70%,transparent);
+  color:var(--muted-foreground);cursor:pointer;
+  font-family:inherit;font-size:.8125rem;font-weight:600;
+  transition:color .16s ease,background-color .16s ease;
+}
+.refs-more:hover{color:var(--foreground);background:var(--card)}
+.refs-more:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.refs-more::after{content:"▾";font-size:.7em;opacity:.7;transition:transform .2s ease}
+.post-refs-card:not(.is-folded) .refs-more::after{transform:rotate(180deg)}
+@media (prefers-reduced-motion:reduce){.refs-more::after{transition:none}}
 .post-body{font-size:1rem}
 /* 标题六级：字号严格递减，且最小一级 h6(17px) 仍大于正文(16px) 与表格(14px)。
    此前 h1/h2 合用一档(1.25rem)、h4 与正文同号(1rem)，而 h5/h6 完全没有定义，
@@ -771,14 +909,28 @@ html.wheel-open,html.wheel-open body{overflow:hidden}
   padding:.9rem 1.05rem;overflow-x:auto;font-size:.8125rem;line-height:1.65;
 }
 .post-body pre code{background:none;padding:0}
-/* 表格：宽表在窄栏里会撑破卡片（此前正是因为缺少横向滚动，右侧列被直接裁掉，
-   连带其中的图片一起看不见）。改为表格自身横向滚动，并给单元格设最小宽度，
-   既不会溢出容器，也不会把多列表格挤成一条。 */
+/* 表格：宽表由外层 .table-wrap 承载横滚，表格本身恢复原生布局。
+
+   2026-12-09 之前这里是 display:block + overflow-x:auto：它确实能横滚，代价是表格不再是表格——
+   浏览器不再按列对齐单元格，列宽由内容各自决定，18 篇解剖对比表的「同一牙位逐行对照」直接失效，
+   右侧单元格还会被挤成一条。display:table + width:max-content 让每列按内容取宽、
+   并且在窄栏里保持完整宽度，横滚交给外层容器（见 .table-wrap）。
+
+   width:max-content 是关键：没有它，表格会被父容器压回 100% 并再次折行；
+   min-width:100% 则保证短表仍然铺满正文栏，不会缩成一小块。 */
 .post-body table{
-  display:block;width:100%;max-width:100%;
-  overflow-x:auto;overscroll-behavior-x:contain;
+  display:table;width:max-content;min-width:100%;
   border-collapse:collapse;margin:1rem 0;font-size:.875rem;
 }
+/* 未包裹的表格（没有 JavaScript 时）限宽在正文栏内：
+   width:max-content 会让宽表溢出卡片，而 html 的 overflow-x:clip 会把右侧列直接裁掉。
+   限宽后它至少仍是一张完整的、可读的（只是挤一些的）表。
+   一旦脚本把它包进 .table-wrap，它就不再是 .post-body 的直接子元素，这条规则自动失效。
+
+   An unwrapped table (no JavaScript) is clamped to the column: max-content would overflow the card
+   and html's overflow-x:clip would cut the right-hand columns away. Clamped, it is still a complete
+   table, just a tighter one. Once the script wraps it, this rule stops matching on its own. */
+.post-body>table{max-width:100%}
 .post-body th,.post-body td{
   border:1px solid var(--border);padding:.45rem .6rem;text-align:left;
   min-width:6rem;word-break:break-word;vertical-align:top;
@@ -786,6 +938,126 @@ html.wheel-open,html.wheel-open body{overflow:hidden}
 .post-body th{background:var(--muted);font-weight:600}
 /* 单元格里的图片：解除单元格最小宽度对图片的挤压，避免图片消失 */
 .post-body td img,.post-body th img{max-width:100%;height:auto;display:block;margin:.3rem 0}
+
+/* ── 宽表外壳：横滚、边缘阴影、全屏对照 ─────────────────────────────── */
+/* 外壳是相对定位的，因为全屏按钮与两侧阴影都挂在它上面。
+   阴影用伪元素而不是 box-shadow：box-shadow 会跟着滚动一起动，而这里要的是「贴在视口边缘」的提示。 */
+.table-wrap-outer{position:relative;margin:1.1rem 0}
+.table-wrap-outer>.table-wrap{
+  overflow-x:auto;overflow-y:hidden;
+  -webkit-overflow-scrolling:touch;
+  /* 横滚到两端时把手势交还给页面：不加这一条，读者在表格上继续滑，页面不动，
+     看起来像卡住了。touch-action 只放开横竖两轴，双指缩放仍然可用。 */
+  overscroll-behavior-x:contain;
+  touch-action:pan-x pan-y;
+  /* 滚动条不占高度：一条常驻的横滚动条会在表格下面多出一条灰线，
+     而这里的可滚提示已经由阴影承担。 */
+  scrollbar-width:thin;
+}
+.table-wrap-outer>.table-wrap>table{margin:0}
+/* 两侧阴影：只在真的有东西可滚的那一侧出现（脚本切 can-scroll-l / can-scroll-r）。 */
+.table-wrap-outer::before,.table-wrap-outer::after{
+  content:"";position:absolute;top:0;bottom:0;width:2.6rem;
+  pointer-events:none;opacity:0;transition:opacity .22s ease;z-index:2;
+}
+.table-wrap-outer::before{
+  left:0;border-radius:.5rem 0 0 .5rem;
+  background:linear-gradient(90deg,color-mix(in srgb,var(--card) 92%,transparent),transparent);
+}
+.table-wrap-outer::after{
+  right:0;border-radius:0 .5rem .5rem 0;
+  background:linear-gradient(270deg,color-mix(in srgb,var(--card) 92%,transparent),transparent);
+}
+.table-wrap-outer.can-scroll-l::before{opacity:1}
+.table-wrap-outer.can-scroll-r::after{opacity:1}
+
+/* 全屏展开钮：浮在外壳右上角，只在表格真的溢出时出现（脚本控制 hidden）。
+   热区 44px：它是窄屏上唯一能让人看清整张对比表的入口。 */
+.table-full{
+  position:absolute;top:.4rem;right:.4rem;z-index:3;
+  display:inline-flex;align-items:center;justify-content:center;
+  min-height:44px;min-width:44px;padding:.3rem .6rem;
+  border:1px solid var(--border);border-radius:.55rem;
+  background:color-mix(in srgb,var(--card) 88%,transparent);
+  -webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);
+  color:var(--muted-foreground);cursor:pointer;
+  font-family:inherit;font-size:.75rem;font-weight:600;letter-spacing:.02em;
+  opacity:.92;transition:color .16s ease,opacity .16s ease,background-color .16s ease;
+}
+.table-full:hover{color:var(--foreground);opacity:1;background:var(--card)}
+.table-full:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.table-full[hidden]{display:none}
+
+/* 全屏对照层：94vw × 88dvh。
+   表头吸顶（thead th 的 position:sticky）是这块的核心：多牙位参数表要上下对照，
+   表头一滚走，读者就不知道自己在看哪一列。 */
+.table-full-layer{
+  position:fixed;inset:0;z-index:230;
+  display:flex;align-items:center;justify-content:center;
+  padding:2vh 3vw;
+  background:color-mix(in srgb,#141310 62%,transparent);
+  -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);
+}
+.table-full-layer[hidden]{display:none}
+.table-full-panel{
+  display:flex;flex-direction:column;
+  width:94vw;height:88dvh;max-height:88vh;
+  border:1px solid var(--border);border-radius:1rem;
+  background:var(--card);box-shadow:0 24px 64px #00000040;
+  overflow:hidden;
+}
+.table-full-head{
+  display:flex;align-items:center;justify-content:space-between;gap:1rem;
+  padding:.55rem .75rem .55rem 1rem;
+  border-bottom:1px solid var(--border);flex:none;
+}
+.table-full-title{font-size:.8125rem;font-weight:600;letter-spacing:.02em;color:var(--muted-foreground)}
+.table-full-close{
+  display:inline-flex;align-items:center;justify-content:center;
+  min-height:44px;min-width:44px;
+  border:1px solid transparent;border-radius:.55rem;background:transparent;
+  color:var(--muted-foreground);cursor:pointer;font-size:1rem;
+}
+.table-full-close:hover{color:var(--foreground);background:var(--muted)}
+.table-full-close:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.table-full-body{flex:1;min-height:0;overflow:auto;-webkit-overflow-scrolling:touch;padding:0 1rem 1rem}
+.table-full-body table{
+  display:table;width:max-content;min-width:100%;border-collapse:collapse;
+  margin:.6rem 0 0;font-size:.875rem;
+}
+.table-full-body th,.table-full-body td{
+  border:1px solid var(--border);padding:.5rem .7rem;text-align:left;
+  min-width:6rem;word-break:break-word;vertical-align:top;
+}
+.table-full-body thead th{
+  position:sticky;top:0;z-index:2;background:var(--muted);font-weight:600;
+  /* 吸顶单元格必须有实底，否则下面的行会从它里面透出来。 */
+  box-shadow:inset 0 -1px 0 var(--border);
+}
+.table-full-body td img,.table-full-body th img{max-width:100%;height:auto;display:block;margin:.3rem 0}
+html.table-full-open{overflow:hidden}
+@media (max-width:860px){
+  .table-full-layer{padding:0}
+  .table-full-panel{width:100vw;height:100dvh;max-height:100dvh;border-radius:0;border:0}
+  .table-full-body{padding:0 .6rem .8rem}
+  /* 窄屏单元格收紧：6rem 的最小宽度在 390px 上只能放下两列半，
+     而对比表要的正是「同时看见相邻两列」。 */
+  .post-body th,.post-body td{padding:.4rem .45rem;min-width:4.6rem;font-size:.8125rem}
+  .table-full-body th,.table-full-body td{padding:.42rem .5rem;min-width:5rem}
+}
+
+/* 图注：Worker 1A 输出的 <figure class="post-fig">。
+   图片居中、图注在下方小一号并居中，与正文的 1.75 行高区分开——
+   图注是注释，不是正文。 */
+.post-body figure.post-fig{
+  margin:1.4rem 0;padding:0;
+  display:flex;flex-direction:column;align-items:center;gap:.5rem;
+}
+.post-body figure.post-fig img{margin:0;border-radius:.6rem}
+.post-body figure.post-fig figcaption{
+  font-size:.8125rem;line-height:1.6;color:var(--muted-foreground);
+  text-align:center;max-width:42rem;
+}
 /* 内链：站内跳转，用主色下划线区分 */
 .post-body a[href^="/blog/"]{
   color:var(--primary);font-weight:500;
@@ -1046,14 +1318,19 @@ svg:not(.graph-svg) .g-node:hover text{opacity:1}
        否则一移动就会横向跳到屏幕左边缘。 */
     transition:transform .32s cubic-bezier(.22,1,.36,1),opacity .24s ease;
   }
-  /* 隐藏态只由 blogDockJS 按滚动方向切换，没有任何定时器。
-     pointer-events:none 一并去掉：藏起来的控件不该还能被点中。 */
-  .dock.is-away{
-    transform:translateX(-50%) translateY(calc(100% + 1.6rem));
+  /* 隐藏态只由 blogDockAwayJS 按滚动方向切换，没有任何定时器。
+     pointer-events:none 一并去掉：藏起来的控件不该还能被点中。
+
+     2026-12-09：状态类从胶囊自己的 .is-away 改为 body 上的 .dock-hidden。
+     滚动的方向是页面级事实，胶囊只是它的一个读者；挂在自己身上意味着第二个控件
+     （进度环、图谱钮）要各自再判断一次方向，而两个判断早晚会不一致。
+     2.5rem 而不是 1.6rem：胶囊下方还有安全区，1.6rem 在某些机型上会露出一条边。 */
+  body.dock-hidden .dock{
+    transform:translateX(-50%) translateY(calc(100% + 2.5rem));
     opacity:0;pointer-events:none;
   }
   @media (prefers-reduced-motion:reduce){
-    .dock.is-away{transition:opacity .12s linear}
+    body.dock-hidden .dock{transition:opacity .12s linear}
   }
   .dock-thumb{
     position:absolute;top:5px;left:5px;
@@ -2056,6 +2333,41 @@ html.ask-inline .ask-fab{display:none}
 }
 .topnav a:hover{color:var(--foreground);background:color-mix(in srgb,var(--muted) 34%,transparent)}
 
+/* ── 站内搜索触发钮 ────────────────────────────────────────────────────
+   它不在 .topnav 里：窄屏上整条导航会隐藏，而放大镜必须还在。
+   桌面给一个轻量图标加 ⌘K 提示；窄屏只留图标，热区 44px。 */
+.nav-search-btn{
+  display:inline-flex;align-items:center;gap:.4rem;
+  margin:0 0 0 .15rem;padding:.34rem .5rem;
+  border:1px solid transparent;border-radius:.55rem;
+  background:transparent;color:var(--muted-foreground);cursor:pointer;
+  font-family:inherit;font-size:.75rem;line-height:1;
+  -webkit-appearance:none;appearance:none;
+  transition:color .16s ease,background-color .16s ease,border-color .16s ease;
+}
+.nav-search-btn:hover{
+  color:var(--foreground);
+  background:color-mix(in srgb,var(--muted) 34%,transparent);
+  border-color:var(--border);
+}
+.nav-search-btn:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.nav-search-ico{width:15px;height:15px;flex:0 0 15px;fill:none}
+.nav-search-k{
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  font-size:.6875rem;letter-spacing:.02em;
+  padding:.1rem .3rem;border:1px solid var(--border);border-radius:.3rem;
+  color:var(--muted-foreground);opacity:.85;
+}
+@media (max-width:860px){
+  /* 窄屏：只要放大镜。热区撑到 44×44，因为它是这一层唯一能打开搜索的东西。 */
+  .nav-search-btn{
+    min-width:44px;min-height:44px;justify-content:center;
+    padding:.4rem;margin:0;
+  }
+  .nav-search-k{display:none}
+  .nav-search-ico{width:17px;height:17px;flex:0 0 17px}
+}
+
 /* 订阅入口。是 button 不是 a：点它弹的是一张说明卡，不是跳走 ——
    而 /blog/rss.xml 直接打开在手机上是源码。
    每一项排版都要对齐 .topnav a：button 会拿到浏览器默认的按钮字体与内边距，
@@ -2354,6 +2666,14 @@ a.sib:hover{background:color-mix(in srgb,var(--muted) 55%,transparent)}
   display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
 }
 .sib-empty{pointer-events:none}
+/* 跨专栏的下一篇。
+   它不再只是「下一篇」：读者读完一个专栏后，下一篇文章可能在另一个学科里。
+   不告知的话，读者会以为作者跳题了。左边一道细竖线 + 主色标签，把这件事说清楚。 */
+.sib-cross{
+  border-left:2px solid color-mix(in srgb,var(--primary) 35%,transparent);
+  padding-left:.9rem;
+}
+.sib-cross .sib-k{color:var(--primary);letter-spacing:.02em}
 @media (max-width:560px){
   /* 窄屏两格仍然并排，但内边距收紧、标题只留一行：两行标题在两格里都会挤成三行。 */
   .sib{padding:.7rem .6rem}
@@ -3753,6 +4073,24 @@ html.dark .post-card:hover .cover{opacity:.62}
   font-size:.75rem;font-style:italic;color:var(--muted-foreground)}
 .post-card:hover .card-h,.post-card:hover .card-date{color:var(--tint)}
 
+/* 置顶印章。
+   它不浮在封面上：封面右上角是整张图最不透明的地方，一枚小字章压在那里既看不清也抢图。
+   放在标题上方、正文列内，占一行很小的位置，读起来是「这篇被作者放在了前面」。 */
+.card-pin{
+  display:inline-flex;align-items:center;
+  margin:0 0 .3rem;
+  padding:.05rem .38rem;border-radius:.3rem;
+  border:1px solid color-mix(in srgb,var(--primary) 22%,transparent);
+  background:color-mix(in srgb,var(--primary) 7%,transparent);
+  color:color-mix(in srgb,var(--primary) 78%,var(--muted-foreground));
+  font-size:.6875rem;font-weight:600;letter-spacing:.06em;line-height:1.6;
+  pointer-events:none;
+}
+html.dark .card-pin{
+  border-color:color-mix(in srgb,var(--primary) 26%,transparent);
+  background:color-mix(in srgb,var(--primary) 12%,transparent);
+}
+
 .pager{display:flex;flex-wrap:wrap;justify-content:center;gap:4px;margin:2rem 0 0}
 .pg{
   display:inline-flex;align-items:center;justify-content:center;
@@ -4485,5 +4823,29 @@ body.is-post .rail.is-spring,.graph-panel.is-spring{transition:none!important}
   [data-anim]{animation:none}
   .card-sheet{transition:none}
   .post-card,.post-card .cover,.pill{transition:none}
+}
+
+/* ── 移动端触控热区 ≥ 44×44（放在文件最末尾）────────────────────────────
+   位置是刻意的：这些选择器与基础规则同特异性，而基础规则（.pg / .theme-btn /
+   .burger / .fns-tab）在文件更靠后处定义。写在中间会被它们直接盖掉——
+   这正是 .topnav a 那次已经踩过的坑（见 §8.12.2 的注释）。
+   放在最后，同特异性下它最后生效，不需要任何 !important。
+
+   手指的目标不是眼睛看到的那块像素。这些控件在窄屏上是唯一入口，
+   而它们的盒子只有 21–38px：胶囊键 38、分页链接 36、抽屉关闭 30 左右。
+   44px 是 Apple HIG 与 WCAG 2.5.5 共同的下界。
+   只在这一个断点里放大：桌面是鼠标，38px 已经绰绰有余。 */
+@media (max-width:860px){
+  .dock{--slot-w:44px}
+  .dock-b{width:44px;height:44px}
+  .dock-thumb{width:44px;height:44px}
+  .dock-b svg{width:22px;height:22px}
+  .pg{min-width:44px;height:44px}
+  .theme-btn,.burger{width:44px;height:44px}
+  /* 抽屉里的关闭钮：两类抽屉（目录/大纲）共用 .fns-tab，右侧那一枚是关闭入口。 */
+  .fns-tab{min-width:44px;min-height:44px}
+  /* 图谱面板与全屏层的关闭钮。 */
+  .graphlayer-close,.graphcard-icon{min-width:44px;min-height:44px}
+  /* 表格的全屏钮与引文卡的展开钮已在各自规则里写成 44px，这里不再重复。 */
 }
 `

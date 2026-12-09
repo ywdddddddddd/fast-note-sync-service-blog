@@ -201,16 +201,36 @@ func padOrderNumber(n int) string {
 	return strings.Repeat("0", 6-len(s)) + s
 }
 
-// blogSortByHeading orders a note list by heading number, then by title.
+// blogSortByHeading orders a note list by the author's layout controls, then by heading number.
 //
-// Ties on the same primary number are broken by the secondary one first (第6章-1 before 第6章-2),
-// then lexicographically — but lexicographically with numeric awareness, so 第10章 still follows
-// 第9章 rather than 第1章.
+// The order is, in this order:
 //
-// blogSortByHeading 按标题编号、再按标题给笔记清单排序。
+//	pinned first, heaviest pin first   (PinWeight desc)
+//	notes that declared `order:` next  (Order asc)
+//	then the heading number            (第6章 before 第10章)
+//	then the title, naturally
 //
-// 主编号相同的先按次编号拆开（第6章-1 在 第6章-2 之前），再按字典序——
-// 但那种带数字意识的字典序，所以 第10章 仍然跟在 第9章 后面，而不是 第1章。
+// Pinning and ordering come before the chapter number because they are explicit statements about
+// this list, while the chapter number is a property of the title. A course whose author pinned the
+// syllabus to the top means it: sorting purely by "第0章" would only work if they renamed the file.
+//
+// The comparator is shared with blogSortByPinnedOrder so the two cannot disagree about what
+// "pinned" means; only the fallback differs (heading here, recency there).
+//
+// blogSortByHeading 先按作者的排版控制、再按标题编号给笔记清单排序。
+//
+// 顺序依次是：
+//
+//	置顶优先，钉得重的在前   （PinWeight 降序）
+//	声明了 `order:` 的其次   （Order 升序）
+//	然后是标题编号            （第6章 在 第10章 之前）
+//	最后是标题的自然序
+//
+// 置顶与排序排在章节编号之前，因为它们是针对这份清单的显式声明，而章节编号是标题的属性。
+// 作者把大纲钉在最前就是那个意思：只按「第0章」排序，只有在他改了文件名时才成立。
+//
+// 比较器与 blogSortByPinnedOrder 共用，两者因此不可能对「什么叫置顶」各说一套；
+// 不同的只是兜底项（这里是标题编号，那里是时间）。
 func blogSortByHeading(entries []*dto.BlogEntryDTO) {
 	if len(entries) < 2 {
 		return
@@ -231,10 +251,74 @@ func blogSortByHeading(entries []*dto.BlogEntryDTO) {
 		keys[e] = blogTitleOrderKey(label)
 	}
 	sort.SliceStable(entries, func(i, j int) bool {
-		ki, kj := keys[entries[i]], keys[entries[j]]
+		a, b := entries[i], entries[j]
+		if a == nil || b == nil {
+			return b == nil && a != nil
+		}
+		if less, decided := blogPinnedLess(a, b); decided {
+			return less
+		}
+		ki, kj := keys[a], keys[b]
 		if ki != kj {
 			return ki < kj
 		}
-		return blogNaturalLess(entries[i].Title, entries[j].Title)
+		return blogNaturalLess(a.Title, b.Title)
 	})
+}
+
+// blogSortByPinnedOrder applies only the author's layout controls, keeping the incoming order
+// everywhere else.
+//
+// This is the sort the home page's entry list gets: /blog/all is a feed whose only useful order is
+// recency, so it must not be re-sequenced by chapter numbers — but a pinned note still belongs at
+// the top, and an explicitly ordered note still belongs where its author put it. A stable sort
+// over just those two keys does exactly that: everything the author did not speak about keeps the
+// order the share list arrived in, which is newest first.
+//
+// blogSortByPinnedOrder 只施加作者的排版控制，其余位置保持传入顺序。
+//
+// 首页条目清单得到的就是这个排序：/blog/all 是一条信息流，唯一有用的顺序是新旧，
+// 因此它不该被章节编号重新排序——但置顶笔记仍应排在最前，显式排过序的笔记仍应待在作者放的位置。
+// 只对这两个键做稳定排序正好做到这一点：作者没有表态的条目保持分享列表到达时的顺序，也就是最新在前。
+func blogSortByPinnedOrder(entries []*dto.BlogEntryDTO) {
+	if len(entries) < 2 {
+		return
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		a, b := entries[i], entries[j]
+		if a == nil || b == nil {
+			return b == nil && a != nil
+		}
+		less, decided := blogPinnedLess(a, b)
+		return decided && less
+	})
+}
+
+// blogPinnedLess compares two entries on the author's layout controls alone.
+//
+// decided is false when the two are equal on both keys, which is what lets each caller fall back
+// to its own rule (heading number, recency, …) without the comparator having to know about it.
+//
+// A note that declared `order:` sorts before one that did not, even when the ordered one's number
+// is large: "this note has a place in the sequence" is the statement being honoured, and its
+// number is only how that place is chosen among other ordered notes.
+//
+// blogPinnedLess 只按作者的排版控制比较两个条目。
+//
+// 两个键都相等时 decided 为 false，这正是让每个调用方回退到自己的规则（章节编号、时间……）
+// 而不必让比较器知道那条规则的方式。
+//
+// 声明了 `order:` 的笔记排在没声明的之前，即使它的数字很大：被尊重的是「这篇在序列里有位置」
+// 这个声明，而它的数字只是在其它有序笔记之间挑选那个位置的方式。
+func blogPinnedLess(a, b *dto.BlogEntryDTO) (less, decided bool) {
+	if a.PinWeight != b.PinWeight {
+		return a.PinWeight > b.PinWeight, true
+	}
+	if a.HasOrder != b.HasOrder {
+		return a.HasOrder, true
+	}
+	if a.HasOrder && a.Order != b.Order {
+		return a.Order < b.Order, true
+	}
+	return false, false
 }
