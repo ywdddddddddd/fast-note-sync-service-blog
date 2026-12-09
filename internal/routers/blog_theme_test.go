@@ -3,6 +3,7 @@ package routers
 import (
 	"bytes"
 	"html/template"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -295,8 +296,17 @@ func TestBlogPostTemplateCarriesTheEnhancements(t *testing.T) {
 			t.Errorf("文章模板缺少 %q", want)
 		}
 	}
-	if strings.Contains(post, "search.js?v=s1") {
-		t.Error("文章模板仍然写死 search.js?v=s1，改 blogSearchAssetVer 不会让它的缓存失效")
+	// Same shape check as TestSearchAssetVerIsTheSingleSourceOfTruth: match a hand-written version,
+	// not one particular literal, so bumping blogSearchAssetVer never turns this guard into a
+	// tautology that passes while a hand-pinned `?v=s2` ships.
+	//
+	// 与 TestSearchAssetVerIsTheSingleSourceOfTruth 同一个形态检查：匹配手写的版本号，而不是某个
+	// 特定字面量，这样递增 blogSearchAssetVer 永远不会把这条守卫变成一句空话——空到让手写的
+	// `?v=s2` 照样上线。
+	for _, m := range regexp.MustCompile(`search\.js\?v=([^"'\s>]*)`).FindAllStringSubmatch(post, -1) {
+		if !strings.HasPrefix(m[1], "{{") {
+			t.Errorf("文章模板仍然写死 search.js?v=%s，改 blogSearchAssetVer 不会让它的缓存失效", m[1])
+		}
 	}
 	if !strings.Contains(blogPostEnhanceJS, "延伸串联与站内参考") {
 		t.Error("文章增强脚本没有识别文末参考区的标题")

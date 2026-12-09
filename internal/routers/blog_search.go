@@ -237,7 +237,10 @@ func blogSearchOf(svc service.ShareService) (blogSearchCapable, bool) {
 // 处理器则拿请求与它比对。因此在这里递增，就会在部署的那一刻让所有陈旧 URL 失效，不需要记得去改
 // 第二个文件。这正是重点所在——在把它接通之前，三个模板各自手写 `?v=s1`，常量一动就会把它们
 // 悄悄留在一年缓存上。
-const blogSearchAssetVer = "s1"
+// s2: the Spotlight panel's horizontal scrollbar fix. The bytes changed, so the token has to.
+//
+// s2：Spotlight 面板横向滚动条的修复。字节变了，令牌就必须跟着变。
+const blogSearchAssetVer = "s2"
 
 // blogSearchAssetCacheControl returns the cache header for one request.
 //

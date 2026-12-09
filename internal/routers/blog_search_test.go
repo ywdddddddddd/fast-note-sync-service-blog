@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -659,18 +660,30 @@ func TestSearchAssetsHaveNoBackticks(t *testing.T) {
 func TestSearchAssetVerIsTheSingleSourceOfTruth(t *testing.T) {
 	// Half one: no template may pin the token by hand any more.
 	//
+	// The check matches the *shape* of a hand-pinned version, not one particular literal. Matching
+	// `?v=s1` is what made the old guard go stale the moment the constant moved: it kept passing
+	// while a hand-written `?v=s2` would have sailed straight through. Whatever follows `?v=` must
+	// be the template action.
+	//
 	// 第一半：任何模板都不许再手写令牌。
+	//
+	// 这里匹配的是「手写版本号」这个形态，而不是某一个字面量。匹配 `?v=s1` 正是旧守卫在常量一动
+	// 之后就失效的原因：它会继续通过，而手写的 `?v=s2` 会一路溜过去。`?v=` 后面必须是模板动作。
+	pinned := regexp.MustCompile(`search\.js\?v=([^"'\s>]*)`)
 	for name, src := range map[string]string{
 		"bloghead":       blogChromePartials,
 		"blogPostTmpl":   blogPostTmpl.Tree.Root.String(),
 		"blogPageTmpl":   blogPageTmpl.Tree.Root.String(),
 		"blogSearchPage": blogSearchPageTmpl.Tree.Root.String(),
 	} {
-		if strings.Contains(src, "search.js?v=s1") {
-			t.Errorf("%s still pins search.js?v=s1 by hand; it must go through searchAssetVer", name)
-		}
-		if !strings.Contains(src, "search.js?v={{searchAssetVer}}") && !strings.Contains(src, "search.js?v=") {
+		if !strings.Contains(src, "search.js?v=") {
 			t.Errorf("%s does not load the search script at all", name)
+			continue
+		}
+		for _, m := range pinned.FindAllStringSubmatch(src, -1) {
+			if !strings.HasPrefix(m[1], "{{") {
+				t.Errorf("%s pins search.js?v=%s by hand; it must go through searchAssetVer", name, m[1])
+			}
 		}
 	}
 

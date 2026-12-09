@@ -94,8 +94,8 @@ func TestBlogLinkPreviewJSContracts(t *testing.T) {
 		},
 		{
 			name: "second tap navigates",
-			want: "if (sheetAnchor === a) { navigate(a); return; }",
-			why:  "再次轻点同一条链接必须直接跳转，否则读者要点两次才走得掉",
+			want: "if (sheetAnchor === a) { ev.preventDefault(); navigate(a); return; }",
+			why:  "再次轻点同一条链接必须直接跳转（同标签、带回溯记录），否则读者要点两次才走得掉",
 		},
 		{
 			name: "desktop untouched",
@@ -294,5 +294,127 @@ func TestBlogLinkPreviewSheetMatchesThemeLanguage(t *testing.T) {
 	// 新增的 bottom 过渡也要进减少动效的降级块。
 	if !strings.Contains(blogLinkPreviewJS, ".lpsheet-scrim,.lptrail{transition:none}") {
 		t.Error(".lptrail 的 bottom 过渡没有进 prefers-reduced-motion 降级块")
+	}
+}
+
+// TestBlogLinkPreviewKeepsInternalLinksInThisTab is the regression guard for the bug a real browser
+// found in production: every in-body wikilink opened a new tab, so the mobile sheet never appeared
+// and the target page never showed 「↩ 返回原处」.
+//
+// Two independent causes are pinned here, because either one alone brings the bug back:
+//
+//  1. The old `a.target !== ''` early return. A server-stamped target="_blank" made the handler
+//     stand down, and the browser opened a tab whose trail stack was empty.
+//  2. The listener phase. The transition script is injected from <head> and registers its own
+//     document click listener first; it opens in-body links in a new tab and calls preventDefault.
+//     A bubble-phase listener here only ever saw an event that was already spoken for, so the
+//     routing has to run in the capture phase.
+//
+// TestBlogLinkPreviewKeepsInternalLinksInThisTab 是真实浏览器在生产里抓到的 bug 的防复发守卫：
+// 正文里每条双链都开新标签，于是手机端预览卡从不出现，目标页也从不显示「↩ 返回原处」。
+//
+// 这里钉住两个彼此独立的原因，任意一个回来 bug 就回来：
+//
+//  1. 旧的 `a.target !== ''` 提前返回。服务端盖上的 target="_blank" 会让处理器让位，
+//     浏览器于是开出一个回溯栈为空的新标签。
+//  2. 监听阶段。<head> 里注入的转场脚本先注册了自己的 document 点击监听；它把正文链接开进
+//     新标签并调用 preventDefault，于是这里的冒泡监听只能看到一个已被认领的事件——
+//     所以路由必须跑在捕获阶段。
+func TestBlogLinkPreviewKeepsInternalLinksInThisTab(t *testing.T) {
+	js := blogLinkPreviewJS
+
+	// Cause 1: the attribute must not be able to switch the handler off.
+	//
+	// 原因一：这个属性不能再把处理器关掉。
+	if strings.Contains(js, "a.target && a.target !==") {
+		t.Error("点击处理仍然因 a.target 提前 return：带 target=\"_blank\" 的站内双链会绕过预览卡与回溯栈")
+	}
+
+	// Cause 2: capture phase. Slice the routing block so another listener's `true` cannot satisfy
+	// this by accident.
+	//
+	// 原因二：捕获阶段。切出路由那一段，免得别的监听器的 `true` 蒙混过关。
+	at := strings.Index(js, "// ── click routing")
+	if at < 0 {
+		t.Fatal("预览脚本里找不到 click routing 段")
+	}
+	block := js[at:]
+	end := strings.Index(block, "}, true);")
+	if end < 0 {
+		t.Fatal("click routing 不是捕获阶段（找不到 `}, true);`）：<head> 的转场脚本会先抢走正文链接")
+	}
+	block = block[:end]
+
+	for _, c := range []struct{ name, want, why string }{
+		{
+			name: "modifier keys still open a new tab",
+			want: "ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey",
+			why:  "Cmd/Ctrl+Click 与中键必须仍然能原生开新标签，那是读者主动要新标签的唯一方式",
+		},
+		{
+			name: "desktop stays in this tab",
+			want: "ev.preventDefault();\n      navigate(a);",
+			why:  "桌面端普通左键必须在当前标签页跳转并先写回溯记录；交给浏览器就会让 target=\"_blank\" 再开一个空栈新标签",
+		},
+		{
+			name: "mobile first tap opens the sheet",
+			want: "ev.preventDefault();\n    openSheet(a, item, t);",
+			why:  "手机端首次轻点必须先弹底部预览卡，带 target=\"_blank\" 也一样",
+		},
+		{
+			name: "mobile second tap navigates",
+			want: "if (sheetAnchor === a) { ev.preventDefault(); navigate(a); return; }",
+			why:  "第二次轻点必须同标签跳转并带回溯记录",
+		},
+		{
+			name: "body only",
+			want: "if (!a.closest('.post-body')) { return; }",
+			why:  "只拦截正文，侧栏、顶栏与分页器照旧直接导航",
+		},
+	} {
+		if !strings.Contains(block, c.want) {
+			t.Errorf("点击路由缺少「%s」：找不到 %q\n  原因：%s", c.name, c.want, c.why)
+		}
+	}
+
+	// The sheet's own button is the other way into the article, and it carries the same obligation:
+	// same tab, trail written first.
+	//
+	// 预览卡自己的按钮是进入文章的另一条路，义务相同：同一标签，先写回溯记录。
+	goAt := strings.Index(js, "sheet.querySelector('.lpsheet-go').addEventListener")
+	if goAt < 0 {
+		t.Fatal("预览脚本里找不到 .lpsheet-go 的点击处理")
+	}
+	goBlock := js[goAt:]
+	if i := strings.Index(goBlock, "\n    });"); i >= 0 {
+		goBlock = goBlock[:i]
+	}
+	if !strings.Contains(goBlock, "ev.preventDefault();") {
+		t.Error(".lpsheet-go 没有 preventDefault：转场脚本会把它开进一个回溯栈为空的新标签")
+	}
+	if !strings.Contains(goBlock, "navigate(a);") {
+		t.Error(".lpsheet-go 没有走 navigate()：同标签跳转与回溯记录都丢了")
+	}
+
+	// navigate() is the single place that writes the trail, and it must write before it moves —
+	// a navigation that starts first can reach the target page with nothing in sessionStorage.
+	//
+	// navigate() 是写回溯记录的唯一位置，必须先写再移动——先开始的导航会让目标页读到一个空的
+	// sessionStorage。
+	navAt := strings.Index(js, "function navigate(a) {")
+	if navAt < 0 {
+		t.Fatal("预览脚本里找不到 navigate()")
+	}
+	navBlock := js[navAt:]
+	if i := strings.Index(navBlock, "\n  }"); i >= 0 {
+		navBlock = navBlock[:i]
+	}
+	rememberAt := strings.Index(navBlock, "remember();")
+	hrefAt := strings.Index(navBlock, "window.location.href = a.href;")
+	if rememberAt < 0 || hrefAt < 0 || rememberAt > hrefAt {
+		t.Error("navigate() 没有先 remember() 再 window.location.href = a.href：目标页收不到回溯栈")
+	}
+	if strings.Contains(js, "window.open(") {
+		t.Error("预览脚本出现了 window.open：站内双链必须同标签跳转")
 	}
 }

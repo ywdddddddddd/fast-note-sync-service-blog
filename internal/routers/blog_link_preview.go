@@ -97,6 +97,9 @@ func linkPreviewJSONFrom(previews map[string]*dto.BlogPreviewDTO) template.JS {
 //     intercepted and opens a bottom sheet with the same information plus a 44px 「前往该小节 →」
 //     button. A second tap on the same link, or the button, navigates. The sheet closes on the
 //     scrim, on 「关闭」, or on Escape — it never traps the reader.
+//   - Both: an internal article link moves in the current tab whatever target attribute the server
+//     stamped on it, and the click listener runs in the capture phase so the transition script's
+//     "a body link opens its own tab" rule cannot claim the link first.
 //   - Both: following an internal link pushes {fromUrl, fromTitle, scrollY, ts} onto a five-deep
 //     sessionStorage stack, and the target page shows a translucent 「↩ 来自《原文章》· 返回原处」
 //     capsule. Following it pops the entry, records the scroll offset, and the source page restores
@@ -115,6 +118,8 @@ func linkPreviewJSONFrom(previews map[string]*dto.BlogPreviewDTO) template.JS {
 //   - 手机端（≤860px 或任意粗指针）：首次轻点正文内站内链接会被拦截，弹出底部预览卡，
 //     信息相同，另有 44px 高的「前往该小节 →」。再次点击同一条链接或按该按钮才跳转。
 //     点遮罩、「关闭」或按 Esc 收起——它绝不困住读者。
+//   - 双端：站内文章链接一律在当前标签页移动，不论服务端给它盖了什么 target 属性；点击监听跑在
+//     捕获阶段，因此转场脚本那条「正文链接开自己的标签」的规则抢不走它。
 //   - 双端：通过站内链接跳转时把 {fromUrl, fromTitle, scrollY, ts} 压入五层深的 sessionStorage 栈，
 //     目标页浮现半透明胶囊「↩ 来自《原文章》· 返回原处」。点击它会弹出栈顶、记下滚动位置，
 //     源文章加载时再恢复那个位置。
@@ -409,6 +414,14 @@ const blogLinkPreviewJS string = `(function(){
     document.body.appendChild(sheet);
 
     sheet.querySelector('.lpsheet-close').addEventListener('click', function() { closeSheet(); });
+    // The sheet's own 「前往该小节 →」. preventDefault is what keeps the move in this tab: the href
+    // is an ordinary /blog/ link, and the transition script in <head> would otherwise open it in a
+    // new tab — a tab with an empty trail stack, which is the bug this path exists to avoid.
+    // navigate() writes the trail entry first and then moves.
+    //
+    // 预览卡自己的「前往该小节 →」。preventDefault 是它留在同一标签页的原因：href 是普通的
+    // /blog/ 链接，否则 <head> 里的转场脚本会把它开进新标签——一个回溯栈为空的新标签，
+    // 正是这条路径要避免的 bug。navigate() 先写回溯记录，再移动。
     sheet.querySelector('.lpsheet-go').addEventListener('click', function(ev) {
       ev.preventDefault();
       var a = sheetAnchor;
@@ -554,11 +567,33 @@ const blogLinkPreviewJS string = `(function(){
   }
 
   // ── click routing ────────────────────────────────────────────────────
+  // Capture, not bubble, and that is the whole fix. The transition script is injected from <head>
+  // and registers its own document click listener while the head is parsed — before this script
+  // exists. Its rule is "a link in the article opens its own tab", and it calls preventDefault
+  // before this handler would ever run, so a bubble-phase listener here only ever saw an event
+  // that was already spoken for. That is how every in-body wikilink bypassed the mobile sheet and
+  // the back-trail capsule. Capturing first makes this handler the one that decides where an
+  // internal article link goes; the transition script's own ev.defaultPrevented guard then
+  // stands down, because that guard is checked at the top of its listener.
+  //
+  // 用捕获阶段而不是冒泡，这就是修复本身。转场脚本从 <head> 注入，在解析 head 时就注册了自己的
+  // document 点击监听——比本脚本早得多。它的规则是「文章里的链接开自己的标签」，并且会在本处理器
+  // 运行之前就 preventDefault，所以这里的冒泡监听永远只能看到一个已经被别人认领的事件。
+  // 正文里每条双链绕过手机端预览卡与回溯胶囊，就是这么发生的。先捕获，就由本处理器决定站内文章
+  // 链接的去向；转场脚本自己的 ev.defaultPrevented 守卫随后让位，因为那条守卫就在它监听器的开头。
   document.addEventListener('click', function(ev) {
     if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) { return; }
     var a = ev.target && ev.target.closest ? ev.target.closest('a[href^="/blog/"]') : null;
     if (!a) { return; }
-    if (a.target && a.target !== '' && a.target !== '_self') { return; }
+    // No target check here. The server may stamp target="_blank" on an in-body link, and a reader
+    // who taps a link inside the article still wants the preview first and the trail afterwards;
+    // honouring the attribute would open a fresh tab with an empty trail and skip both. Cmd/Ctrl
+    // click and the middle button above are how a reader asks for a new tab on purpose.
+    //
+    // 这里不检查 target。服务端可能给正文链接盖上 target="_blank"，而轻点文章里一条链接的读者
+    // 仍然要先看到预览、跳转之后要能回溯；照办这个属性只会开一个回溯栈为空的新标签，两样都跳过。
+    // 上面的 Cmd/Ctrl 点击与中键，才是读者有意要新标签的方式。
+    if (a.hasAttribute('download')) { return; }
     // Only the article body is intercepted. The sidebar, the top bar and the pager are navigation
     // furniture: a reader tapping 「全部笔记」 wants to go there, not to preview it.
     //
@@ -573,17 +608,20 @@ const blogLinkPreviewJS string = `(function(){
     // 与底部抽屉样式表断点同一对条件：窄视口（样式表正处在 ≤860px 那一轨）或粗指针（手指，宽度不论）。
     var touch = MOBILE.matches || COARSE.matches;
     if (!touch) {
-      // Desktop navigates on the first click; the trail is recorded so the target page can offer
-      // the way back.
+      // Desktop navigates in this tab, and the trail is written before the move: the target page
+      // can only offer the way back if this page recorded where it came from. Letting the browser
+      // perform the navigation instead is what made target="_blank" able to skip the record.
       //
-      // 桌面端第一次点击就跳转；记录回溯栈，使目标页能提供回来的路。
-      remember();
+      // 桌面端在本标签页跳转，回溯记录在移动之前写好：只有本页记下了来处，目标页才提供得了回去的路。
+      // 把导航交给浏览器，正是 target="_blank" 得以跳过这条记录的原因。
+      ev.preventDefault();
+      navigate(a);
       return;
     }
-    if (sheetAnchor === a) { navigate(a); return; }
+    if (sheetAnchor === a) { ev.preventDefault(); navigate(a); return; }
     ev.preventDefault();
     openSheet(a, item, t);
-  }, false);
+  }, true);
 
   injectStyle();
   restoreScroll();
