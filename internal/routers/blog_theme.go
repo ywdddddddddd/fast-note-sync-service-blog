@@ -97,6 +97,12 @@ html.dark{
   --primary:#ededed;--primary-foreground:#1a1a1a;--accent:#2a2a28;
   --sidebar:#1e1e1c;--dot:#333;
   --graph-accent:#7aa870;
+  /* 连线的静止色。浅色是 #c2c2c2（冷灰，在近白底上刚好可见）；夜间必须换成低亮度深灰：
+     #c2c2c2 在 #1a1a1a 上是一张刺眼的白色网格，读者的眼睛会先看到线而不是节点。
+     #3a3a3a 与 --border 同一档亮度：结构还在，但不抢戏。
+     这一行曾经不存在——三条暗色轨道都没有 --graph-edge，于是脚本解析到的一直是浅色值，
+     页面变暗后连线仍停在 rgb(194,194,194)。暗色令牌缺失不会报错，只会让图在夜里发光。 */
+  --graph-edge:#3a3a3a;
   /* 栏目色板，夜间同色相提亮：深墨底上必须彼此可分，这一条比「好看」重要。 */
   --gsec-0:#7fb3ae;--gsec-1:#8fbd7e;--gsec-2:#d09a6e;
   --gsec-3:#7c9bc0;--gsec-4:#b08bae;--gsec-5:#d8b15c;--gsec-other:#8c8c8c;
@@ -113,6 +119,9 @@ html.light{
   --primary:#34322d;--primary-foreground:#fff;--accent:#f3f3f3;
   --sidebar:#fbfbfb;--dot:#d1d1d1;
   --graph-accent:#4b7a43;
+  /* 显式亮色也要写连线色：系统是暗色、读者手动选了亮色时，不写这一行会拿到暗色的 #3a3a3a，
+     于是白底上画出一张几乎看不见的图。三轨一致指的是这一行，不只是暗色那一行。 */
+  --graph-edge:#c2c2c2;
   /* 显式亮色也要写：系统是暗色、读者手动选了亮色时，不写这一组会拿到暗色值。 */
   --gsec-0:#5f8f8b;--gsec-1:#6f9b5e;--gsec-2:#b07a4e;
   --gsec-3:#5c7ba0;--gsec-4:#8f6b8e;--gsec-5:#b8913c;--gsec-other:#9a9a9a;
@@ -126,7 +135,9 @@ html.light{
     /* Knowledge-graph accent, lifted for contrast against #1a1a1a: the reference
        component's #4b7a43 is too dark to read on a dark background. */
     --graph-accent:#7aa870;
-    /* 跟随系统的暗色：绝大多数读者从不点主题键，根元素上没有任何类，只走这一条轨道。 */
+    /* 跟随系统的暗色：绝大多数读者从不点主题键，根元素上没有任何类，只走这一条轨道。
+       连线色也在这里写一次——只写 html.dark 的话，这批读者的图会停在浅色的 #c2c2c2 上。 */
+    --graph-edge:#3a3a3a;
     --gsec-0:#7fb3ae;--gsec-1:#8fbd7e;--gsec-2:#d09a6e;
     --gsec-3:#7c9bc0;--gsec-4:#b08bae;--gsec-5:#d8b15c;--gsec-other:#8c8c8c;
     --shadow-sm:0 1px 3px 0px #0000004d,0 1px 2px -1px #0000004d;
@@ -374,7 +385,10 @@ img{max-width:100%;height:auto;border-radius:.6rem}
   --graph-muted:#999999;
   --graph-label:#8e8e90;
   /* 连线的静止色。脚本按 active 在主色与它之间切换；CSS 只给宽度，
-     因为 CSS 的 stroke 会覆盖脚本写在属性上的值。 */
+     因为 CSS 的 stroke 会覆盖脚本写在属性上的值。
+     这一枚令牌必须三条轨道都写（:root 浅色 / html.dark 与 html.light 钉死 / @media 里的
+     html:not(.light)）。只写 :root 的后果不是「颜色略旧」，而是暗色页面上整张图停在浅灰网格上：
+     脚本解析到的永远是浅色值，而它没有任何办法知道那一枚令牌本该有暗色版本。 */
   --graph-edge:#c2c2c2;
 }
 .graph-wrap{border:1px solid var(--border);border-radius:.75rem;overflow:hidden;background:var(--background)}
@@ -1729,7 +1743,8 @@ mjx-container[display="true"]{margin:.9rem 0}
     --graph-muted:#8c8c8c;
     --graph-label:#9a9a9a;
   }
-  /* 边色由脚本控制,深色模式只改节点与标签的变量。 */
+  /* 边色由脚本写在内联 style 上，但值是一枚 var() 引用，暗色值由上面三条轨道的
+     --graph-edge 提供；这里只改节点与标签的变量。 */
 }
 
 @media (max-width:1180px){

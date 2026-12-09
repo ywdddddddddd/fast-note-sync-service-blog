@@ -99,8 +99,23 @@ func TestBlogLinkPreviewJSContracts(t *testing.T) {
 		},
 		{
 			name: "desktop untouched",
-			want: "if (!DESKTOP.matches || COARSE.matches) { return; }",
+			want: "if (MOBILE.matches || COARSE.matches) { return; }",
 			why:  "桌面悬停卡片不能被手机逻辑接管",
+		},
+		{
+			name: "sheet breakpoint is the stylesheet's own",
+			want: "window.matchMedia('(max-width: 860px)')",
+			why:  "底部抽屉的触发条件必须与 CSS 的 @media (max-width:860px) 用同一个查询；(min-width:861px) 取反在 860.5px 的小数视口下与它不等价",
+		},
+		{
+			name: "coarse pointer opens the sheet",
+			want: "window.matchMedia('(pointer: coarse)')",
+			why:  "触屏笔记本（hover:hover + pointer:coarse）第一次轻点也必须先预览而不是直接跳走",
+		},
+		{
+			name: "sheet trigger matches the breakpoint",
+			want: "var touch = MOBILE.matches || COARSE.matches;",
+			why:  "拦截点击的判断与样式表断点必须同源，否则会出现「卡片被样式表隐藏、点击却被拦下」的死点",
 		},
 	}
 	for _, c := range cases {
@@ -250,8 +265,8 @@ func TestBlogLinkPreviewSheetMatchesThemeLanguage(t *testing.T) {
 		},
 		{
 			name: "trail clears the dock",
-			want: ".lptrail{bottom:calc(4.6rem + env(safe-area-inset-bottom,0px))}",
-			why:  "手机端回溯胶囊原本与底部五点胶囊完全重叠，而它 z-index 更高，中间两格点不到",
+			want: ".lptrail{bottom:calc(5.2rem + env(safe-area-inset-bottom,0px))}",
+			why:  "手机端回溯胶囊原本与底部五点胶囊完全重叠，而它 z-index 更高，中间两格点不到；4.6rem 只留 1.5px 间隙，5.2rem 才是 ~11px 的呼吸间距",
 		},
 		{
 			name: "trail follows the dock down",

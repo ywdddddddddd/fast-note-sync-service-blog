@@ -168,28 +168,36 @@ html.light .search-hit-snip mark,html.light .sp-hit-snip mark{
   font:inherit;font-size:.6875rem;cursor:pointer;transition:background .16s ease,color .16s ease;
 }
 .sp-esc:hover{background:var(--accent);color:var(--foreground)}
-.sp-body{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;
+.sp-body{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;
   padding:.35rem;scrollbar-width:thin}
-.sp-list{list-style:none;margin:0;padding:0}
+/* 结果列表：任何横向溢出都在这里截断。
+   横向滚动条出现在「长标题 + 长小节标题」同时命中的那一行：.sp-hit-top 是 flex 行，
+   而 .sp-hit-title 的 min-width 默认是 auto（内容宽度），nowrap 的标题因此撑破了面板。 */
+.sp-list{list-style:none;margin:0;padding:0;max-width:100%;overflow-x:hidden}
 .sp-hit{
   display:flex;flex-direction:column;gap:.2rem;padding:.6rem .7rem;border-radius:.6rem;
-  cursor:pointer;text-decoration:none;color:inherit;
+  cursor:pointer;text-decoration:none;color:inherit;min-width:0;max-width:100%;box-sizing:border-box;
 }
 .sp-hit.is-on{background:color-mix(in srgb,var(--muted) 80%,transparent)}
-.sp-hit-top{display:flex;align-items:baseline;gap:.4rem;min-width:0}
+.sp-hit-top{display:flex;align-items:baseline;gap:.4rem;min-width:0;max-width:100%}
 .sp-hit-sec{
   flex:0 0 auto;padding:.02rem .38rem;border-radius:.3rem;
   background:color-mix(in srgb,var(--muted) 80%,transparent);
   color:var(--muted-foreground);font-size:.625rem;font-weight:600;
 }
-.sp-hit-title{font-size:.875rem;font-weight:600;line-height:1.55;
+/* flex:1 1 auto + min-width:0：标题是这一行里唯一该被压缩的东西。
+   少了 min-width:0，弹性项的自动最小尺寸等于整条标题的宽度，ellipsis 永远不会出现。 */
+.sp-hit-title{flex:1 1 auto;min-width:0;font-size:.875rem;font-weight:600;line-height:1.55;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sp-hit-head{flex:0 0 auto;font-size:.75rem;color:var(--muted-foreground)}
+/* 小节标题（› #xxx）也要能被压缩：它是 nowrap 文本，一条长标题就足以把它推出面板右缘。 */
+.sp-hit-head{flex:0 1 auto;min-width:0;max-width:50%;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;font-size:.75rem;color:var(--muted-foreground)}
 .sp-hit-snip{
-  display:block;font-size:.75rem;line-height:1.7;color:var(--muted-foreground);
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  display:block;max-width:100%;font-size:.75rem;line-height:1.7;color:var(--muted-foreground);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;overflow-wrap:anywhere;
 }
-.sp-hit-path{font-size:.625rem;color:var(--muted-foreground);opacity:.8}
+.sp-hit-path{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  font-size:.625rem;color:var(--muted-foreground);opacity:.8}
 .sp-state{padding:1.5rem .9rem;text-align:center;font-size:.8125rem;color:var(--muted-foreground);
   line-height:1.9}
 .sp-state b{display:block;margin-bottom:.35rem;font-size:.875rem;color:var(--foreground)}

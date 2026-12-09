@@ -509,16 +509,30 @@ const blogGraphPageCSS = `
   border:1px solid var(--border);background:transparent;color:inherit;min-height:2.75rem}
 .gs-input::placeholder{color:var(--muted-foreground)}
 /* 下拉与主题的 .dd-body 同一套语言：12px 圆角、92% 卡片底 + 12px 毛玻璃、令牌阴影。
-   它此前是第二套下拉（不透明底 + 一次性大阴影），同一个控件在站内长出两种材质。 */
-.gs-suggest{position:absolute;top:calc(100% + .35rem);left:0;right:0;z-index:5;
+   它此前是第二套下拉（不透明底 + 一次性大阴影），同一个控件在站内长出两种材质。
+
+   宽度：桌面按内容给足 17rem、最宽 24rem，并让右缘贴住输入框右缘（right:0;left:auto）。
+   曾经是 left:0;right:0 —— 也就是跟着 .gs-find 走，而 .gs-find 只由 11rem 的输入框撑开：
+   一条十几个字的笔记标题被压成两行，行高相撞，顶部那行还会被 max-height 裁掉。
+   宽度必须由下拉自己决定，而不是由它挂靠的输入框决定。 */
+.gs-suggest{position:absolute;top:calc(100% + .35rem);right:0;left:auto;z-index:5;
+  min-width:17rem;max-width:min(24rem,calc(100vw - 2rem));
   display:flex;flex-direction:column;padding:.25rem;border:1px solid var(--border);border-radius:12px;
   background:color-mix(in srgb,var(--card) 92%,transparent);
   backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
-  box-shadow:var(--shadow-md);max-height:16rem;overflow:auto}
+  box-shadow:var(--shadow-md);max-height:16rem;overflow-y:auto;overflow-x:hidden}
 .gs-suggest[hidden]{display:none}
-.gs-sug{appearance:none;display:flex;align-items:center;gap:.45rem;font:inherit;font-size:.8125rem;
-  text-align:left;padding:.55rem .6rem;border:0;border-radius:.5rem;background:transparent;
-  color:inherit;cursor:pointer;min-height:2.5rem}
+/* 每一项：不收缩、不压扁、单行省略。
+   flex-shrink:0 是这一条的关键——下拉是纵向 flex，项默认 min-height:auto 会被压到比内容更矮，
+   而标题的 nowrap 又让它横向溢出到上一项，两者叠在一起就是「顶部文字被裁掉」的那一幕。
+   min-height:2.5rem 保住 40px 的点击高度，line-height:1.35 让单行文字在 40px 里垂直居中。 */
+.gs-sug{appearance:none;display:flex;align-items:center;gap:.45rem;flex-shrink:0;
+  font:inherit;font-size:.8125rem;line-height:1.35;text-align:left;
+  padding:.5rem .75rem;border:0;border-radius:.5rem;background:transparent;
+  color:inherit;cursor:pointer;height:auto;min-height:2.5rem;min-width:0}
+/* 标题本体：干净的尾部省略。flex:1 让它吃掉圆点之后的全部宽度，min-width:0 是省略号生效的前提
+   ——flex 项的 min-width 默认是 auto（内容宽度），不归零就永远不会缩，ellipsis 也就永远不出现。 */
+.gs-sug-t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .gs-sug:hover{background:var(--accent)}
 
 /* 舞台。touch-action:none 是硬要求：不加它，手指在图谱上滑动会把外层抽屉一起拖着滚，
@@ -576,7 +590,24 @@ const blogGraphPageCSS = `
 @media (max-width:860px){
   .gs-wrap{padding:1rem var(--layout-pad) 1.6rem}
   .gs-h1{font-size:1.25rem}
-  .gs-input{width:8rem}
+  /* 工具栏改成两行：第一行搜索 + 计数，第二行药丸整行。
+     曾经是一行 flex-wrap，而 .gs-pills 带 flex:1：390px 宽的屏幕上它被挤成 91px 宽、341px 高
+     的竖条（六颗药丸各占一行），搜索框与计数反而吃掉了剩下的宽度。
+     这里用 grid 而不是 flex-direction:column：计数与搜索框在 DOM 里是平级兄弟，
+     column 会把它们拆成两行，于是「双行」变成三行、工具栏又高回去。
+     药丸 white-space:nowrap + flex:0 0 auto，使 6 颗四字栏目 + 「全部」在 345px 内容宽上
+     整齐地折成几行紧凑横行，而不是被压扁成一列 341px 高的竖条。
+     （一颗带圆点、四字名与计数的药丸约 106px，345px 一行放得下三颗，因此实际是 3 行约 140px；
+     要压到 2 行只能去掉计数或把高度降到 44px 触控下限以下，两者都不划算。） */
+  .gs-bar{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;
+    gap:.55rem .5rem;padding:.65rem .75rem}
+  .gs-find{grid-column:1;grid-row:1;width:100%;min-width:0}
+  .gs-input{width:auto;flex:1;min-width:0}
+  .gs-count{grid-column:2;grid-row:1;justify-self:end;white-space:nowrap}
+  .gs-pills{grid-column:1 / -1;grid-row:2;width:100%;flex:none;display:flex;flex-wrap:wrap;gap:.35rem}
+  .gs-pill,.gs-all{white-space:nowrap;flex:0 0 auto}
+  /* 手机上下拉铺满搜索框：输入框已是整行宽，再给 17rem 的下限只会顶出视口。 */
+  .gs-suggest{left:0;right:0;width:100%;min-width:0;max-width:none}
   .gs-stage{min-height:min(66dvh,30rem)}
 }
 @media (prefers-reduced-motion:reduce){

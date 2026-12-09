@@ -497,6 +497,109 @@ func TestGraphPageCSSInheritsTheSectionPalette(t *testing.T) {
 	}
 }
 
+// TestGraphToolbarSurvivesNarrowViewports pins the two defects a real browser found on the
+// standalone page, both of them layout arithmetic rather than logic:
+//
+//  1. .gs-suggest was left:0;right:0, so its width came from .gs-find — which is only as wide as
+//     the 11rem input. A twelve-character title wrapped onto two lines, the two line boxes
+//     collided, and max-height clipped the first one. The dropdown has to size itself.
+//  2. .gs-pills carried flex:1 inside a wrapping row. At 390px the six four-character pills were
+//     squeezed into a 91×341px vertical strip while the input and the counter kept the width.
+//
+// Both are asserted as CSS text because the failure is invisible to the compiler and to every
+// other test in this package: the page renders, the toolbar just becomes unusable.
+//
+// TestGraphToolbarSurvivesNarrowViewports 钉住真实浏览器在这张独立页上抓到的两处缺陷，
+// 两处都是布局算术而不是逻辑：
+//
+//  1. .gs-suggest 是 left:0;right:0，宽度因此来自 .gs-find —— 而 .gs-find 只有 11rem 的输入框那么宽。
+//     一条十二字的标题折成两行、两个行盒相撞，max-height 再把第一行裁掉。下拉必须自己决定宽度。
+//  2. .gs-pills 在可换行的一行里带着 flex:1。390px 下六颗四字药丸被挤成 91×341px 的竖条，
+//     而输入框与计数占着宽度。
+//
+// 两条都以 CSS 文本断言，因为这个失败对编译器和本包其他测试都不可见：页面照样渲染，
+// 只是工具栏变得没法用。
+func TestGraphToolbarSurvivesNarrowViewports(t *testing.T) {
+	for _, want := range []string{
+		// 1. 下拉自己决定宽度：桌面 17rem 起、24rem 止，右缘贴住输入框。
+		"min-width:17rem;max-width:min(24rem,calc(100vw - 2rem))",
+		"right:0;left:auto",
+		// 每一项不收缩、不压扁、行高明确，标题单行省略。
+		"flex-shrink:0",
+		"line-height:1.35",
+		"min-height:2.5rem;min-width:0}",
+		".gs-sug-t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+		// 2. 手机端两行：搜索 + 计数一行，药丸整行且不换行成竖条。
+		".gs-pills{grid-column:1 / -1;grid-row:2;width:100%;flex:none;display:flex;flex-wrap:wrap;gap:.35rem}",
+		".gs-pill,.gs-all{white-space:nowrap;flex:0 0 auto}",
+		".gs-suggest{left:0;right:0;width:100%;min-width:0;max-width:none}",
+	} {
+		if !strings.Contains(blogGraphPageCSS, want) {
+			t.Errorf("blogGraphPageCSS is missing %q", want)
+		}
+	}
+
+	// The mobile block must actually be a mobile block: the rules above only matter inside it.
+	// 上面的规则只有落在手机断点里才有意义。
+	mobile := blogGraphPageCSS[strings.Index(blogGraphPageCSS, "@media (max-width:860px){"):]
+	if !strings.Contains(mobile, ".gs-bar{display:grid") {
+		t.Error("手机端工具栏没有改成两行布局：.gs-pills 会重新落回 flex:1 的挤压里")
+	}
+}
+
+// TestGraphEdgeTokenExistsInEveryDarkTrack pins the root cause of the one colour that stayed light
+// on a dark page. --graph-edge was declared in :root only, so resolve('--graph-edge') kept handing
+// the script rgb(194,194,194) no matter which theme was active: the dots repainted because their
+// fill is a var() reference, the edges did not because their colour was a computed value read from
+// a token that had no dark version. A missing token is silent — the graph simply glows at night.
+//
+// The engine half is pinned too: the stroke must be written as a live var() reference, so a theme
+// flip repaints the edges in the same frame as the dots instead of waiting for restyle().
+//
+// TestGraphEdgeTokenExistsInEveryDarkTrack 钉住「暗色页面上唯一不跟随主题的颜色」的根因。
+// --graph-edge 只在 :root 里声明过，于是 resolve('--graph-edge') 无论当前是哪套主题都还回
+// rgb(194,194,194)：圆点会重画是因为它的 fill 是 var() 引用，连线不会是因为它的颜色是从一枚
+// 没有暗色版本的令牌读出来的计算值。令牌缺失是静默的——图只是在夜里发光。
+//
+// 引擎那一半也钉住：stroke 必须写成活的 var() 引用，使主题翻转时连线与圆点在同一帧重画，
+// 而不是等 restyle()。
+func TestGraphEdgeTokenExistsInEveryDarkTrack(t *testing.T) {
+	// :root 浅色、html.dark、html.light、@media 里的 html:not(.light) —— 四条声明，缺一条就有
+	// 一批读者拿到另一套主题的连线色。
+	if got := strings.Count(blogCSS, "--graph-edge:"); got != 4 {
+		t.Errorf("--graph-edge 声明了 %d 次，期望 4 次（:root / html.dark / html.light / 系统暗色）", got)
+	}
+	if got := strings.Count(blogCSS, "--graph-edge:#3a3a3a"); got != 2 {
+		t.Errorf("暗色 --graph-edge 出现 %d 次，期望 2 次（html.dark 与系统暗色）：#c2c2c2 在 #1a1a1a 上是刺眼的白色网格", got)
+	}
+	if got := strings.Count(blogCSS, "--graph-edge:#c2c2c2"); got != 2 {
+		t.Errorf("浅色 --graph-edge 出现 %d 次，期望 2 次（:root 与 html.light）", got)
+	}
+
+	js := string(graphEngineJS())
+	for _, want := range []string{
+		"LIVE.edge = live('--graph-edge')",
+		"LIVE.accent = live('--graph-accent')",
+		"function edgeStroke(active)",
+		"line.style.stroke = edgeStroke(false)",
+		"l.el.style.stroke = edgeStroke(l.active)",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("the graph engine is missing %q", want)
+		}
+	}
+	// A frozen computed value is the defect itself; its return is a regression, not a refactor.
+	// 冻结的计算值就是缺陷本身；它回来意味着缺陷复发，而不是一次重构。
+	for _, gone := range []string{
+		"line.style.stroke = THEME.edge",
+		"l.el.style.stroke = l.active ? THEME.accent : THEME.edge",
+	} {
+		if strings.Contains(js, gone) {
+			t.Errorf("the graph engine still freezes the edge colour at mount time: %q", gone)
+		}
+	}
+}
+
 // TestGraphEngineFollowsThemeChanges pins the fix for this page's worst defect: every colour was
 // resolved once at mount and written into the SVG, so pressing the theme key turned the page dark
 // and left the nodes in the light palette — the dark values of --gsec-* were never used at all.

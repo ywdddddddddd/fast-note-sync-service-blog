@@ -131,8 +131,22 @@ const blogLinkPreviewJS string = `(function(){
   }
   if (!data || typeof data !== 'object') { data = {}; }
 
-  var DESKTOP = window.matchMedia('(min-width: 861px)');
-  var COARSE = window.matchMedia('(hover: none)');
+  // MOBILE is the stylesheet's own breakpoint, not the negation of a min-width query. The two are
+  // not identical at fractional viewport widths: at 860.5px (a zoomed page, a half-pixel ratio)
+  // (min-width:861px) is false while (max-width:860px) is also false — so the old negation opened
+  // the bottom sheet exactly where the CSS still drew the floating card. One query, one breakpoint.
+  //
+  // MOBILE 用的是样式表自己的断点，而不是把 min-width 查询取反。两者在小数视口宽度下并不等价：
+  // 860.5px（页面缩放过、或设备像素比是半像素）时 (min-width:861px) 为假，而 (max-width:860px)
+  // 同样为假——于是旧的取反写法正好在 CSS 仍画浮动卡的地方弹出底部抽屉。一个查询，一个断点。
+  var MOBILE = window.matchMedia('(max-width: 860px)');
+  // Coarse pointer, not (hover: none): a phone reports both, but a touchscreen laptop with a mouse
+  // reports hover:hover and pointer:coarse — and that reader still expects a tap to preview rather
+  // than to navigate away on the first touch.
+  //
+  // 粗指针，而不是 (hover: none)：手机两者都成立，而带鼠标的触屏笔记本报的是 hover:hover 配
+  // pointer:coarse——那位读者同样期待第一次轻点先预览，而不是直接跳走。
+  var COARSE = window.matchMedia('(pointer: coarse)');
   var STILL = window.matchMedia('(prefers-reduced-motion: reduce)');
 
   var TRAIL_KEY = 'fns_link_trail_v1';
@@ -192,12 +206,14 @@ const blogLinkPreviewJS string = `(function(){
       'min-height:44px;border:0;background:transparent;color:var(--muted-foreground);',
       'font-size:1rem;line-height:1;cursor:pointer;border-radius:999px}',
       '@media (max-width:860px){.lpreview.lpsheet{display:block}}',
-      // 4.6rem 就是主题的 --fab-stack-2：胶囊在 1.05rem 处、高约 3rem，加一个间隙。
+      // 5.2rem 而不是 4.6rem（= --fab-stack-2）：胶囊在 1.05rem 处、含边框高约 3.15rem，
+      // 4.6rem 只给两者之间留下约 1.5px —— 实测上缘几乎贴在一起，读起来像同一条被切成两段的东西。
+      // 5.2rem 让出约 11px 的清晰呼吸间隙，同时仍远低于正文可读区。
       // 胶囊自己下滚让位时（body.dock-hidden，由 blogDockAwayJS 写在 body 上），
       // 回溯胶囊跟着落到胶囊原来的位置 —— 两者永远不同时占同一块像素，
       // 而读者也不会看到一条悬在空中的胶囊。
       '@media (max-width:860px){',
-      '.lptrail{bottom:calc(4.6rem + env(safe-area-inset-bottom,0px))}',
+      '.lptrail{bottom:calc(5.2rem + env(safe-area-inset-bottom,0px))}',
       'body.dock-hidden .lptrail{bottom:calc(1.05rem + env(safe-area-inset-bottom,0px))}}',
       '@media (prefers-reduced-motion:reduce){.lpreview.lpsheet,.lpsheet-scrim,.lptrail{transition:none}}',
       '@media print{.lpsheet,.lpsheet-scrim,.lptrail{display:none!important}}'
@@ -304,7 +320,7 @@ const blogLinkPreviewJS string = `(function(){
   }
 
   function show(anchor, item, t) {
-    if (!DESKTOP.matches || COARSE.matches) { return; }
+    if (MOBILE.matches || COARSE.matches) { return; }
     if (!card) { build(); }
     if (showTimer) { clearTimeout(showTimer); }
     if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
@@ -362,8 +378,8 @@ const blogLinkPreviewJS string = `(function(){
   // 滚动或缩放会让卡片的坐标失效；隐藏比追着锚点跑更简单也更诚实。
   window.addEventListener('scroll', function() { hide(true); }, { passive: true });
   window.addEventListener('resize', function() { hide(true); });
-  if (DESKTOP.addEventListener) {
-    DESKTOP.addEventListener('change', function(e) { if (!e.matches) { hide(true); } });
+  if (MOBILE.addEventListener) {
+    MOBILE.addEventListener('change', function(e) { if (e.matches) { hide(true); } });
   }
 
   // ── mobile sheet ─────────────────────────────────────────────────────
@@ -551,7 +567,11 @@ const blogLinkPreviewJS string = `(function(){
     var t = targetOf(a);
     if (!t) { return; }
     var item = lookup(t);
-    var touch = !DESKTOP.matches || COARSE.matches;
+    // The same pair the sheet's own CSS breakpoint uses: a narrow viewport (the stylesheet is in
+    // its ≤860px track) or a coarse pointer (a finger, whatever the width).
+    //
+    // 与底部抽屉样式表断点同一对条件：窄视口（样式表正处在 ≤860px 那一轨）或粗指针（手指，宽度不论）。
+    var touch = MOBILE.matches || COARSE.matches;
     if (!touch) {
       // Desktop navigates on the first click; the trail is recorded so the target page can offer
       // the way back.

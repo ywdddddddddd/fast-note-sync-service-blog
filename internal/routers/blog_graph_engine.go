@@ -376,13 +376,13 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
     sections: [], other: '', main: '', edge: '', accent: '', label: '',
     foreground: '', muted: '', border: '', card: ''
   };
-  // Only the column palette is painted through live references. Everything else the script paints
-  // is a computed value, because the script is the one choosing between two tokens (a link is
-  // either the resting grey or the accent) and a var() reference cannot express that choice.
+  // Only the column palette and the two link colours are painted through live references. The rest
+  // of what the script paints is a computed value, because the script needs the colour itself (a
+  // caption's halo is the page background at a known opacity, for instance).
   //
-  // 只有栏目色板经活引用绘制。脚本画的其余颜色都是计算值，因为脚本正是那个要在两个令牌之间做选择的人
-  // （一条连线要么是静止灰、要么是强调色），而 var() 引用表达不了这个选择。
-  var LIVE = { sections: [], other: '' };
+  // 只有栏目色板与两种连线颜色经活引用绘制。脚本画的其余颜色是计算值，因为脚本自己需要那个颜色
+  // （例如标签的描边光晕就是页面底色加一个已知不透明度）。
+  var LIVE = { sections: [], other: '', edge: '', accent: '' };
 
   // readTheme takes one snapshot of the palette. Every token the picture depends on is here, in
   // one place, so no call site has to guess which variable it should be reading — and so a theme
@@ -406,6 +406,19 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
     THEME.main = resolve('--graph-main', '#4b7a43');
     THEME.edge = resolve('--graph-edge', '#c2c2c2');
     THEME.accent = resolve('--graph-accent', '#4b7a43');
+    // The links are the one thing the script paints that used to be a frozen computed value, and
+    // that is exactly why they were the one thing that stayed light-grey on a dark page: --graph-edge
+    // had no dark value at all, so resolve() kept handing back the light #c2c2c2 every time restyle()
+    // ran. Both halves are fixed: the token now exists in all three dark tracks (blog_theme.go), and
+    // the value written onto a line is a live var() reference, so a theme flip repaints the edges in
+    // the same frame as the dots instead of waiting for this script to be told.
+    //
+    // 连线是脚本画的唯一一处过去被冻成计算值的颜色，这也正是它成为「暗色页面上唯一停在浅灰」的
+    // 那个东西的原因：--graph-edge 根本没有暗色值，于是 restyle() 每次跑，resolve() 都还回浅色的
+    // #c2c2c2。两半都修了：令牌现在在三条暗色轨道里都存在（blog_theme.go），而写到线上的值是活的
+    // var() 引用——主题一翻，连线与圆点在同一帧重画，不必等这个脚本被告知。
+    LIVE.edge = live('--graph-edge');
+    LIVE.accent = live('--graph-accent');
     THEME.label = resolve('--graph-label', '#8e8e90');
     THEME.foreground = resolve('--foreground', '#34322d');
     THEME.muted = resolve('--muted-foreground', '#858481');
@@ -423,6 +436,18 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
       return LIVE.other || THEME.other;
     }
     return LIVE.sections[idx] || THEME.sections[idx];
+  }
+  // edgeStroke picks between the two link colours. The choice is this script's — only it knows
+  // whether a link is active — but the value behind each choice stays a var() reference, so the
+  // browser re-resolves it on the next paint when the theme flips. A var() reference expresses a
+  // choice perfectly well; what it cannot do is compute one, and nothing here needs it to.
+  //
+  // edgeStroke 在两种连线颜色之间选。选择权属于本脚本——只有它知道一条边是否活跃——但每种选择
+  // 背后的值仍是 var() 引用，因此主题翻转时浏览器在下一帧重新解析它。var() 引用完全能表达一次
+  // 选择；它做不到的是计算出一个选择，而这里没有任何地方需要它计算。
+  function edgeStroke(active) {
+    if (active) { return LIVE.accent || THEME.accent; }
+    return LIVE.edge || THEME.edge;
   }
   readTheme();
 
@@ -655,17 +680,15 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
     var links = data.edges.map(function (e) {
       var line = document.createElementNS(NS, 'line');
       line.setAttribute('class', 'g-edge');
-      // The resting colour is a computed value, not a var() reference, because this one property
-      // carries both states: a link is either the resting grey or the accent, and only the script
-      // knows which. That is why a theme switch has to reach these elements through
-      // refreshThemeColors() — the theme script dispatches inside apply() before the browser
-      // paints, so the swap still lands in the same frame.
+      // A live var() reference, not a resolved colour. The script still chooses which of the two
+      // tokens a link uses (see edgeStroke), but the colour behind the token is the browser's to
+      // re-resolve — so a theme switch repaints every edge without this script being involved, and
+      // restyle() remains the repair pass for a mount whose token was missing.
       //
-      // 静止色是计算值而不是 var() 引用，因为同一个属性要承载两种状态：一条连线要么是静止灰、
-      // 要么是强调色，而只有脚本知道是哪一个。这也是主题切换必须经 refreshThemeColors() 才能
-      // 到达这些元素的原因——主题脚本在 apply() 里、浏览器绘制之前就派发了事件，
-      // 因此这次替换仍落在同一帧里。
-      line.style.stroke = THEME.edge;
+      // 活 var() 引用，而不是解析好的颜色。用哪个令牌仍由脚本选择（见 edgeStroke），
+      // 但令牌背后的颜色交给浏览器重新解析——于是主题切换时每条边都重画，不经这个脚本；
+      // restyle() 仍然是「挂载时令牌缺失」的修复遍。
+      line.style.stroke = edgeStroke(false);
       gLinks.appendChild(line);
       return {
         source: e.source, target: e.target, dir: e.dir || '', hop: e.hop || 1,
@@ -780,7 +803,7 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
         // 颜色跟随活跃状态：被悬停笔记的链接亮起，其余退开。只改不透明度读起来是「正在淡出」，那是半个信息。
         // 写在这里而不是 paint()：活跃状态只在这条路径上变，而 paint() 每秒跑六十次，
         // 每帧都在重写同一个 stroke 属性。
-        l.el.style.stroke = l.active ? THEME.accent : THEME.edge;
+        l.el.style.stroke = edgeStroke(l.active);
         var a = byId[l.source], b = byId[l.target];
         // A filtered-out column stays out, even while something else is highlighted: letting a
         // hidden node reappear at 14% would make the filter look like it only dims.
@@ -1515,14 +1538,17 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
       return nodes.filter(function (n) { return !n.hidden; }).length;
     }
 
-    // restyle repaints every colour the script itself computed. The dots are live var()
-    // references, so the browser has already repainted those; what is left is the edge colour,
-    // which the script chooses per link from its activity, and the caption opacity, which is a
-    // value only the script knows (it depends on the current zoom and highlight).
+    // restyle repaints every colour the script itself computed, and re-asserts the two that are
+    // live references. The dots and the edges are var() references, so the browser has already
+    // repainted those on a theme flip; what is left is the caption opacity, which is a value only
+    // the script knows (it depends on the current zoom and highlight). Re-assigning the references
+    // here is the repair pass for a mount built while a token was missing and had to fall back to a
+    // literal — the one case where the browser has nothing to re-resolve.
     //
-    // restyle 重画脚本自己算出来的每一处颜色。圆点是活的 var() 引用，浏览器已经重画过；
-    // 剩下的是连线颜色——脚本按每条边的活跃状态在两种颜色间选——以及标签不透明度，
-    // 那是只有脚本知道的值（它取决于当前缩放与高亮）。
+    // restyle 重画脚本自己算出来的每一处颜色，并把两个活引用再声明一次。圆点与连线是 var() 引用，
+    // 主题翻转时浏览器已经重画过它们；剩下的是标签不透明度——只有脚本知道的值（取决于当前缩放与高亮）。
+    // 在这里再赋一次引用，是给「挂载时令牌缺失、只能退回字面值」的那种挂载做修复遍——
+    // 那是浏览器唯一没有东西可重新解析的情况。
     function restyle() {
       // currentColor inside the SVG follows the page's ink: the <title> fallback, and any later
       // marker that inherits rather than declares a colour, would otherwise keep the mount-time one.
@@ -1531,7 +1557,7 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
       // 否则会停在挂载时的那一个。
       svg.style.color = THEME.foreground;
       links.forEach(function (l) {
-        if (l.el) { l.el.style.stroke = l.active ? THEME.accent : THEME.edge; }
+        if (l.el) { l.el.style.stroke = edgeStroke(l.active); }
       });
       // The dots' fill is assigned again, not because it is stale — var() already repainted it —
       // but because this is the pass that repairs a mount whose token was missing when it was
@@ -1781,7 +1807,18 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
           dot.className = 'gs-pill-dot';
           dot.setAttribute('data-gsec', String(h.sectionIdx));
           b.appendChild(dot);
-          b.appendChild(document.createTextNode(h.label));
+          // The label is a span, not a bare text node: only an element can carry the
+          // overflow/ellipsis/min-width:0 trio that turns a long title into one clean line. A text
+          // node inherits the button's box and wraps instead, which is what pushed the first row
+          // out of the dropdown's padding and got its top clipped.
+          //
+          // 标题是 span 而不是裸文本节点：只有元素才能带上 overflow/ellipsis/min-width:0 这三件套，
+          // 把长标题收成干净的一行。文本节点只能继承按钮的盒子并换行——那正是第一行被顶出下拉的
+          // 内边距、顶部被裁掉的原因。
+          var label = document.createElement('span');
+          label.className = 'gs-sug-t';
+          label.textContent = h.label;
+          b.appendChild(label);
           b.addEventListener('click', function () { search.value = h.label; goTo(h); });
           suggest.appendChild(b);
         });
