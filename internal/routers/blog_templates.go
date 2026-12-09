@@ -2089,7 +2089,12 @@ var imgTagRegex = regexp.MustCompile(`(?is)<img\b[^>]*?>`)
 // tidier.
 //
 // Only server-servable sources are kept: site-absolute asset routes (/api/, /static/,
-// /assets/), absolute http(s) URLs, and data: URIs. Everything else is replaced.
+// /assets/, /blog/), absolute http(s) URLs, and data: URIs. Everything else is replaced.
+//
+// /blog/ matters as much as the other three: the blog's own body images are rewritten to
+// /blog/img (the cached WebP) before this runs, so a whitelist that omits it would degrade
+// every image the P0 pipeline just produced — the page would show «图片未同步到服务端» for
+// pictures the server is in fact holding.
 //
 // sanitizeImages 降级「服务端无法提供」的图片。
 //
@@ -2098,8 +2103,12 @@ var imgTagRegex = regexp.MustCompile(`(?is)<img\b[^>]*?>`)
 // 服务端，浏览器只会渲染出破图图标加一串原始路径——表格里显示的就是这个。
 // 换一句简短的行内提示既诚实又整洁得多。
 //
-// 只保留服务端可提供的来源：站内资源路径（/api/、/static/、/assets/）、绝对 http(s) 地址
-// 以及 data: URI，其余一律替换。
+// 只保留服务端可提供的来源：站内资源路径（/api/、/static/、/assets/、/blog/）、绝对 http(s)
+// 地址以及 data: URI，其余一律替换。
+//
+// /blog/ 与前三个同等重要：博客自己的正文图片在走到这里之前已被改写成 /blog/img（缓存 WebP），
+// 白名单漏掉它就会把 P0 管线刚产出的每一张图都降级成「图片未同步到服务端」——而服务端其实
+// 正握着这些图。
 func sanitizeImages(html string) string {
 	return imgTagRegex.ReplaceAllStringFunc(html, func(tag string) string {
 		m := imgSrcAttrRegex.FindStringSubmatch(tag)
@@ -2110,6 +2119,7 @@ func sanitizeImages(html string) string {
 		ok := strings.HasPrefix(src, "/api/") ||
 			strings.HasPrefix(src, "/static/") ||
 			strings.HasPrefix(src, "/assets/") ||
+			strings.HasPrefix(src, "/blog/") ||
 			strings.HasPrefix(src, "http://") ||
 			strings.HasPrefix(src, "https://") ||
 			strings.HasPrefix(src, "data:")
