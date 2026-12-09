@@ -1,4 +1,4 @@
-package routers
+﻿package routers
 
 import "html/template"
 
@@ -36,6 +36,7 @@ var blogChromePartials = `
 <meta name="twitter:card" content="{{if .OGImage}}summary_large_image{{else}}summary{{end}}">
 <meta name="twitter:title" content="{{.SiteName}}">
 <meta name="twitter:description" content="{{.Description}}">
+{{if .OGImage}}<meta name="twitter:image" content="{{.OGImage}}">{{end}}
 {{if .JSONLD}}<script type="application/ld+json">{{.JSONLD}}</script>{{end}}
 <script>{{themejs}}</script>
 <script>{{inkjs}}</script>
@@ -254,6 +255,16 @@ var blogCardTmpl = template.Must(template.New("blog-card").Funcs(blogAssetFuncs)
 {{end}}
 <script src="/blog/feed.js?v={{assetVer}}" defer></script>
 <script src="/blog/lightbox.js?v={{assetVer}}" defer></script>
+<script>
+/* 名片页同样异步上报一次访问；空 slug 表示这是站点首页而不是某篇文章。 */
+(function(){
+  try {
+    var url = '/blog/visit?slug=';
+    if (navigator.sendBeacon) { navigator.sendBeacon(url); return; }
+    fetch(url, { method: 'POST', keepalive: true });
+  } catch (e) {}
+})();
+</script>
 </body>
 </html>
 `))
@@ -311,6 +322,16 @@ var blogListTmpl = template.Must(template.New("blog-list").Funcs(blogAssetFuncs)
 {{if .TintJS}}<script>{{.TintJS}}</script>{{end}}
 <script src="/blog/feed.js?v={{assetVer}}" defer></script>
 <script src="/blog/lightbox.js?v={{assetVer}}" defer></script>
+<script>
+/* 名片页同样异步上报一次访问；空 slug 表示这是站点首页而不是某篇文章。 */
+(function(){
+  try {
+    var url = '/blog/visit?slug=';
+    if (navigator.sendBeacon) { navigator.sendBeacon(url); return; }
+    fetch(url, { method: 'POST', keepalive: true });
+  } catch (e) {}
+})();
+</script>
 </body>
 </html>
 `))
@@ -352,6 +373,16 @@ var blogArchivesTmpl = template.Must(template.New("blog-archives").Funcs(blogAss
 {{if .DockJS}}<script>{{.DockJS}}</script>{{end}}
 <script src="/blog/feed.js?v={{assetVer}}" defer></script>
 <script src="/blog/lightbox.js?v={{assetVer}}" defer></script>
+<script>
+/* 名片页同样异步上报一次访问；空 slug 表示这是站点首页而不是某篇文章。 */
+(function(){
+  try {
+    var url = '/blog/visit?slug=';
+    if (navigator.sendBeacon) { navigator.sendBeacon(url); return; }
+    fetch(url, { method: 'POST', keepalive: true });
+  } catch (e) {}
+})();
+</script>
 </body>
 </html>
 `))

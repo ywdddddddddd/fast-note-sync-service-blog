@@ -6,6 +6,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/haierkeys/fast-note-sync-service/internal/config"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
+	"github.com/haierkeys/fast-note-sync-service/internal/service"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
 )
@@ -83,6 +84,18 @@ func (h *BlogHandler) UpdateAIConfig(c *gin.Context) {
 		response.ToResponse(code.Failed.WithDetails(err.Error()))
 		return
 	}
+
+	// The Q&A corpus is cached per owner and carries the old prompt, top-K and context budget.
+	// Flushing it is what makes a settings change take effect on the next question rather than
+	// after the corpus TTL.
+	//
+	// 问答语料按所有者缓存，并带着旧的提示词、top-K 与上下文预算。刷新它，设置变更才会在
+	// 下一个问题上生效，而不是等语料 TTL 到期。
+	blogOwner := h.App.Config().Blog.UID
+	if blogOwner <= 0 {
+		blogOwner = 1
+	}
+	service.InvalidateBlogCaches(blogOwner)
 
 	response.ToResponse(code.SuccessUpdate.WithData(h.aiSnapshot(c)))
 }

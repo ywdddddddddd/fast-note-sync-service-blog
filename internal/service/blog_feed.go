@@ -293,6 +293,15 @@ func (s *shareService) GetBlogFeed(ctx context.Context, uid int64, baseURL strin
 		if len(out) >= limit {
 			break
 		}
+		// A password-protected share is a private single-page share. The loader already drops
+		// it, and this explicit re-check keeps the feed safe on its own: a feed is syndicated
+		// far beyond the site, so a leaked title here would travel further than anywhere else.
+		//
+		// 带密码的分享是私密的单页分享。加载器已经丢弃它，而这里再显式检查一次，使订阅源
+		// 自身就是安全的：订阅源会被分发到站点之外，这里泄露的标题会比别处走得更远。
+		if src.Locked || strings.TrimSpace(src.Slug) == "" {
+			continue
+		}
 		canonical := home + "/" + src.Slug
 		entry := &BlogFeedEntry{
 			Title:     src.Title,

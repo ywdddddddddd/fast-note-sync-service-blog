@@ -77,7 +77,6 @@ func TestBlogCSSHidesMobileFabs(t *testing.T) {
 		"body.is-post .graph-fab",
 		"body.is-post .ask-fab",
 		"body.is-home .ask-fab",
-		"body.drawer-hot .layout-home .rail>.panel:not(.hot){display:none}",
 		"body.drawer-live .layout-home .rail>.panel:not(.act){display:none}",
 	} {
 		if !strings.Contains(blogCSS, want) {

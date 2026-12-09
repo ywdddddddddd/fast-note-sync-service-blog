@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
 	"go.uber.org/zap"
 )
@@ -101,6 +103,28 @@ type blogReactionLog struct {
 	//
 	// disabled 在写入失败后置位，使只读卷产生一次告警而不是每个请求一次。
 	disabled bool
+
+	// Visit batching. A page view used to serialize the whole JSON file on the request path;
+	// with the article page cached, that write was the only thing keeping the page from being
+	// cacheable at all. Views now accumulate in memory and land on disk once per flush window.
+	//
+	// pending maps slug -> queued views (empty slug = the card page). pendingTotal is the same
+	// number summed, kept separately so the read path does not walk the map. seen deduplicates
+	// one address's repeat views of one page within the window, which is what stops a refresh
+	// loop from inflating the counter.
+	//
+	// 访问批量化。过去一次页面浏览会在请求路径上序列化整个 JSON 文件；文章页被缓存之后，
+	// 那次写入正是让页面根本无法缓存的唯一原因。现在访问在内存里累积，每个刷新窗口才落盘一次。
+	//
+	// pending 是 slug -> 待写入访问数（空 slug 表示名片页）。pendingTotal 是同一个数字的合计，
+	// 单独保存使读取路径不必遍历 map。seen 在窗口内对同一地址重复访问同一页面去重，
+	// 这正是刷新循环无法抬高计数的原因。
+	pending      map[string]int64
+	pendingTotal int64
+	seen         map[string]time.Time
+	lastFlush    time.Time
+	now          func() time.Time
+	flusherOnce  sync.Once
 }
 
 // newBlogReactionLog returns a store rooted at dir, or nil when no directory is configured.
@@ -115,11 +139,21 @@ func newBlogReactionLog(dir string, logger *zap.Logger) *blogReactionLog {
 	if dir == "" {
 		return nil
 	}
-	return &blogReactionLog{
-		path:  filepath.Join(dir, blogReactionFileName),
-		log:   logger,
-		store: blogReactionStore{Notes: map[string]*blogReactionTally{}},
+	b := &blogReactionLog{
+		path:    filepath.Join(dir, blogReactionFileName),
+		log:     logger,
+		store:   blogReactionStore{Notes: map[string]*blogReactionTally{}},
+		pending: map[string]int64{},
+		seen:    map[string]time.Time{},
+		now:     time.Now,
+		// Start the flush window at construction: without this the first view of a fresh
+		// process would flush immediately, defeating the batching it exists for.
+		//
+		// 刷新窗口从构造时开始：否则新进程的第一次访问会立即落盘，正好抵消它存在的意义。
+		lastFlush: time.Now(),
 	}
+	registerBlogReactionLog(b)
+	return b
 }
 
 // loadLocked reads the file into memory once. The caller holds the mutex.
@@ -227,7 +261,7 @@ func (b *blogReactionLog) snapshot() blogReactionStore {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.loadLocked()
-	out := blogReactionStore{Visits: b.store.Visits, Notes: make(map[string]*blogReactionTally, len(b.store.Notes))}
+	out := blogReactionStore{Visits: b.store.Visits + b.pendingTotal, Notes: make(map[string]*blogReactionTally, len(b.store.Notes))}
 	for k, v := range b.store.Notes {
 		if v == nil {
 			continue
@@ -296,4 +330,171 @@ func clampCount(v int64) int64 {
 		return 0
 	}
 	return v
+}
+
+const (
+	// blogVisitDedupWindow is how long one address's repeat view of one page is ignored. Thirty
+	// seconds covers a refresh and a double-tap without hiding a genuine second visit.
+	//
+	// blogVisitDedupWindow 是一个地址重复访问同一页面被忽略的时长。三十秒足够覆盖一次刷新
+	// 与一次双击，又不会藏住真正的第二次访问。
+	blogVisitDedupWindow = 30 * time.Second
+
+	// blogVisitFlushInterval is how often queued views are written to disk. It is also the
+	// dedup window: one flush per window keeps the file write rate bounded no matter how many
+	// readers arrive.
+	//
+	// blogVisitFlushInterval 是待写入访问落盘的间隔。它同时也是去重窗口：每个窗口刷新一次，
+	// 使文件写入频率有界，无论多少读者到来。
+	blogVisitFlushInterval = 30 * time.Second
+
+	// blogVisitSeenMax bounds the dedup map. A busy site can accumulate one key per address per
+	// page; beyond this the oldest entries are dropped, which at worst lets a very old address
+	// count again.
+	//
+	// blogVisitSeenMax 限制去重表。繁忙站点会为每个地址每个页面累积一个键；超过上限时丢弃
+	// 最旧的条目，最坏情况只是让一个很久以前的地址重新计数。
+	blogVisitSeenMax = 8192
+)
+
+// blogReactionLogRegistry tracks the reaction logs the process has built, so QueueBlogVisit can
+// reach them without a service reference (the router holds the ShareService interface, and the
+// interface file belongs to another workstream in this change).
+//
+// blogReactionLogRegistry 记录进程构建过的反应存储，使 QueueBlogVisit 无需服务引用就能触达它们
+// （路由层持有 ShareService 接口，而接口文件属于本次改动中的另一条工作线）。
+var blogReactionLogRegistry = struct {
+	sync.Mutex
+	logs map[*blogReactionLog]struct{}
+}{logs: make(map[*blogReactionLog]struct{})}
+
+func registerBlogReactionLog(b *blogReactionLog) {
+	if b == nil {
+		return
+	}
+	blogReactionLogRegistry.Lock()
+	blogReactionLogRegistry.logs[b] = struct{}{}
+	blogReactionLogRegistry.Unlock()
+}
+
+// QueueBlogVisit records one page view in memory and returns the running total.
+//
+// It is deliberately not a method on ShareService: the router reaches it directly, and the
+// service interface is owned by another workstream in this change. The slug is empty for the
+// card page, which is counted as its own page rather than as an article.
+//
+// QueueBlogVisit 在内存中记录一次页面浏览并返回累计数。
+//
+// 它刻意不是 ShareService 的方法：路由层直接调用它，而服务接口属于本次改动中的另一条工作线。
+// 名片页的 slug 为空，它作为自己的一页计数，而不是算到某篇文章上。
+func QueueBlogVisit(slug, clientIP string) int64 {
+	blogReactionLogRegistry.Lock()
+	logs := make([]*blogReactionLog, 0, len(blogReactionLogRegistry.logs))
+	for b := range blogReactionLogRegistry.logs {
+		logs = append(logs, b)
+	}
+	blogReactionLogRegistry.Unlock()
+
+	var total int64
+	for _, b := range logs {
+		if n := b.queueVisit(slug, clientIP); n > total {
+			total = n
+		}
+	}
+	return total
+}
+
+// queueVisit applies the dedup window and queues one view.
+// queueVisit 应用去重窗口并排队一次访问。
+func (b *blogReactionLog) queueVisit(slug, clientIP string) int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	b.loadLocked()
+	if b.disabled {
+		total := b.store.Visits
+		b.mu.Unlock()
+		return total
+	}
+	now := b.now()
+
+	key := strings.TrimSpace(clientIP) + "\x00" + slug
+	if last, ok := b.seen[key]; ok && now.Sub(last) < blogVisitDedupWindow {
+		total := b.store.Visits + b.pendingTotal
+		b.mu.Unlock()
+		return total
+	}
+	if len(b.seen) >= blogVisitSeenMax {
+		for k, t := range b.seen {
+			if now.Sub(t) >= blogVisitDedupWindow {
+				delete(b.seen, k)
+			}
+		}
+		// If every entry is still inside the window, drop arbitrary ones: the map must stay
+		// bounded, and the worst outcome is that an old address counts one extra view.
+		//
+		// 如果每个条目都还在窗口内，就任意丢弃一些：这张表必须有界，最坏结果只是某个旧地址多计一次。
+		for k := range b.seen {
+			if len(b.seen) < blogVisitSeenMax {
+				break
+			}
+			delete(b.seen, k)
+		}
+	}
+	b.seen[key] = now
+	b.pending[slug]++
+	b.pendingTotal++
+
+	if now.Sub(b.lastFlush) >= blogVisitFlushInterval {
+		b.flushLocked(now)
+	}
+	total := b.store.Visits + b.pendingTotal
+	b.mu.Unlock()
+
+	// The flusher is started only once a view actually arrives, so a test that never counts a
+	// visit never leaves a goroutine behind.
+	//
+	// 只有真的有一次访问到达时才启动刷新器，因此从不计数的测试不会留下 goroutine。
+	b.flusherOnce.Do(func() {
+		go b.flushLoop()
+	})
+	return total
+}
+
+// flushLoop writes queued views once per window until the store is disabled.
+// flushLoop 每个窗口写出一次待写入访问，直到存储被停用。
+func (b *blogReactionLog) flushLoop() {
+	ticker := time.NewTicker(blogVisitFlushInterval)
+	defer ticker.Stop()
+	for range ticker.C {
+		b.mu.Lock()
+		if b.disabled {
+			b.mu.Unlock()
+			return
+		}
+		b.flushLocked(b.now())
+		b.mu.Unlock()
+	}
+}
+
+// flushLocked commits queued views to the in-memory total and writes the file. The caller holds
+// the mutex.
+//
+// flushLocked 把待写入访问提交到内存总数并写出文件。调用方持有锁。
+func (b *blogReactionLog) flushLocked(now time.Time) {
+	b.lastFlush = now
+	if b.pendingTotal == 0 {
+		return
+	}
+	b.store.Visits += b.pendingTotal
+	b.pendingTotal = 0
+	b.pending = map[string]int64{}
+	if err := b.saveLocked(); err != nil {
+		b.disabled = true
+		if b.log != nil {
+			b.log.Error("blog reactions: visit flush failed, counters are off from now on",
+				zap.String("path", b.path), zap.Error(err))
+		}
+	}
 }

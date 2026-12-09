@@ -1,4 +1,4 @@
-package routers
+﻿package routers
 
 import (
 	"html/template"
@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
+	"github.com/haierkeys/fast-note-sync-service/internal/service"
 )
 
 // Graph fragment endpoint.
@@ -111,6 +112,21 @@ func serveGraphFragment(c *gin.Context, appContainer *app.App) {
 		return
 	}
 
+	// The fragment depends only on the query, the site configuration and the published set, so
+	// it is served from the same render cache as the pages and dropped by the same write-path
+	// invalidation. It used to answer no-store, which meant every slider drag and every open of
+	// the fullscreen layer rebuilt the whole-site graph.
+	//
+	// 片段只取决于查询、站点配置与已发布集合，因此它与页面共用同一份渲染缓存，并由同一条写入
+	// 路径失效。它过去回 no-store，意味着每次拖动滑块、每次打开全屏浮层都重建全站图谱。
+	uid := blogUID(cfg.UID)
+	key := blogPageCacheKey("graph", q.Scope, q.Slug, q.Depth, c.Query("format"), blogBaseURL(c, appContainer), cfg)
+	blogServeCached(c, uid, key, func() {
+		serveGraphFragmentUncached(c, appContainer, shareSvc, cfg, q)
+	})
+}
+
+func serveGraphFragmentUncached(c *gin.Context, appContainer *app.App, shareSvc service.ShareService, cfg *blogRuntimeConfig, q graphFragmentQuery) {
 	maxNodes := cfg.MaxGraphNodes
 	if maxNodes <= 0 {
 		maxNodes = 120
@@ -124,19 +140,18 @@ func serveGraphFragment(c *gin.Context, appContainer *app.App) {
 
 	switch q.Scope {
 	case "global":
-		base := blogBaseURL(c, appContainer)
 		publishedOnly := !strings.EqualFold(strings.TrimSpace(cfg.GraphScope), "all")
-		home, err := shareSvc.GetBlogHome(c.Request.Context(), blogUID(cfg.UID), base, publishedOnly, maxNodes)
+		graph, err := service.LoadGlobalBlogGraph(shareSvc, c.Request.Context(), blogUID(cfg.UID), publishedOnly, maxNodes)
 		if err != nil {
 			c.String(http.StatusInternalServerError, "graph unavailable")
 			return
 		}
-		if home.Graph == nil || len(home.Graph.Nodes) == 0 {
+		if graph == nil || len(graph.Nodes) == 0 {
 			c.String(http.StatusNotFound, "graph is empty")
 			return
 		}
-		svg, note = renderGraphSVG(home.Graph)
-		graphJSON = graphDataJSON(home.Graph)
+		svg, note = renderGraphSVG(graph)
+		graphJSON = graphDataJSON(graph)
 
 	case "local":
 		graph, err := shareSvc.GetLocalGraph(c.Request.Context(), q.Slug, q.Depth, maxNodes)
@@ -166,7 +181,7 @@ func serveGraphFragment(c *gin.Context, appContainer *app.App) {
 	// 卡片自身的三份局部数据岛仍然内联，因为它们很小，而且滑块必须跟手。
 	if strings.EqualFold(strings.TrimSpace(c.Query("format")), "json") {
 		c.Header("Content-Type", "application/json; charset=utf-8")
-		c.Header("Cache-Control", "no-store")
+		c.Header("Cache-Control", "public, max-age=120")
 		c.Status(http.StatusOK)
 		_, _ = c.Writer.WriteString(string(graphJSON))
 		return
@@ -175,13 +190,8 @@ func serveGraphFragment(c *gin.Context, appContainer *app.App) {
 	body := `<div class="graph-frag">` + string(svg) +
 		`<p class="graph-note">` + template.HTMLEscapeString(note) + `</p></div>`
 
-	// The fragment depends on live configuration and on which notes are currently shared, so it
-	// must not be cached by an intermediary. The browser may keep it briefly for slider drags.
-	//
-	// 片段取决于实时配置与当前已分享的笔记集合，因此不得被中间层缓存。
-	// 浏览器可为滑块拖动在短时间内保留它。
 	c.Header("Content-Type", "text/html; charset=utf-8")
-	c.Header("Cache-Control", "no-store")
+	c.Header("Cache-Control", "public, max-age=120")
 	c.Status(http.StatusOK)
 	_, _ = c.Writer.WriteString(body)
 }

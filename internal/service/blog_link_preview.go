@@ -73,6 +73,45 @@ func (s *shareService) GetLinkPreviews(ctx context.Context, uid int64, slugs []s
 		ordered = ordered[:previewSlugLimit]
 	}
 
+	// Nothing parseable means nothing to look up: return before loading the index, which is
+	// what keeps a body full of hand-written /blog/ links from costing a share-list read.
+	//
+	// 没有任何可解析目标就意味着无需查询：在加载索引之前返回，这正是正文里满是手写
+	// /blog/ 链接时不会多付一次分享列表读取的原因。
+	parseable := false
+	for _, slug := range ordered {
+		if _, ok := shareIDFromSlug(slug); ok {
+			parseable = true
+			break
+		}
+	}
+	if !parseable {
+		return out, nil
+	}
+
+	idx, err := s.localGraphIndex(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	return s.linkPreviewsFromIndex(ctx, uid, idx, ordered), nil
+}
+
+// linkPreviewsFromIndex builds the preview map from an already-loaded index.
+//
+// The article page loads the index once for its graphs and hands the same one here, so previews
+// cost no second share-list read. The public behaviour is unchanged: only published notes get an
+// entry, and an unknown slug simply has none.
+//
+// linkPreviewsFromIndex 从已加载的索引构建预览映射。
+//
+// 文章页为图谱加载一次索引，并把同一份传到这里，因此预览不需要第二次读分享列表。
+// 公开行为不变：只有已发布笔记有条目，未知 slug 干脆没有。
+func (s *shareService) linkPreviewsFromIndex(ctx context.Context, uid int64, idx *localGraphIndex, ordered []string) map[string]*dto.BlogPreviewDTO {
+	out := make(map[string]*dto.BlogPreviewDTO, len(ordered))
+	if idx == nil {
+		return out
+	}
+
 	// shareID → slug for the targets, so the index's metadata can be matched back to the slug the
 	// page asked about. The index is keyed by note id, and the slug encodes the share id.
 	//
@@ -87,12 +126,7 @@ func (s *shareService) GetLinkPreviews(ctx context.Context, uid int64, slugs []s
 		want[sid] = slug
 	}
 	if len(want) == 0 {
-		return out, nil
-	}
-
-	idx, err := s.loadLocalGraphIndex(ctx, uid)
-	if err != nil {
-		return nil, err
+		return out
 	}
 
 	// Vault names are resolved at most once per vault for this call. A page whose links all live
@@ -126,7 +160,7 @@ func (s *shareService) GetLinkPreviews(ctx context.Context, uid int64, slugs []s
 			Vault: nameFor(node.VaultID),
 		}
 	}
-	return out, nil
+	return out
 }
 
 // shareIDFromSlug extracts the share id from a blog slug of the form "<uid>.<sid>-<hmac>".

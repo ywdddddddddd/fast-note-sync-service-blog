@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
+	"github.com/haierkeys/fast-note-sync-service/internal/service"
 	pkgapp "github.com/haierkeys/fast-note-sync-service/pkg/app"
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
 )
@@ -299,6 +300,18 @@ func (h *BlogHandler) UpdateConfig(c *gin.Context) {
 		response.ToResponse(code.Failed.WithDetails(err.Error()))
 		return
 	}
+
+	// Every page carries the site title, the filing numbers, the graph switches and the feed
+	// shape, so a settings change invalidates all of them. The owner uid comes from the blog
+	// config rather than from the admin who pressed save: the caches are keyed by owner.
+	//
+	// 每个页面都带着站点标题、备案号、图谱开关与订阅源形状，因此一次设置变更会让它们全部失效。
+	// 所有者 uid 取自博客配置而不是按下保存的管理员：缓存按所有者键控。
+	blogOwner := cfg.UID
+	if blogOwner <= 0 {
+		blogOwner = 1
+	}
+	service.InvalidateBlogCaches(blogOwner)
 
 	response.ToResponse(code.SuccessUpdate.WithData(h.snapshot(c)))
 }

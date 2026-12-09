@@ -65,6 +65,32 @@ type UserShareRepository interface {
 	UpdateShortLink(ctx context.Context, uid int64, id int64, shortLink string) error
 	ListByUID(ctx context.Context, uid int64, sortBy string, sortOrder string, offset, limit int) ([]*UserShare, error)
 	CountByUID(ctx context.Context, uid int64) (int64, error)
+
+	// ListByUIDFiltered lists a user's shares with the two filters the management API exposes.
+	//
+	// vault, when not empty, keeps only shares whose resource lives in that vault: a note share
+	// whose note is in the vault, or a file share whose file is in it. includeRevoked widens the
+	// status filter from "active only" to "active and revoked", which is what a management view
+	// needs in order to show — and re-publish — a cancelled share.
+	//
+	// page is 1-based; pageSize <= 0 means "no limit", matching ListByUID's limit convention.
+	// Rows are ordered newest first (created_at DESC, id DESC); the filtered list deliberately
+	// has no caller-chosen sort, because the plugin that consumes it never asks for another one.
+	//
+	// ListByUIDFiltered 按管理接口暴露的两个条件列出用户的分享。
+	//
+	// vault 非空时只保留资源位于该仓库的分享：笔记分享看笔记所属仓库，文件分享看文件所属仓库。
+	// includeRevoked 把状态过滤从「仅有效」放宽到「有效 + 已撤销」，管理视图需要它才能看到
+	// ——并重新发布——一条已取消的分享。
+	//
+	// page 从 1 开始；pageSize <= 0 表示不限条数，与 ListByUID 的 limit 约定一致。
+	// 结果按创建时间倒序（created_at DESC, id DESC）；该过滤列表刻意不提供调用方指定排序，
+	// 因为消费它的插件从不要求别的排序。
+	ListByUIDFiltered(ctx context.Context, uid int64, vault string, includeRevoked bool, page, pageSize int) ([]*UserShare, error)
+
+	// CountByUIDFiltered counts the rows ListByUIDFiltered would return for the same filters.
+	// CountByUIDFiltered 统计 ListByUIDFiltered 在相同过滤条件下会返回的行数。
+	CountByUIDFiltered(ctx context.Context, uid int64, vault string, includeRevoked bool) (int64, error)
 	// ListActiveNoteResIDs returns note res_ids for all active shares of a user
 	// ListActiveNoteResIDs 返回该用户所有有效分享中 res_type='note' 的 res_id 列表
 	ListActiveNoteResIDs(ctx context.Context, uid int64) ([]int64, error)

@@ -1,4 +1,4 @@
-package routers
+﻿package routers
 
 import (
 	"bytes"
@@ -101,6 +101,45 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 		shareSvc.RecordBlogAccess(method, path, status, ms, ip, client)
 	}))
 
+	// Page views are reported by the page itself, after it has painted, rather than counted
+	// inside the render. A synchronous counter write was the one thing that made an article page
+	// impossible to cache: every request mutated the file the page had just been rendered from.
+	//
+	// Registered on the engine rather than on the blog group: the group carries the access
+	// recorder, and a beacon that appears in the visit log as its own page view would double
+	// every reader in the log and pollute the "top paths" list with /blog/visit.
+	//
+	// 页面浏览由页面自己在绘制完成后上报，而不是在渲染过程中计数。同步的计数写入正是让文章页
+	// 无法缓存的那一件事：每个请求都在改页面刚刚据以渲染的那个文件。
+	//
+	// 注册在 engine 而不是博客组上：那个组带着访问记录器，而一个以自身页面浏览身份出现在访问日志里的
+	// 信标，会让日志里每个读者都变成两条，并把 /blog/visit 塞进「热门路径」列表。
+	r.POST("/blog/visit", func(c *gin.Context) {
+		if _, ok := blogEnabled(c, appContainer); !ok {
+			return
+		}
+		slug := strings.TrimSpace(c.Query("slug"))
+		if slug == "" {
+			var in struct {
+				Slug string `json:"slug"`
+			}
+			if err := c.ShouldBindJSON(&in); err == nil {
+				slug = strings.TrimSpace(in.Slug)
+			}
+		}
+		// A visit is a page view, not a note lookup: the slug is only used to keep the
+		// per-page dedup key distinct, so an unknown slug is counted rather than rejected.
+		//
+		// 访问是页面浏览而不是笔记查找：slug 只用于区分逐页去重键，因此未知 slug 照常计数。
+		c.JSON(http.StatusOK, gin.H{"ok": true, "visits": service.QueueBlogVisit(slug, ident.identity(c))})
+	})
+
+	// The default share card, generated once at startup. Registered before "/blog/:slug" so the
+	// literal segment wins.
+	//
+	// 默认分享卡，启动时生成一次。注册在 "/blog/:slug" 之前，使字面段优先。
+	registerBlogOGDefaultRoute(blog, appContainer)
+
 	// Reactions. Public by design: a reader who can read the page is allowed to react to it, and
 	// requiring a token would mean the button only works for the author's own devices.
 	//
@@ -191,6 +230,9 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 	blog.GET("/blog/rss.xml", func(c *gin.Context) {
 		serveBlogFeed(c, appContainer, "")
 	})
+	blog.HEAD("/blog/rss.xml", func(c *gin.Context) {
+		serveBlogFeed(c, appContainer, "")
+	})
 
 	// Per-section feed. Every top-level section gets one automatically — the address is
 	// derived from the same taxonomy as /blog/c/<section>, so a folder appearing in the vault
@@ -203,12 +245,18 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 	blog.GET("/blog/c/:section/rss.xml", func(c *gin.Context) {
 		serveBlogFeed(c, appContainer, c.Param("section"))
 	})
+	blog.HEAD("/blog/c/:section/rss.xml", func(c *gin.Context) {
+		serveBlogFeed(c, appContainer, c.Param("section"))
+	})
 
 	// Graph fragment, loaded on demand by the article page's graph controls.
 	// Registered before "/blog/:slug" for the same reason as the feed.
 	// 图谱片段，由文章页的图谱控件按需加载。
 	// 与订阅源同理，注册在 "/blog/:slug" 之前。
 	blog.GET("/blog/graph", func(c *gin.Context) {
+		serveGraphFragment(c, appContainer)
+	})
+	blog.HEAD("/blog/graph", func(c *gin.Context) {
 		serveGraphFragment(c, appContainer)
 	})
 
@@ -245,7 +293,7 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 		serveBlogWalk(c, appContainer, shareSvc)
 	})
 
-	blog.GET("/blog", func(c *gin.Context) {
+	homeHandler := func(c *gin.Context) {
 		cfg, ok := blogEnabled(c, appContainer)
 		if !ok {
 			return
@@ -254,6 +302,8 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 		icp, mps, mpCode := blogFiling(cfg)
 		uid := blogUID(cfg.UID)
 		base := blogBaseURL(c, appContainer)
+
+		blogServeCached(c, uid, blogPageCacheKey("home", base, cfg), func() {
 
 		publishedOnly := !strings.EqualFold(strings.TrimSpace(cfg.GraphScope), "all")
 		maxNodes := cfg.MaxGraphNodes
@@ -283,13 +333,6 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 			}
 			home.Profile.Avatar = blogProfileAvatar(home.Profile.Avatar, siteAvatar)
 		}
-
-		// One visit per page render. It counts refreshes and crawlers too, which is why the label
-		// says 访问次数 rather than 阅读量 — see blogReactionLog.addVisit.
-		//
-		// 每次页面渲染计一次。它同样统计刷新与爬虫，这也是标签写「访问次数」而不是「阅读量」的原因——
-		// 见 blogReactionLog.addVisit。
-		shareSvc.AddBlogVisit()
 
 		// Reaction tallies are no longer read here: the card page shows no like count and its
 		// recommendation sheet shows folders, not articles.
@@ -325,6 +368,7 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 				Canonical:   homeURL,
 				Description: homeDesc,
 				FeedURL:     feedURL,
+				OGImage:     blogDefaultOGImage(base),
 				JSONLD:      blogHomeJSONLD(siteTitle, homeURL, homeDesc, len(home.Entries)),
 				CSS:         template.CSS(blogCSSServed()),
 				Pages:       home.Nav.Pages,
@@ -357,7 +401,15 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 		c.Header("Cache-Control", "public, max-age=60, s-maxage=120")
 		c.Status(http.StatusOK)
 		_, _ = c.Writer.Write(buf.Bytes())
-	})
+		})
+	}
+	blog.GET("/blog", homeHandler)
+	// HEAD is registered explicitly: gin does not answer a HEAD request from a GET route, so
+	// without this a head request to the origin port fell through to the API group's JSON 404.
+	//
+	// HEAD 显式注册：gin 不会用 GET 路由回答 HEAD 请求，因此缺了它，直接访问源站端口的
+	// HEAD 请求会掉进 API 组的 JSON 404。
+	blog.HEAD("/blog", homeHandler)
 
 	// ── List, section and archive pages ──
 	// ── 列表、版块与归档页 ──
@@ -369,15 +421,26 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 	// 注册在 "/blog/:slug" 之前，使这些静态段的意图不会含糊：gin 无论如何都优先静态子节点，
 	// 但顺序说明了 /blog/all 是一个页面，而不是一篇 slug 恰好叫 all 的笔记。
 	blog.GET("/blog/all", func(c *gin.Context) {
-		serveBlogList(c, appContainer, shareSvc, "", "", 1)
+		serveBlogListCached(c, appContainer, shareSvc, "", "", 1)
+	})
+	blog.HEAD("/blog/all", func(c *gin.Context) {
+		serveBlogListCached(c, appContainer, shareSvc, "", "", 1)
 	})
 	blog.GET("/blog/all/:page", func(c *gin.Context) {
 		if n, ok := blogPageParam(c, appContainer, "全部笔记"); ok {
-			serveBlogList(c, appContainer, shareSvc, "", "", n)
+			serveBlogListCached(c, appContainer, shareSvc, "", "", n)
+		}
+	})
+	blog.HEAD("/blog/all/:page", func(c *gin.Context) {
+		if n, ok := blogPageParam(c, appContainer, "全部笔记"); ok {
+			serveBlogListCached(c, appContainer, shareSvc, "", "", n)
 		}
 	})
 	blog.GET("/blog/c/:section", func(c *gin.Context) {
-		serveBlogList(c, appContainer, shareSvc, c.Param("section"), "", 1)
+		serveBlogListCached(c, appContainer, shareSvc, c.Param("section"), "", 1)
+	})
+	blog.HEAD("/blog/c/:section", func(c *gin.Context) {
+		serveBlogListCached(c, appContainer, shareSvc, c.Param("section"), "", 1)
 	})
 	// The second segment after /blog/c/<section> is either a page number or a sub-section name.
 	//
@@ -398,18 +461,38 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 				blogPageParam(c, appContainer, "版块")
 				return
 			}
-			serveBlogList(c, appContainer, shareSvc, section, "", n)
+			serveBlogListCached(c, appContainer, shareSvc, section, "", n)
 			return
 		}
-		serveBlogList(c, appContainer, shareSvc, section, seg, 1)
+		serveBlogListCached(c, appContainer, shareSvc, section, seg, 1)
+	})
+	blog.HEAD("/blog/c/:section/:seg", func(c *gin.Context) {
+		section, seg := c.Param("section"), c.Param("seg")
+		if n, err := strconv.Atoi(seg); err == nil {
+			if n < 1 {
+				blogPageParam(c, appContainer, "版块")
+				return
+			}
+			serveBlogListCached(c, appContainer, shareSvc, section, "", n)
+			return
+		}
+		serveBlogListCached(c, appContainer, shareSvc, section, seg, 1)
 	})
 	blog.GET("/blog/c/:section/:seg/:page", func(c *gin.Context) {
 		if n, ok := blogPageParam(c, appContainer, c.Param("seg")); ok {
-			serveBlogList(c, appContainer, shareSvc, c.Param("section"), c.Param("seg"), n)
+			serveBlogListCached(c, appContainer, shareSvc, c.Param("section"), c.Param("seg"), n)
+		}
+	})
+	blog.HEAD("/blog/c/:section/:seg/:page", func(c *gin.Context) {
+		if n, ok := blogPageParam(c, appContainer, c.Param("seg")); ok {
+			serveBlogListCached(c, appContainer, shareSvc, c.Param("section"), c.Param("seg"), n)
 		}
 	})
 	blog.GET("/blog/archives", func(c *gin.Context) {
-		serveBlogArchives(c, appContainer, shareSvc)
+		serveBlogArchivesCached(c, appContainer, shareSvc)
+	})
+	blog.HEAD("/blog/archives", func(c *gin.Context) {
+		serveBlogArchivesCached(c, appContainer, shareSvc)
 	})
 
 	// Page aliases. Registered before the :slug catch-all for readability; gin's tree prefers a
@@ -421,11 +504,14 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 	for _, alias := range blogPageRouteAliases() {
 		alias := alias
 		blog.GET("/blog/"+alias, func(c *gin.Context) {
-			serveBlogPage(c, appContainer, shareSvc, alias)
+			serveBlogPageCached(c, appContainer, shareSvc, alias)
+		})
+		blog.HEAD("/blog/"+alias, func(c *gin.Context) {
+			serveBlogPageCached(c, appContainer, shareSvc, alias)
 		})
 	}
 
-	blog.GET("/blog/:slug", func(c *gin.Context) {
+	postHandler := func(c *gin.Context) {
 		cfg, ok := blogEnabled(c, appContainer)
 		if !ok {
 			return
@@ -440,6 +526,8 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 		// 是绝对地址。文章页依然不组装任何首页数据集。
 		base := blogBaseURL(c, appContainer)
 		slug := c.Param("slug")
+
+		blogServeCached(c, uid, blogPageCacheKey("post", slug, base, cfg), func() {
 
 		post, err := shareSvc.RenderBlogBySlug(c.Request.Context(), slug)
 		if err != nil {
@@ -461,12 +549,12 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 			return
 		}
 
-		// The visit is counted only after the note was found and rendered, so a 404 does not
-		// inflate the figure. A reader who mistypes an address has not visited anything.
+		// The visit is no longer counted here. It used to be a synchronous file write on the
+		// render path, which made the page uncacheable; the page now reports its own view with a
+		// beacon after it paints (see the article template), and /blog/visit batches the write.
 		//
-		// 只有在笔记确实找到并渲染之后才计数，使 404 不会把数字抬高。
-		// 打错地址的读者并没有访问到任何东西。
-		shareSvc.AddBlogVisit()
+		// 访问不再在这里计数。它过去是渲染路径上的一次同步文件写入，使页面无法缓存；
+		// 现在由页面在绘制完成后用信标自行上报（见文章模板），由 /blog/visit 批量落盘。
 
 		// Reactions for the interaction bar. Read once per render: the article view needs this
 		// note's tally, and reading the whole file is the only shape the store offers.
@@ -580,10 +668,25 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 		localGraphData := map[int]template.JS{}
 		localDepth := blogLocalGraphDepth(cfg)
 		showLocal := cfg.ShowGraph
+		// One index load for the whole article page. The three graph depths and the hover-card
+		// previews used to load the published-note index four times; the bundle loads it once
+		// and derives all four results from it.
+		//
+		// 整个文章页只加载一次索引。三个图深度与悬停卡片预览过去会加载四次已发布笔记索引；
+		// 这个 bundle 只加载一次，并从它派生出全部四个结果。
+		depths := []int{}
 		if showLocal {
-			for d := blogLocalDepthMin; d <= blogLocalDepthMax; d++ {
-				graph, gerr := shareSvc.GetLocalGraph(c.Request.Context(), slug, d, cfg.MaxGraphNodes)
-				if gerr != nil || graph == nil || len(graph.Nodes) <= 1 {
+			depths = []int{blogLocalDepthMin, 2, blogLocalDepthMax}
+		}
+		previewSlugs := blogLinkSlugs(body)
+		var graphBundle *service.BlogArticleGraphBundle
+		if len(depths) > 0 || len(previewSlugs) > 0 {
+			graphBundle, _ = service.LoadBlogArticleGraphs(shareSvc, c.Request.Context(), uid, slug, depths, cfg.MaxGraphNodes, previewSlugs)
+		}
+		if graphBundle != nil && showLocal {
+			for _, d := range depths {
+				graph := graphBundle.Graphs[d]
+				if graph == nil || len(graph.Nodes) <= 1 {
 					// A graph of one node is the article itself — nothing to show.
 					// 只有一个节点的图就是文章本身——没有可展示的内容。
 					if d == localDepth {
@@ -602,6 +705,10 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 			if len(localGraphData) == 0 {
 				showLocal = false
 			}
+		}
+		previewJSON := template.JS("")
+		if graphBundle != nil {
+			previewJSON = linkPreviewJSONFrom(graphBundle.Previews)
 		}
 
 		postURL := strings.TrimRight(base, "/") + "/blog/" + slug
@@ -645,7 +752,7 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 			Description: postDesc,
 			FeedURL:     strings.TrimRight(base, "/") + "/blog/rss.xml",
 			JSONLD:      blogPostJSONLD(siteTitle, post.Title, postURL, postDesc, post.CreatedAt),
-			OGImage:     blogShareImage(base, post.Cover),
+			OGImage:     blogOGImageOr(base, post.Cover),
 			CSS:         template.CSS(postCSS),
 			Nav:         nav,
 			Pages:       pages,
@@ -681,7 +788,7 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 			GraphEngineJS:    graphEngineJS(), //nolint:gosec // static constant with an asset fingerprint
 			GraphDataByDepth: localGraphData,
 			GraphDepths:      sortedDepths(localGraphData),
-			PreviewJSON:      linkPreviewJSON(shareSvc, c, cfg, body),
+			PreviewJSON:      previewJSON,
 			PreviewJS:        template.JS(blogLinkPreviewJS),
 		}); perr != nil {
 			blogFail(c, appContainer, perr.Error())
@@ -692,6 +799,52 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 		c.Header("Cache-Control", "public, max-age=60, s-maxage=120")
 		c.Status(http.StatusOK)
 		_, _ = c.Writer.Write(pbuf.Bytes())
+		})
+	}
+	blog.GET("/blog/:slug", postHandler)
+	blog.HEAD("/blog/:slug", postHandler)
+}
+
+// serveBlogListCached runs the list page behind the render cache.
+//
+// The wrapper exists so the page handler keeps its shape: it still calls blogEnabled and writes
+// its own errors, and the cache only decides whether that work runs at all.
+//
+// serveBlogListCached 在渲染缓存之后运行列表页。
+//
+// 这层包装让页面处理函数保持原形：它照旧调用 blogEnabled 并写出自己的错误，缓存只决定这些工作
+// 是否真的执行。
+func serveBlogListCached(c *gin.Context, appContainer *app.App, shareSvc service.ShareService, section, sub string, page int) {
+	cfg, ok := blogEnabled(c, appContainer)
+	if !ok {
+		return
+	}
+	blogServeCached(c, blogUID(cfg.UID), blogPageCacheKey("list", section, sub, page, blogBaseURL(c, appContainer), cfg), func() {
+		serveBlogList(c, appContainer, shareSvc, section, sub, page)
+	})
+}
+
+// serveBlogArchivesCached runs the archive page behind the render cache.
+// serveBlogArchivesCached 在渲染缓存之后运行归档页。
+func serveBlogArchivesCached(c *gin.Context, appContainer *app.App, shareSvc service.ShareService) {
+	cfg, ok := blogEnabled(c, appContainer)
+	if !ok {
+		return
+	}
+	blogServeCached(c, blogUID(cfg.UID), blogPageCacheKey("archives", blogBaseURL(c, appContainer), cfg), func() {
+		serveBlogArchives(c, appContainer, shareSvc)
+	})
+}
+
+// serveBlogPageCached runs a page-note alias behind the render cache.
+// serveBlogPageCached 在渲染缓存之后运行页面笔记别名。
+func serveBlogPageCached(c *gin.Context, appContainer *app.App, shareSvc service.ShareService, alias string) {
+	cfg, ok := blogEnabled(c, appContainer)
+	if !ok {
+		return
+	}
+	blogServeCached(c, blogUID(cfg.UID), blogPageCacheKey("page", alias, blogBaseURL(c, appContainer), cfg), func() {
+		serveBlogPage(c, appContainer, shareSvc, alias)
 	})
 }
 
@@ -1037,6 +1190,7 @@ func serveBlogPage(c *gin.Context, appContainer *app.App, shareSvc service.Share
 		Description:     desc,
 		FeedURL:         strings.TrimRight(base, "/") + "/blog/rss.xml",
 		JSONLD:          blogPostJSONLD(siteTitle, pageTitle, pageURL, desc, page.UpdatedAt),
+		OGImage:         blogDefaultOGImage(base),
 		CSS:             template.CSS(blogCSSServed()),
 		PageTitle:       pageTitle,
 		PageAlias:       page.Alias,
@@ -1160,6 +1314,91 @@ func blogClampDepth(d int) int {
 		return 3
 	}
 	return d
+}
+
+// blogPageCacheKey builds the render-cache key for one page.
+//
+// The base URL is part of it because the same process can serve several hostnames, and every
+// page embeds its own absolute canonical address. The config fingerprint covers the switches a
+// page renders differently; a settings change also flushes the cache, so the fingerprint is a
+// second line of defence for a config edited on disk and reloaded.
+//
+// blogPageCacheKey 构建单个页面的渲染缓存键。
+//
+// base URL 是键的一部分，因为同一进程可能服务多个域名，而每个页面都内嵌自己的绝对 canonical 地址。
+// 配置指纹覆盖页面渲染时会不同的开关；设置变更本身也会刷新缓存，因此指纹只是「配置在磁盘上被改
+// 并重新加载」时的第二道防线。
+// blogServeCached runs a page handler behind the shared SSR render cache.
+//
+// The cache itself lives in the service package because the invalidation hook is installed
+// there; this thin alias keeps the router's call sites readable and gives the router one place
+// to change if the cache ever moves.
+//
+// blogServeCached 在共用的 SSR 渲染缓存之后运行页面处理函数。
+//
+// 缓存本身位于 service 包，因为失效钩子装在那里；这层薄别名让路由层的调用点保持可读，
+// 并在缓存将来迁移时只留一处需要改。
+func blogServeCached(c *gin.Context, uid int64, cacheKey string, render func()) {
+	service.ServeBlogCachedOrRender(c, uid, cacheKey, render)
+}
+
+func blogPageCacheKey(kind string, parts ...any) string {
+	var b strings.Builder
+	b.WriteString(kind)
+	for _, p := range parts {
+		b.WriteByte('|')
+		switch v := p.(type) {
+		case string:
+			b.WriteString(v)
+		case *blogRuntimeConfig:
+			b.WriteString(blogConfigFingerprint(v))
+		default:
+			b.WriteString(fmt.Sprintf("%v", v))
+		}
+	}
+	return b.String()
+}
+
+func blogConfigFingerprint(cfg *blogRuntimeConfig) string {
+	if cfg == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s|%t|%s|%d|%t|%d|%s|%d|%d|%s|%s|%s",
+		cfg.Title, blogIndexable(cfg.Indexable), cfg.GraphScope, cfg.MaxGraphNodes,
+		cfg.ShowGraph, cfg.LocalGraphDepth, cfg.FeedMode, cfg.FeedRecentDays, cfg.FeedMaxItems,
+		cfg.ICP, cfg.MPS, cfg.MPSCode)
+}
+
+// blogLinkSlugs pulls the internal article slugs out of a rendered body, capped and de-duplicated.
+//
+// It is the extraction half of the hover-card island, split out so the article page can hand the
+// same list to the one bundle call that also builds the graphs.
+//
+// blogLinkSlugs 从已渲染正文中取出内部文章 slug，去重并限流。
+//
+// 它是悬停卡片数据岛的提取部分，拆出来是为了让文章页把同一份清单交给同时构建图谱的那一次
+// bundle 调用。
+func blogLinkSlugs(body string) []string {
+	if body == "" {
+		return nil
+	}
+	seen := make(map[string]struct{}, 16)
+	slugs := make([]string, 0, 16)
+	for _, m := range blogLinkHrefRegex.FindAllStringSubmatch(body, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		slug := m[1]
+		if _, dup := seen[slug]; dup {
+			continue
+		}
+		seen[slug] = struct{}{}
+		slugs = append(slugs, slug)
+		if len(slugs) >= blogPreviewMaxLinks {
+			break
+		}
+	}
+	return slugs
 }
 
 // blogFiling trims the configured filing numbers and returns the footer values.

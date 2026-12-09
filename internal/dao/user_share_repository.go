@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/haierkeys/fast-note-sync-service/internal/domain"
@@ -163,7 +164,7 @@ func (r *userShareRepository) GetByResAnyStatus(ctx context.Context, uid int64, 
 // cleared (a re-share means "publish publicly" — drop any legacy single-page-share password),
 // and updated_at bumped, which a single-column Update would not touch.
 // ReviveShare 原地复活一条分享记录用于复用优先：状态改回有效，有效期按新请求重置
-//（零值=永久），清空密码（再次分享=公开语义，去掉单页分享时代遗留的密码），
+// （零值=永久），清空密码（再次分享=公开语义，去掉单页分享时代遗留的密码），
 // 并同步 updated_at——单列 Update 不会触发时间戳更新。
 func (r *userShareRepository) ReviveShare(ctx context.Context, uid int64, id int64, expiresAt time.Time) error {
 	return r.dao.ExecuteWrite(ctx, uid, r, func(db *gorm.DB) error {
@@ -282,6 +283,77 @@ func (r *userShareRepository) UpdateExpiresAt(ctx context.Context, uid int64, id
 func (r *userShareRepository) CountByUID(ctx context.Context, uid int64) (int64, error) {
 	us := r.userShare(uid).UserShare
 	return us.WithContext(ctx).Where(us.UID.Eq(uid), us.Status.Eq(domain.UserShareStatusActive)).Count()
+}
+
+// filteredShareQuery is the WHERE clause shared by ListByUIDFiltered and CountByUIDFiltered, so
+// the page and the total it is a page of can never disagree about what they are counting.
+//
+// filteredShareQuery 是 ListByUIDFiltered 与 CountByUIDFiltered 共用的 WHERE 子句，
+// 因此一页数据与它的总数不可能对「在数什么」产生分歧。
+func (r *userShareRepository) filteredShareQuery(ctx context.Context, uid int64, vault string, includeRevoked bool) *gorm.DB {
+	us := r.userShare(uid).UserShare
+	db := us.WithContext(ctx).UnderlyingDB().Model(&model.UserShare{}).Where("uid = ?", uid)
+
+	if includeRevoked {
+		db = db.Where("status IN ?", []int64{domain.UserShareStatusActive, domain.UserShareStatusRevoked})
+	} else {
+		db = db.Where("status = ?", domain.UserShareStatusActive)
+	}
+
+	if v := strings.TrimSpace(vault); v != "" {
+		// The share row carries no vault id: it points at a note or a file, and the vault lives
+		// on those rows. Two subqueries keep the filter in one statement instead of a round trip
+		// per share. The OR carries its own parentheses so it cannot swallow the uid/status
+		// conditions above it — a raw condition with a bare OR would.
+		//
+		// 分享行不带 vault id：它指向一条笔记或一个文件，仓库写在那些行上。两个子查询把过滤留在
+		// 一条语句里，而不是每条分享一次往返。OR 自带括号，因此不会吞掉上面的 uid/status 条件
+		// ——一条裸 OR 的原始条件会。
+		const vaultNotes = "SELECT id FROM note WHERE vault_id IN (SELECT id FROM vault WHERE vault = ?)"
+		const vaultFiles = "SELECT id FROM file WHERE vault_id IN (SELECT id FROM vault WHERE vault = ?)"
+		db = db.Where(
+			"((res_type = ? AND res_id IN ("+vaultNotes+")) OR (res_type = ? AND res_id IN ("+vaultFiles+")))",
+			"note", v, "file", v,
+		)
+	}
+	return db
+}
+
+// ListByUIDFiltered lists a user's shares with the vault and status filters the management API
+// exposes. page is 1-based; pageSize <= 0 means "no limit".
+//
+// ListByUIDFiltered 按管理接口暴露的仓库与状态条件列出用户的分享。
+// page 从 1 开始；pageSize <= 0 表示不限条数。
+func (r *userShareRepository) ListByUIDFiltered(ctx context.Context, uid int64, vault string, includeRevoked bool, page, pageSize int) ([]*domain.UserShare, error) {
+	q := r.filteredShareQuery(ctx, uid, vault, includeRevoked).
+		Order("created_at DESC").
+		Order("id DESC")
+	if pageSize > 0 {
+		if page < 1 {
+			page = 1
+		}
+		q = q.Limit(pageSize).Offset((page - 1) * pageSize)
+	}
+
+	var ms []*model.UserShare
+	if err := q.Find(&ms).Error; err != nil {
+		return nil, err
+	}
+	ds := make([]*domain.UserShare, 0, len(ms))
+	for _, m := range ms {
+		ds = append(ds, r.toDomain(m))
+	}
+	return ds, nil
+}
+
+// CountByUIDFiltered counts the rows ListByUIDFiltered would return for the same filters.
+// CountByUIDFiltered 统计 ListByUIDFiltered 在相同过滤条件下会返回的行数。
+func (r *userShareRepository) CountByUIDFiltered(ctx context.Context, uid int64, vault string, includeRevoked bool) (int64, error) {
+	var n int64
+	if err := r.filteredShareQuery(ctx, uid, vault, includeRevoked).Count(&n).Error; err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // ListActiveNoteResIDs returns note res_ids for all active shares of a user

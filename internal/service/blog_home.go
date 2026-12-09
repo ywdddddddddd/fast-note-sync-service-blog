@@ -1,4 +1,4 @@
-package service
+﻿package service
 
 import (
 	"context"
@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
+	"github.com/haierkeys/fast-note-sync-service/pkg/code"
 	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 )
 
@@ -38,14 +39,6 @@ var (
 	// 围栏代码块：其中的 # 不应被当成标签。
 	fenceRegex = regexp.MustCompile("(?s)```.*?```")
 
-	// Frontmatter tag lines: `tags: [a, b]` / `tags: a, b`
-	// frontmatter 的标签行。
-	fmTagLineRegex = regexp.MustCompile(`(?mi)^tags:[ \t]*(.+)$`)
-
-	// Inline tags: #标签, allowing CJK, letters, digits, _ - and / for nested tags.
-	// 正文内联标签，允许中文、字母数字、下划线、连字符与斜杠（层级标签）。
-	inlineTagRegex = regexp.MustCompile(`(?:^|[\s(（>])#([\p{Han}\p{L}\p{N}_][\p{Han}\p{L}\p{N}_/-]{0,49})`)
-
 	// Frontmatter block at the very beginning of a note.
 	// 笔记开头的 frontmatter 块。
 	frontmatterRegex = regexp.MustCompile(`(?s)\A\s*---\r?\n.*?\r?\n---\r?\n?`)
@@ -61,6 +54,29 @@ var (
 	mdWikiRegex    = regexp.MustCompile(`\[\[([^\]\|]+)(?:\|([^\]]*))?\]\]`)
 	mdEmphRegex    = regexp.MustCompile("[*_~`]{1,3}")
 	mdHRRegex      = regexp.MustCompile(`(?m)^\s{0,3}(?:---+|\*\*\*+|___+)\s*$`)
+
+	// Obsidian-specific noise that must not reach an excerpt or a feed description.
+	//
+	// Each of these is markup a reader never sees in Obsidian: a callout marker is replaced by
+	// the callout's title, a block id is an invisible anchor, a task box is drawn as a checkbox,
+	// a footnote marker is a superscript, and math delimiters are consumed by the renderer. In a
+	// plain-text excerpt they would appear literally, which is how the home page ended up
+	// advertising "[!NOTE]" and "^p-3f2a" as if they were words.
+	//
+	// Obsidian 专有噪声，绝不能进入摘要或订阅源描述。
+	//
+	// 这些都是读者在 Obsidian 里看不到的标记：callout 标记会被标题取代，块 ID 是不可见的锚点，
+	// 任务框会画成复选框，脚注标记是上标，公式定界符会被渲染器吃掉。在纯文本摘录里它们会原样出现，
+	// 首页曾经把「[!NOTE]」和「^p-3f2a」当作正文词展示，就是这么来的。
+	mdCalloutRegex  = regexp.MustCompile(`(?i)\[![A-Za-z]+\][+-]?`)
+	mdTaskRegex     = regexp.MustCompile(`(?m)^\s{0,3}(?:[-*+]|\d+\.)\s+\[[ xX]\]\s*`)
+	mdFootnoteRegex = regexp.MustCompile(`\[\^[^\]]*\]`)
+	mdBlockIDRegex  = regexp.MustCompile(`(?m)\s+\^p-[0-9A-Za-z-]+\s*$`)
+	// Math delimiters are stripped but the formula text is kept: a reader who sees "$x^2$" in
+	// an excerpt sees markup, while "x^2" at least reads as the formula the author wrote.
+	// 公式定界符被去掉，但公式文本保留：摘录里看到 "$x^2$" 是标记，而 "x^2" 至少还是作者写的公式。
+	mdMathBlockRegex  = regexp.MustCompile(`(?s)\$\$(.*?)\$\$`)
+	mdMathInlineRegex = regexp.MustCompile(`\$(\S(?:[^$\n]*\S)?)\$`)
 
 	// Raw HTML leaks into excerpts unless it is stripped: a note may *start* with a table, so the
 	// excerpt showed the literal text "&lt;table&gt;&lt;thead&gt;…" once Go escaped it. Nine of the
@@ -126,6 +142,12 @@ func blogPlainText(content string, limit int) string {
 	s = mdLinkRegex.ReplaceAllString(s, "$1")
 	s = mdHeadingRegex.ReplaceAllString(s, "")
 	s = mdQuoteRegex.ReplaceAllString(s, "")
+	s = mdCalloutRegex.ReplaceAllString(s, "")
+	s = mdTaskRegex.ReplaceAllString(s, "")
+	s = mdFootnoteRegex.ReplaceAllString(s, "")
+	s = mdBlockIDRegex.ReplaceAllString(s, " ")
+	s = mdMathBlockRegex.ReplaceAllString(s, "$1")
+	s = mdMathInlineRegex.ReplaceAllString(s, "$1")
 	s = mdListRegex.ReplaceAllString(s, "")
 	s = mdEmphRegex.ReplaceAllString(s, "")
 	s = strings.Join(strings.Fields(s), " ")
@@ -191,32 +213,6 @@ func blogCountChars(content string) int {
 	s = frontmatterRegex.ReplaceAllString(s, "")
 	s = mdEmphRegex.ReplaceAllString(s, "")
 	return len([]rune(strings.Join(strings.Fields(s), "")))
-}
-
-// blogParseTags extracts tags from frontmatter and inline `#tag` occurrences.
-// blogParseTags 从 frontmatter 与正文内联 #标签 中提取标签。
-func blogParseTags(content string) map[string]int {
-	out := make(map[string]int)
-
-	for _, m := range fmTagLineRegex.FindAllStringSubmatch(content, 8) {
-		raw := strings.Trim(strings.TrimSpace(m[1]), "[]")
-		// Tolerate both `tags: [a, b]` and a single value.
-		for _, t := range strings.Split(raw, ",") {
-			t = strings.Trim(strings.TrimSpace(t), `"'`)
-			if t != "" && !strings.ContainsAny(t, " \t") && blogIsMeaningfulTag(t) {
-				out[t]++
-			}
-		}
-	}
-
-	body := fenceRegex.ReplaceAllString(content, " ")
-	for _, m := range inlineTagRegex.FindAllStringSubmatch(body, -1) {
-		tag := strings.Trim(m[1], "/-")
-		if blogIsMeaningfulTag(tag) {
-			out[tag]++
-		}
-	}
-	return out
 }
 
 // Page-note markers. A note carrying `page: about` is a *page*, not an article: it renders at an
@@ -373,26 +369,6 @@ func blogNavName(dir string) string {
 	return filepath.Base(dir)
 }
 
-// blogIsMeaningfulTag rejects text that parses like a tag but is really note numbering.
-//
-// Notes in this vault are frequently titled "10.热牙胶" / "2.根管冲洗". Those bare numbers were
-// showing up in the tag cloud as tags, which is noise rather than signal. A tag must contain
-// at least one letter (CJK counts as a letter), so pure-digit and pure-punctuation values are
-// dropped.
-//
-// blogIsMeaningfulTag 过滤掉"看起来像标签但其实是笔记编号"的内容。
-//
-// 这个笔记库里大量文件名为「10.热牙胶」「2.根管冲洗」这类编号，裸数字此前被当成标签显示在标签云里，
-// 属于噪声而非信息。因此要求标签至少包含一个字母（中文按字母计），纯数字与纯符号一律剔除。
-func blogIsMeaningfulTag(tag string) bool {
-	for _, r := range tag {
-		if unicode.IsLetter(r) {
-			return true
-		}
-	}
-	return false
-}
-
 // blogNaturalLess compares two labels with numeric awareness, so "9." sorts before "10."
 // instead of after it. Plain lexicographic order puts "10." before "2." — which is exactly the
 // ordering bug seen in the sidebar.
@@ -448,7 +424,6 @@ type blogHomeSource struct {
 	CreatedAt string
 	Summary   string
 	Words     int
-	Tags      []string
 	// Page is the page alias this note declares ("about" / "friends"), or "" for an article.
 	// The list is built once and then filtered — it is not dropped here — because transclusion
 	// must still be able to embed a page into another note.
@@ -464,6 +439,13 @@ type blogHomeSource struct {
 	//
 	// Cover 是作者声明的封面，已经解析为可访问的 URL；没有声明或文件找不到时为 nil。
 	Cover *blogCover
+	// Locked records that the share is password-protected. Such a share must never reach a public
+	// page; loadBlogSources already drops it, and this field lets each consumer re-check the
+	// invariant on its own instead of trusting the loader.
+	//
+	// Locked 记录该分享受密码保护。这类分享绝不能进入公开页面；loadBlogSources 已经丢弃它，
+	// 而这个字段让每个消费者可以自行复查这条不变量，而不是信任加载器。
+	Locked bool
 }
 
 // loadBlogSources resolves every published note the blog may render.
@@ -484,10 +466,24 @@ func (s *shareService) loadBlogSources(ctx context.Context, uid int64) ([]*blogH
 	vaultNames := make(map[int64]string)
 	sources := make([]*blogHomeSource, 0, len(shares))
 	seenPath := make(map[string]struct{})
+	// tagCount is kept in the signature because the source cache and every caller read it, but
+	// nothing fills it any more: the tag cloud was removed from every template, and parsing
+	// frontmatter plus inline #tags for every note was a measurable slice of the cold render.
+	//
+	// tagCount 保留在签名里，因为来源缓存与每个调用方都会读它，但已经没有任何东西填充它：
+	// 标签云已从所有模板移除，而为每篇笔记解析 frontmatter 与行内 #标签 在冷渲染里占了可观的一块。
 	tagCount := make(map[string]int)
 
 	for _, sh := range shares {
-		if !s.isShareUsable(sh) || sh.ResType != "note" {
+		// A password-protected share is a private single-page share: its reader proved they know
+		// the password. The blog is unauthenticated by definition, so such a share must never be
+		// listed or rendered here — not even as a title. The check is written out explicitly
+		// rather than delegated to a helper so this file on its own guarantees zero leakage.
+		//
+		// 带密码的分享是私密的单页分享：它的读者证明过自己知道密码。博客按定义是无认证的，
+		// 因此这类分享绝不能在这里被列出或渲染——连标题都不行。这里把判断直接写出来而不是
+		// 委托给辅助函数，使这个文件本身就能保证零泄露。
+		if !s.isShareUsable(sh) || sh.ResType != "note" || strings.TrimSpace(sh.Password) != "" {
 			continue
 		}
 		note, err := s.noteRepo.GetByID(ctx, sh.ResID, uid)
@@ -563,6 +559,7 @@ func (s *shareService) loadBlogSources(ctx context.Context, uid int64) ([]*blogH
 			Words:     blogCountChars(note.Content),
 			Page:      blogNotePage(note.Content),
 			Avatar:    blogNoteAvatar(note.Content),
+			Locked:    strings.TrimSpace(sh.Password) != "",
 		}
 
 		// Cover resolution is deliberately best-effort and silent: a note whose cover points at
@@ -581,11 +578,7 @@ func (s *shareService) loadBlogSources(ctx context.Context, uid int64) ([]*blogH
 				}
 			}
 		}
-		for tag, n := range blogParseTags(note.Content) {
-			tagCount[tag] += n
-			src.Tags = append(src.Tags, tag)
-		}
-		sort.Strings(src.Tags)
+
 		sources = append(sources, src)
 	}
 
@@ -644,24 +637,45 @@ func pageNote(sources []*blogHomeSource, alias string) (*blogHomeSource, int) {
 
 // GetBlogHome assembles every dataset the blog home page renders.
 //
-// publishedOnly restricts the knowledge graph to notes that are themselves published. That is
-// the default because the blog is public: drawing the full vault would leak the titles of notes
-// the user never chose to publish.
+// It no longer builds the knowledge graph or the tag cloud. The card page renders neither, and
+// both were the expensive half of the assembly: one outlink query per published note plus a
+// 1100-iteration force layout, and a frontmatter/inline-tag parse per note. The graph now lives
+// behind GetGlobalBlogGraph, which only /blog/graph?scope=global calls.
+//
+// publishedOnly and maxNodes are kept in the signature because the ShareService interface and
+// its callers still pass them; this function ignores both. Removing them is a separate change
+// that would touch the interface file owned by another workstream.
 //
 // GetBlogHome 组装博客首页所需的全部数据。
-// publishedOnly 把知识图谱限制在「本身已发布」的笔记上。这是默认行为，因为博客是公开页面：
-// 若绘制整个仓库，会泄露用户并未选择公开的笔记标题。
+//
+// 它不再构建知识图谱或标签云。名片页两者都不渲染，而它们正是这套组装里昂贵的另一半：
+// 每篇已发布笔记一次出链查询加 1100 轮力导向布局，以及每篇笔记一次 frontmatter/行内标签解析。
+// 图谱现在住在 GetGlobalBlogGraph 后面，只有 /blog/graph?scope=global 会调用它。
+//
+// publishedOnly 与 maxNodes 保留在签名里，因为 ShareService 接口与它的调用方仍在传；
+// 本函数忽略两者。移除它们是一次单独的改动，会触及其他工作线拥有的接口文件。
 func (s *shareService) GetBlogHome(ctx context.Context, uid int64, baseURL string, publishedOnly bool, maxNodes int) (*dto.BlogHomeDTO, error) {
-	all, tagCount, err := s.blogSources(ctx, uid)
+	_ = publishedOnly
+	_ = maxNodes
+	all, _, err := s.blogSources(ctx, uid)
 	if err != nil {
 		return nil, err
 	}
 	// Page notes are pages, not articles: they leave the entry list, the word count, the folder
-	// tree, the heat map and the graph here, and the feed follows because it is built from Entries.
-	// They remain reachable at their alias route.
+	// tree and the heat map here, and the feed follows because it is built from Entries. They
+	// remain reachable at their alias route.
 	//
-	// 页面笔记是「页面」而不是「文章」：它们在这里离开条目列表、字数统计、目录树、
-	// 热力图与图谱，而订阅源因为是按 Entries 构建的，也随之排除。它们仍可在别名路由上访问。
+	// The knowledge graph is deliberately not assembled here any more. It needed one outlink
+	// query per published note (125 on the reference vault) and a 1100-iteration force layout,
+	// and the card page renders neither: it is a name card, not a dashboard. The graph now lives
+	// behind GetGlobalBlogGraph, which only /blog/graph?scope=global calls.
+	//
+	// 页面笔记是「页面」而不是「文章」：它们在这里离开条目列表、字数统计、目录树与热力图，
+	// 而订阅源因为是按 Entries 构建的，也随之排除。它们仍可在别名路由上访问。
+	//
+	// 知识图谱刻意不再在这里组装。它需要为每篇已发布笔记发一次出链查询（参照仓库上是 125 次）
+	// 并做 1100 轮力导向布局，而名片页两者都不渲染：它是一张名片，不是仪表盘。
+	// 图谱现在住在 GetGlobalBlogGraph 后面，只有 /blog/graph?scope=global 会调用它。
 	sources := articlesOnly(all)
 
 	home := &dto.BlogHomeDTO{
@@ -677,114 +691,19 @@ func (s *shareService) GetBlogHome(ctx context.Context, uid int64, baseURL strin
 			Pages: blogPageLinks(all),
 		},
 		Entries: make([]*dto.BlogEntryDTO, 0, len(sources)),
-		Tags:    make([]*dto.BlogTagDTO, 0, len(tagCount)),
-		Stats:   &dto.BlogStatsDTO{Notes: len(sources), Tags: len(tagCount)},
-	}
-
-	// ── Knowledge graph edges (note_link is the real source of truth) ──
-	// ── 知识图谱的边（note_link 是真实的权威数据源）──
-	byHash := make(map[string]*blogHomeSource, len(sources))
-	byNoteID := make(map[int64]*blogHomeSource, len(sources))
-	for _, src := range sources {
-		if src.PathHash != "" {
-			byHash[src.PathHash] = src
-		}
-		// A wiki link is usually written as `[[note]]` or `[[folder/note]]` rather than as
-		// the full vault path, and it never carries the .md extension. The link table stores
-		// that raw text, so matching on src.PathHash alone resolved almost nothing — measured
-		// on this vault, 13 of 4666 link rows. Indexing every suffix variation lets a link
-		// resolve regardless of how much of the path its author typed.
+		// Tags are no longer derived on the read path. The tag cloud was removed from every
+		// template, and parsing frontmatter plus inline #tags for every note was a measurable
+		// slice of the cold render. The DTO field stays for compatibility and is empty.
 		//
-		// wiki 链接通常写成 `[[笔记]]` 或 `[[文件夹/笔记]]`，而不是完整仓库路径，并且从不
-		// 带 .md 后缀。链接表存的就是这段原始文本，所以只按 src.PathHash 匹配几乎解析不出
-		// 任何东西——实测本仓库 4666 条链接里只有 13 条。把每个后缀变体都索引进去，作者
-		// 写了多少层路径都能解析到同一篇笔记。
-		for _, variation := range util.GeneratePathVariations(src.Path) {
-			h := util.EncodeHash32(variation)
-			if h == "" {
-				continue
-			}
-			if _, exists := byHash[h]; !exists {
-				byHash[h] = src
-			}
-		}
-		byNoteID[src.NoteID] = src
-	}
-
-	linksOut := make(map[int64]int)
-	linksIn := make(map[int64]int)
-	graphEdges := make([]*dto.BlogGraphEdge, 0, 256)
-	graphNodes := make(map[int64]*dto.BlogGraphNode, len(sources))
-	extras := make(map[string]*dto.BlogGraphNode)
-
-	for _, src := range sources {
-		graphNodes[src.NoteID] = &dto.BlogGraphNode{
-			ID:    "n" + itoa(src.NoteID),
-			Label: src.Title,
-			URL:   "/blog/" + src.Slug,
-			Lit:   true,
-		}
-	}
-
-	for _, src := range sources {
-		if s.noteLinkRepo == nil {
-			break
-		}
-		out, err := s.noteLinkRepo.GetOutlinks(ctx, src.NoteID, uid)
-		if err != nil {
-			continue
-		}
-		seenTargets := make(map[string]struct{}, len(out))
-		for _, l := range out {
-			if l.IsEmbed {
-				continue // 嵌入不算知识关联 / embeds are not knowledge links
-			}
-			target, ok := byHash[l.TargetPathHash]
-			var targetID string
-			if ok {
-				if target.NoteID == src.NoteID {
-					continue // 自链不计入图谱边 / skip self-links
-				}
-				targetID = "n" + itoa(target.NoteID)
-				if _, dup := seenTargets[targetID]; dup {
-					continue
-				}
-				seenTargets[targetID] = struct{}{}
-				linksOut[src.NoteID]++
-				linksIn[target.NoteID]++
-			} else if publishedOnly {
-				continue // 目标未发布：不出现在公开图谱里 / target not published
-			} else {
-				// Unpublished neighbour: keep the node anonymous (label withheld) so the
-				// graph shows connectivity without leaking any unshared title.
-				// 未发布的邻居：保留为匿名节点（不给标题），让图谱体现连接关系但不泄露未分享标题。
-				key := "x_" + l.TargetPathHash
-				if _, seen := extras[key]; !seen {
-					extras[key] = &dto.BlogGraphNode{
-						ID:  "x" + l.TargetPathHash,
-						Lit: false,
-						Deg: 0,
-						URL: "",
-					}
-					extras[key].Label = "未公开笔记"
-				}
-				targetID = extras[key].ID
-				if _, dup := seenTargets[targetID]; dup {
-					continue
-				}
-				seenTargets[targetID] = struct{}{}
-			}
-			graphEdges = append(graphEdges, &dto.BlogGraphEdge{
-				Source: "n" + itoa(src.NoteID),
-				Target: targetID,
-			})
-		}
+		// 标签不再在读取路径上推导。标签云已从所有模板移除，而为每篇笔记解析 frontmatter 与
+		// 行内 #标签 在冷渲染里占了可观的一块。DTO 字段为兼容保留，值为空。
+		Tags:  []*dto.BlogTagDTO{},
+		Stats: &dto.BlogStatsDTO{Notes: len(sources)},
 	}
 
 	// ── Entries, folder tree, activity heat map, stats ──
 	// ── 条目、目录树、活跃度热力图、统计 ──
 	root := &blogTreeNode{name: "", children: map[string]*blogTreeNode{}}
-	totalLinks := 0
 	// Per-article dates — the hero's "last updated", the about card's date, the day counts and the
 	// heat map — are the article date (CreatedAt, see blogNoteDate), not the file's mtime. That is
 	// what keeps one note from appearing under two dates on one page.
@@ -810,8 +729,6 @@ func (s *shareService) GetBlogHome(ctx context.Context, uid int64, baseURL strin
 			Path:       src.Path,
 			Summary:    src.Summary,
 			Words:      src.Words,
-			LinksOut:   linksOut[src.NoteID],
-			LinksIn:    linksIn[src.NoteID],
 			CreatedAt:  src.CreatedAt,
 			Vault:      src.Vault,
 			Cover:      blogCoverDTO(src.Cover),
@@ -819,7 +736,6 @@ func (s *shareService) GetBlogHome(ctx context.Context, uid int64, baseURL strin
 			InitialHue: hue,
 		})
 		home.Stats.Words += src.Words
-		totalLinks += linksOut[src.NoteID]
 		if src.MTime > 0 && (earliestMTime == 0 || src.MTime < earliestMTime) {
 			earliestMTime = src.MTime
 		}
@@ -932,7 +848,6 @@ func (s *shareService) GetBlogHome(ctx context.Context, uid int64, baseURL strin
 		home.Pills = blogProfilePills(home.Profile, feed)
 	}
 
-	home.Stats.Links = totalLinks
 	home.Stats.Folders = root.folderCount()
 	home.Stats.WordsText = blogCountText(home.Stats.Words)
 	if home.Stats.Notes > 0 {
@@ -942,22 +857,127 @@ func (s *shareService) GetBlogHome(ctx context.Context, uid int64, baseURL strin
 		home.Stats.Updated = latestDate
 	}
 
-	// ── Tag cloud (most used first) ──
-	// ── 标签云（按使用次数降序）──
-	tags := make([]*dto.BlogTagDTO, 0, len(tagCount))
-	for name, n := range tagCount {
-		tags = append(tags, &dto.BlogTagDTO{Name: name, Count: n})
-	}
-	sort.Slice(tags, func(i, j int) bool {
-		if tags[i].Count != tags[j].Count {
-			return tags[i].Count > tags[j].Count
-		}
-		return tags[i].Name < tags[j].Name
-	})
-	home.Tags = tags
+	return home, nil
+}
 
-	// ── Graph layout ──
-	// ── 图谱布局 ──
+// GetGlobalBlogGraph builds the whole-site knowledge graph.
+//
+// It is the only caller of the per-note outlink query and the force layout now that the card
+// page no longer assembles a graph. /blog/graph?scope=global asks for it on demand, and the
+// result is cached by the router's render cache, so the cost is paid when a reader actually
+// opens the graph layer rather than on every visit to the home page.
+//
+// publishedOnly keeps the graph scoped to notes that are themselves published; when it is
+// false, links to unpublished notes become anonymous nodes so connectivity is visible without
+// leaking a title.
+//
+// GetGlobalBlogGraph 构建全站知识图谱。
+//
+// 名片页不再组装图谱之后，它是逐篇出链查询与力导向布局的唯一调用方。
+///blog/graph?scope=global 按需索取，结果由路由层的渲染缓存缓存，因此代价只在读者真正打开
+// 图谱浮层时支付，而不是每次访问首页都支付。
+//
+// publishedOnly 把图谱限制在本身已发布的笔记上；为 false 时，指向未发布笔记的链接会变成
+// 匿名节点，使连接关系可见而不泄露标题。
+func (s *shareService) GetGlobalBlogGraph(ctx context.Context, uid int64, publishedOnly bool, maxNodes int) (*dto.BlogGraphDTO, error) {
+	all, _, err := s.blogSources(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	sources := articlesOnly(all)
+
+	byHash := make(map[string]*blogHomeSource, len(sources))
+	for _, src := range sources {
+		if src.PathHash != "" {
+			byHash[src.PathHash] = src
+		}
+		// A wiki link is usually written as `[[note]]` or `[[folder/note]]` rather than as
+		// the full vault path, and it never carries the .md extension. The link table stores
+		// that raw text, so matching on src.PathHash alone resolved almost nothing — measured
+		// on this vault, 13 of 4666 link rows. Indexing every suffix variation lets a link
+		// resolve regardless of how much of the path its author typed.
+		//
+		// wiki 链接通常写成 `[[笔记]]` 或 `[[文件夹/笔记]]`，而不是完整仓库路径，并且从不
+		// 带 .md 后缀。链接表存的就是这段原始文本，所以只按 src.PathHash 匹配几乎解析不出
+		// 任何东西——实测本仓库 4666 条链接里只有 13 条。把每个后缀变体都索引进去，作者
+		// 写了多少层路径都能解析到同一篇笔记。
+		for _, variation := range util.GeneratePathVariations(src.Path) {
+			h := util.EncodeHash32(variation)
+			if h == "" {
+				continue
+			}
+			if _, exists := byHash[h]; !exists {
+				byHash[h] = src
+			}
+		}
+	}
+
+	graphEdges := make([]*dto.BlogGraphEdge, 0, 256)
+	graphNodes := make(map[int64]*dto.BlogGraphNode, len(sources))
+	extras := make(map[string]*dto.BlogGraphNode)
+
+	for _, src := range sources {
+		graphNodes[src.NoteID] = &dto.BlogGraphNode{
+			ID:    "n" + itoa(src.NoteID),
+			Label: src.Title,
+			URL:   "/blog/" + src.Slug,
+			Lit:   true,
+		}
+	}
+
+	for _, src := range sources {
+		if s.noteLinkRepo == nil {
+			break
+		}
+		out, err := s.noteLinkRepo.GetOutlinks(ctx, src.NoteID, uid)
+		if err != nil {
+			continue
+		}
+		seenTargets := make(map[string]struct{}, len(out))
+		for _, l := range out {
+			if l.IsEmbed {
+				continue // 嵌入不算知识关联 / embeds are not knowledge links
+			}
+			target, ok := byHash[l.TargetPathHash]
+			var targetID string
+			if ok {
+				if target.NoteID == src.NoteID {
+					continue // 自链不计入图谱边 / skip self-links
+				}
+				targetID = "n" + itoa(target.NoteID)
+				if _, dup := seenTargets[targetID]; dup {
+					continue
+				}
+				seenTargets[targetID] = struct{}{}
+			} else if publishedOnly {
+				continue // 目标未发布：不出现在公开图谱里 / target not published
+			} else {
+				// Unpublished neighbour: keep the node anonymous (label withheld) so the
+				// graph shows connectivity without leaking any unshared title.
+				// 未发布的邻居：保留为匿名节点（不给标题），让图谱体现连接关系但不泄露未分享标题。
+				key := "x_" + l.TargetPathHash
+				if _, seen := extras[key]; !seen {
+					extras[key] = &dto.BlogGraphNode{
+						ID:  "x" + l.TargetPathHash,
+						Lit: false,
+						Deg: 0,
+						URL: "",
+					}
+					extras[key].Label = "未公开笔记"
+				}
+				targetID = extras[key].ID
+				if _, dup := seenTargets[targetID]; dup {
+					continue
+				}
+				seenTargets[targetID] = struct{}{}
+			}
+			graphEdges = append(graphEdges, &dto.BlogGraphEdge{
+				Source: "n" + itoa(src.NoteID),
+				Target: targetID,
+			})
+		}
+	}
+
 	nodes := make([]*dto.BlogGraphNode, 0, len(graphNodes)+len(extras))
 	for _, n := range graphNodes {
 		nodes = append(nodes, n)
@@ -1013,16 +1033,32 @@ func (s *shareService) GetBlogHome(ctx context.Context, uid int64, baseURL strin
 		layoutGraph(nodes, graphEdges, gw, gh, 1100)
 	}
 
-	home.Graph = &dto.BlogGraphDTO{
+	return &dto.BlogGraphDTO{
 		Nodes:         nodes,
 		Edges:         graphEdges,
 		Width:         gw,
 		Height:        gh,
 		Truncated:     truncated,
 		PublishedOnly: publishedOnly,
-	}
+	}, nil
+}
 
-	return home, nil
+// LoadGlobalBlogGraph is the router-facing bridge to GetGlobalBlogGraph.
+//
+// The router holds a ShareService interface value, and the interface file belongs to another
+// workstream in this change, so the method is reached through a type assertion here instead of
+// widening the interface for one caller.
+//
+// LoadGlobalBlogGraph 是路由层调用 GetGlobalBlogGraph 的桥。
+//
+// 路由层持有 ShareService 接口值，而接口文件属于本次改动中的另一条工作线，因此这里用类型断言
+// 触达方法，而不是为一个调用方拓宽接口。
+func LoadGlobalBlogGraph(svc ShareService, ctx context.Context, uid int64, publishedOnly bool, maxNodes int) (*dto.BlogGraphDTO, error) {
+	s, ok := svc.(*shareService)
+	if !ok || s == nil {
+		return nil, code.ErrorShareNotFound
+	}
+	return s.GetGlobalBlogGraph(ctx, uid, publishedOnly, maxNodes)
 }
 
 // GetBlogNav returns only the folder navigation tree.

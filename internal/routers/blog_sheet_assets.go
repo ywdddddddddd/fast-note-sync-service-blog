@@ -1,4 +1,4 @@
-package routers
+﻿package routers
 
 // Bottom-sheet dragging for the five narrow-screen panels.
 //
@@ -40,7 +40,6 @@ const blogSheetScript = `
       if (a) return a;
     }
     if (body.classList.contains('drawer-toc') ||
-        body.classList.contains('drawer-hot') ||
         body.classList.contains('drawer-live')) {
       var r = document.querySelector('.rail');
       if (r) return r;
@@ -302,8 +301,7 @@ const blogSheetScript = `
     var el = activeSheet();
     if (!draggable(el)) return;
     if (el.classList.contains('graph-panel')) return;   // 图谱自己按 92% 打开 // graph opens tall
-    if (el.classList.contains('rail') && (document.body.classList.contains('drawer-hot') ||
-        document.body.classList.contains('drawer-live'))) return;   // 短面板不设高度
+    if (el.classList.contains('rail') && document.body.classList.contains('drawer-live')) return;   // 短面板不设高度
     setFrac(el, STOPS[0]);
   }
 
@@ -321,7 +319,7 @@ const blogSheetScript = `
   function watch() {
     var body = document.body;
     var sig = [body.classList.contains('drawer-nav'), body.classList.contains('drawer-toc'),
-               body.classList.contains('drawer-hot'), body.classList.contains('drawer-live')].join('');
+               body.classList.contains('drawer-live')].join('');
     if (sig !== lastSig) {
       lastSig = sig;
       if (!reduce) { resetOnOpen(); }
@@ -408,8 +406,7 @@ const blogSheetScript = `
     window.visualViewport.addEventListener('resize', function () {
       var el = activeSheet();
       if (!draggable(el)) return;
-      if (el.classList.contains('rail') && (document.body.classList.contains('drawer-hot') ||
-          document.body.classList.contains('drawer-live'))) return;
+      if (el.classList.contains('rail') && document.body.classList.contains('drawer-live')) return;
       var frac = currentVFrac(el);
       if (frac > 0.92) setFrac(el, 0.92);
     });

@@ -61,6 +61,12 @@ func initServices(cfg *AppConfig, infra *Infra, repos *Repositories, logger *zap
 				Password: cfg.ShortLink.Password,
 				Cloaking: cfg.ShortLink.Cloaking,
 				SigKey:   cfg.Security.ShareTokenKey,
+				// The rotated-away key is passed through so slugs issued before the rotation
+				// keep resolving; it is never used to sign.
+				//
+				// 轮换掉的旧密钥透传下去，使轮换前发出的 slug 继续可解析；它永远不会用于签发。
+				LegacySigKey:     cfg.ShortLink.LegacySigKey,
+				LegacyMaxShareID: cfg.ShortLink.LegacyMaxShareID,
 			},
 		},
 	}

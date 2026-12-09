@@ -56,4 +56,16 @@ type ShortLinkServiceConfig struct {
 	// SigKey 是内置短链 slug 的 HMAC 签名密钥，由基础设施层从 security.share-token-key 注入，
 	// 因此无需新增配置项。
 	SigKey string // Local short link signing key // 内置短链签名密钥
+
+	// LegacySigKey is the pre-rotation short link signing key. It is used for verification only,
+	// and only for shares at or below LegacyMaxShareID, so slugs issued before the key was
+	// rotated keep resolving while nothing new can be signed with the old key.
+	//
+	// LegacySigKey 是轮换前的短链签名密钥。它只用于验签，且只对 LegacyMaxShareID 及以下的分享生效，
+	// 使轮换前发出的 slug 继续可解析，同时旧密钥无法签发任何新东西。
+	LegacySigKey string
+
+	// LegacyMaxShareID bounds the legacy verification window; 0 means unbounded.
+	// LegacyMaxShareID 给旧密钥的验签范围设上界；0 表示不设上界。
+	LegacyMaxShareID int64
 }

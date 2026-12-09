@@ -1,4 +1,4 @@
-package routers
+﻿package routers
 
 import (
 	"fmt"
@@ -218,6 +218,12 @@ type blogHomeView struct {
 	Description string
 	FeedURL     string
 	JSONLD      template.JS
+	// OGImage is the absolute address of the link-preview picture. Every page now has one: when
+	// the note declares no cover, the site's generated brand card stands in.
+	//
+	// OGImage 是链接预览图片的绝对地址。现在每个页面都有：笔记没有声明封面时，由站点生成的
+	// 品牌卡替代。
+	OGImage string
 	// 备案号：空表示不渲染那一行。见 config.BlogConfig.ICP。
 	ICP     string
 	MPS     string
@@ -277,10 +283,10 @@ type blogPostView struct {
 	Description string
 	FeedURL     string
 	JSONLD      template.JS
-	// OGImage is the absolute address of the picture a link preview shows, or empty when the
-	// article has none a preview tool can use. See blogShareImage.
+	// OGImage is the absolute address of the picture a link preview shows. It is never empty:
+	// an article without a cover falls back to the site's generated card.
 	//
-	// OGImage 是链接预览所示图片的绝对地址；文章没有预览工具可用的图片时为空。见 blogShareImage。
+	// OGImage 是链接预览所示图片的绝对地址。它永不为空：没有封面的文章回退到站点生成的卡片。
 	OGImage string
 
 	// HasMath is true when the rendered body contains a formula. MathJax is a ~200 KB script,
@@ -340,9 +346,19 @@ type blogPostView struct {
 	// dashboard uses. It is deliberately not "this article's views": per-article view counts are
 	// not stored, and deriving one from the access log would present a 30-day window as a total.
 	//
+	// Because the page itself is cached, this figure can lag by up to one cache period (ten
+	// minutes) or until the next note write. That is the honest trade for a cacheable article:
+	// the alternative was a synchronous counter write on every render, which made the page
+	// uncacheable. The label already says 访问次数 rather than 阅读量 for the same reason — it
+	// is a site-wide tally, not a live per-page meter.
+	//
 	// Visits 是整个博客的累计访问次数，以与仪表盘相同的数字滚动呈现。
 	// 它刻意不是「本文浏览量」：逐篇浏览数并未存储，而从访问日志推导一个，
 	// 等于把一个 30 天的窗口当作总数展示。
+	//
+	// 因为页面本身被缓存，这个数字最多滞后一个缓存周期（十分钟），或直到下一次笔记写入。
+	// 这是一篇可缓存文章所付的诚实代价：另一种做法是每次渲染同步写一次计数，那会让页面无法缓存。
+	// 标签写「访问次数」而不是「阅读量」也是同一理由——它是全站合计，不是逐页实时仪表。
 	Visits int64
 	// ReactionJS is the particle engine plus the interaction bar's behaviour, injected as
 	// template.JS so html/template does not escape it.
@@ -538,6 +554,7 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
 <meta name="twitter:card" content="{{if .OGImage}}summary_large_image{{else}}summary{{end}}">
 <meta name="twitter:title" content="{{.PostTitle}}">
 <meta name="twitter:description" content="{{.Description}}">
+{{if .OGImage}}<meta name="twitter:image" content="{{.OGImage}}">{{end}}
 {{if .JSONLD}}<script type="application/ld+json">{{.JSONLD}}</script>{{end}}
 {{if .HasMath}}<!-- Formulas stay readable as LaTeX without JavaScript; KaTeX replaces them only when
      this article actually carries math. The assets are shipped in the binary under
@@ -1030,6 +1047,18 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
     });
   })();
   </script>
+<script>
+/* 访问计数由页面自己上报。渲染路径不再写文件，页面才能被缓存；信标在绘制完成后发出，
+   失败也不影响阅读。 */
+(function(){
+  try {
+    var slug = {{.ActiveSlug}};
+    var url = '/blog/visit?slug=' + encodeURIComponent(slug || '');
+    if (navigator.sendBeacon) { navigator.sendBeacon(url); return; }
+    fetch(url, { method: 'POST', keepalive: true });
+  } catch (e) {}
+})();
+</script>
 </body>
 </html>
 {{define "nav"}}` + blogNavPartial + `{{end}}` + blogNavTree + blogTopNav))
@@ -1172,6 +1201,12 @@ type blogPageView struct {
 	Description string
 	FeedURL     string
 	JSONLD      template.JS
+	// OGImage is the absolute address of the link-preview picture. Every page now has one: when
+	// the note declares no cover, the site's generated brand card stands in.
+	//
+	// OGImage 是链接预览图片的绝对地址。现在每个页面都有：笔记没有声明封面时，由站点生成的
+	// 品牌卡替代。
+	OGImage string
 
 	// HasMath mirrors the article page: MathJax is only referenced where a formula exists.
 	// HasMath 与文章页一致：只有存在公式时才引入 MathJax。
@@ -1228,9 +1263,11 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
 <meta property="og:description" content="{{.Description}}">
 <meta property="og:type" content="profile">
 {{if .Canonical}}<meta property="og:url" content="{{.Canonical}}">{{end}}
-<meta name="twitter:card" content="summary">
+{{if .OGImage}}<meta property="og:image" content="{{.OGImage}}">{{end}}
+<meta name="twitter:card" content="{{if .OGImage}}summary_large_image{{else}}summary{{end}}">
 <meta name="twitter:title" content="{{.PageTitle}}">
 <meta name="twitter:description" content="{{.Description}}">
+{{if .OGImage}}<meta name="twitter:image" content="{{.OGImage}}">{{end}}
 {{if .JSONLD}}<script type="application/ld+json">{{.JSONLD}}</script>{{end}}
 {{if .HasMath}}<link rel="stylesheet" href="/static/katex/katex.min.css?v=0.16.11">
 <script defer src="/static/katex/katex.min.js?v=0.16.11"></script>

@@ -1,6 +1,8 @@
 package routers
 
 import (
+	"bytes"
+	"compress/gzip"
 	"container/list"
 	"context"
 	_ "embed"
@@ -34,6 +36,38 @@ import (
 //go:embed assets/warp_flight.js
 var blogWarpFlightJS []byte
 
+// The bundle is 3.27 MB uncompressed. Compressing it once at first request and keeping the
+// result in memory turns every later transfer into roughly a third of that, and it costs one
+// pass at startup rather than one per reader. BestCompression rather than the default level:
+// the input never changes, so the extra CPU is paid once.
+//
+// 这个包未压缩时 3.27 MB。首次请求时压缩一次并把结果留在内存，使之后每次传输约为三分之一，
+// 代价是启动时一遍压缩而不是每个读者一遍。用 BestCompression 而不是默认级别：
+// 输入永不变化，因此多出的 CPU 只付一次。
+var (
+	blogWarpGzipOnce sync.Once
+	blogWarpGzipBody []byte
+)
+
+func blogWarpFlightGzip() []byte {
+	blogWarpGzipOnce.Do(func() {
+		var buf bytes.Buffer
+		zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+		if err != nil {
+			return
+		}
+		if _, err := zw.Write(blogWarpFlightJS); err != nil {
+			_ = zw.Close()
+			return
+		}
+		if err := zw.Close(); err != nil {
+			return
+		}
+		blogWarpGzipBody = buf.Bytes()
+	})
+	return blogWarpGzipBody
+}
+
 const (
 	blogWarpFlightURL   = "/blog/assets/warp-flight.js"
 	blogFlyAvatarURL    = "/blog/fly/avatar"
@@ -63,6 +97,15 @@ func registerBlogFlightRoutes(r *gin.RouterGroup, appContainer *app.App) {
 		// 重启后也绝不会继续提供昨天的包。
 		c.Header("Content-Type", "application/javascript; charset=utf-8")
 		c.Header("Cache-Control", "public, max-age=604800, immutable")
+		c.Header("Vary", "Accept-Encoding")
+		if strings.Contains(c.GetHeader("Accept-Encoding"), "gzip") {
+			if body := blogWarpFlightGzip(); len(body) > 0 {
+				c.Header("Content-Encoding", "gzip")
+				c.Status(http.StatusOK)
+				_, _ = c.Writer.Write(body)
+				return
+			}
+		}
 		c.Status(http.StatusOK)
 		_, _ = c.Writer.Write(blogWarpFlightJS)
 	})

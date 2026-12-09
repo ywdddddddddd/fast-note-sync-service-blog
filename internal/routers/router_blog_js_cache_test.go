@@ -34,7 +34,7 @@ func TestBlogScriptsAreVersionedAndImmutable(t *testing.T) {
 	registerBlogAudioRoutes(&r.RouterGroup, container, container.ShareService)
 
 	const prefix = "/blog/"
-	scripts := []string{"ask.js", "code.js", "lightbox.js", "feed.js", "views.js", "sheet.js", "audio.js"}
+	scripts := []string{"ask.js", "code.js", "lightbox.js", "feed.js", "sheet.js", "audio.js"}
 	for _, name := range scripts {
 		req := httptest.NewRequest(http.MethodGet, prefix+name+"?v=test", nil)
 		rec := httptest.NewRecorder()
@@ -52,7 +52,7 @@ func TestBlogScriptsAreVersionedAndImmutable(t *testing.T) {
 	// the version would pin the URL for a year, deploy after deploy.
 	//
 	// 另一半在模板里：这些脚本的引用若不带版本号，同一个 URL 就会年复一年地钉在旧字节上。
-	ref := regexp.MustCompile(`/blog/(?:ask|code|lightbox|feed|views|sheet|audio)\.js([^"\s{}]*)`)
+	ref := regexp.MustCompile(`/blog/(?:ask|code|lightbox|feed|sheet|audio)\.js([^"\s{}]*)`)
 	total := 0
 	for _, c := range []struct{ name, src string }{
 		{"home/list/archive (blogChromePartials)", blogChromePartials},

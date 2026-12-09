@@ -496,6 +496,14 @@ func (s *noteService) ModifyOrCreate(ctx context.Context, uid int64, params *dto
 				go s.gitSyncService.NotifyUpdated(uid, vaultID)
 			}
 
+			// The note's text changed, so every cached blog page, source list and Q&A corpus
+			// built from it is stale. Invalidate before returning: the next reader must see the
+			// edit, not a page cached before it.
+			//
+			// 笔记正文变了，因此由它构建的每个博客页面、来源清单与问答语料都已陈旧。
+			// 在返回前失效：下一个读者必须看到这次编辑，而不是编辑前缓存的页面。
+			InvalidateBlogCaches(uid)
+
 			return &result{isNew: isNew, dto: s.domainToDTO(updated)}, nil
 		}
 
@@ -537,6 +545,12 @@ func (s *noteService) ModifyOrCreate(ctx context.Context, uid int64, params *dto
 		if s.gitSyncService != nil {
 			go s.gitSyncService.NotifyUpdated(uid, vaultID)
 		}
+
+		// A new note may already be shared, and it changes the index, the folder tree and the
+		// stats. Flush the blog caches for the same reason as the modify path.
+		//
+		// 新笔记可能已经被分享，它会改变索引、目录树与统计。刷新博客缓存的理由与修改路径相同。
+		InvalidateBlogCaches(uid)
 
 		return &result{isNew: isNew, dto: s.domainToDTO(created)}, nil
 	}
@@ -606,6 +620,12 @@ func (s *noteService) Delete(ctx context.Context, uid int64, params *dto.NoteDel
 		go s.gitSyncService.NotifyUpdated(uid, vaultID)
 	}
 
+	// Deleting a note also revokes its shares, so the article, the lists and the feed all lose
+	// an entry. Flush before returning.
+	//
+	// 删除笔记同时会撤销它的分享，因此文章、列表与订阅源都会少一条。返回前刷新。
+	InvalidateBlogCaches(uid)
+
 	return s.domainToDTO(note), nil
 }
 
@@ -668,6 +688,12 @@ func (s *noteService) Restore(ctx context.Context, uid int64, params *dto.NoteRe
 	if s.gitSyncService != nil {
 		go s.gitSyncService.NotifyUpdated(uid, vaultID)
 	}
+
+	// A restored note comes back into the published set, so the caches that dropped it must
+	// drop their copies too.
+	//
+	// 恢复的笔记重新进入已发布集合，因此丢弃了它的缓存也必须丢弃自己的副本。
+	InvalidateBlogCaches(uid)
 
 	return s.domainToDTO(updated), nil
 }
@@ -804,6 +830,13 @@ func (s *noteService) Rename(ctx context.Context, uid int64, params *dto.NoteRen
 		if s.gitSyncService != nil {
 			go s.gitSyncService.NotifyUpdated(uid, vaultID)
 		}
+
+		// A rename changes the path — and therefore the section, the sidebar order and the
+		// breadcrumb — of a note that may be published. Flush before the result is returned.
+		//
+		// 重命名会改变一篇可能已发布笔记的路径——因此也改变版块、侧栏顺序与面包屑。
+		// 在返回结果前刷新。
+		InvalidateBlogCaches(uid)
 
 		return &result{oldNote: s.domainToDTO(oldNote), newNote: s.domainToDTO(newNoteCreated)}, nil
 	})

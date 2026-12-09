@@ -43,9 +43,21 @@ import (
 // sharedFileURLPrefix is how every rewriter in GetSharedNote addresses a body image. It is what
 // tells a body image apart from the site's own <img> tags (the brand mark, friend avatars).
 //
+// blogImageURLPrefix is the same thing for the blog's double track: the <img> an article carries
+// points at /blog/img (the cached 1600px WebP) and keeps the untouched original in
+// data-origin-src. Both prefixes are body images, and both need the same width/height/lazy
+// treatment — a body image that skipped it would be the one that shifts the page.
+//
 // sharedFileURLPrefix 是 GetSharedNote 里每个改写函数引用正文图片的固定前缀。
 // 正文图片与站点自己的 <img>（品牌标记、友链头像）靠它区分。
-const sharedFileURLPrefix = "/api/share/file?id="
+//
+// blogImageURLPrefix 是博客双轨上的同一件事：文章携带的 <img> 指向 /blog/img（缓存的 1600px WebP），
+// 并把未处理的原图放在 data-origin-src 里。两个前缀都是正文图片，都需要同样的
+// 宽/高/懒加载处理——漏掉的那一张正好就是会让页面抖动的。
+const (
+	sharedFileURLPrefix = "/api/share/file?id="
+	blogImageURLPrefix  = "/blog/img?id="
+)
 
 // imageDims is a pixel size as a browser shows it.
 // imageDims 是浏览器显示时的像素尺寸。
@@ -376,21 +388,36 @@ func (s *shareService) bodyImageDims(ctx context.Context, uid, id int64) (imageD
 // different syntaxes — ![[x.jpg|600]], ![600](x.jpg), and an <img> the author wrote — and after
 // rendering they are all the same tag.
 //
+// It accepts both of the URLs the pipeline emits: /api/share/file (the share page) and /blog/img
+// (the article's cached WebP). The second one is what makes the article's images measurable at
+// all, and it is also the one that must keep its data-origin-src untouched — that attribute is
+// the lightbox's source for the full-quality file, not the browser's.
+//
 // tuneBodyImages 是渲染侧的那一半：走一遍生成好的正文，把属性交给每张正文图片。
 //
 // 它作用在 HTML 而不是 Markdown 上，因为图片进入正文有三种不同写法——![[x.jpg|600]]、![600](x.jpg)
 // 以及作者自己写的 <img>——渲染之后它们都是同一种标签。
+//
+// 它接受管线发出的两种地址：/api/share/file（分享页）与 /blog/img（文章的缓存 WebP）。
+// 后者才是文章的图片能被量出尺寸的原因，也正是必须原样保留 data-origin-src 的那一种——
+// 那个属性是灯箱取全画质文件的来源，不是浏览器的。
 func (s *shareService) tuneBodyImages(ctx context.Context, uid int64, html string) string {
 	// A service with no file repository (the unit tests) has nothing to look sizes up with, and a
 	// body without a body image has nothing to tune: both are returned untouched.
 	//
 	// 没有文件仓库的服务（单元测试）无从查尺寸，没有正文图片的正文也没有可调的：两者都原样返回。
-	if s.fileRepo == nil || !strings.Contains(html, sharedFileURLPrefix) {
+	if s.fileRepo == nil || !hasBodyImage(html) {
 		return html
 	}
 	return tuneBodyImageTags(html, func(id int64) (imageDims, bool) {
 		return s.bodyImageDims(ctx, uid, id)
 	})
+}
+
+// hasBodyImage reports whether html references a body image at all.
+// hasBodyImage 回答 html 是否引用了任何正文图片。
+func hasBodyImage(html string) bool {
+	return strings.Contains(html, sharedFileURLPrefix) || strings.Contains(html, blogImageURLPrefix)
 }
 
 // tuneBodyImageTags adds loading, decoding and the missing size to every share-file <img> in html.
@@ -399,7 +426,7 @@ func (s *shareService) tuneBodyImages(ctx context.Context, uid int64, html strin
 // tuneBodyImageTags 给 html 里每个指向分享文件的 <img> 加上 loading、decoding 与缺的尺寸。
 // 没有需要改的地方时 html 原样返回——是同一个字符串，不是副本。
 func tuneBodyImageTags(html string, dims func(id int64) (imageDims, bool)) string {
-	if !strings.Contains(html, sharedFileURLPrefix) {
+	if !hasBodyImage(html) {
 		return html
 	}
 	var b strings.Builder
@@ -531,13 +558,27 @@ func tuneImageTag(tag string, ordinal int, dims func(id int64) (imageDims, bool)
 	return tag[:len(tag)-1] + add.String() + ">", true
 }
 
-// sharedFileID reads the file id out of a URL the rewriters emit, /api/share/file?id=N&share_token=…
-// sharedFileID 从改写函数生成的 URL（/api/share/file?id=N&share_token=…）里读出文件 id。
+// sharedFileID reads the file id out of a URL the rewriters emit: /api/share/file?id=N&share_token=…
+// or /blog/img?id=N&share_token=…&v=…&w=1600.
+//
+// Both are body images and both carry the id first, so one reader serves them; the difference
+// between them is the caching policy of the route, not the identity of the file.
+//
+// sharedFileID 从改写函数生成的 URL（/api/share/file?id=N&share_token=… 或
+// /blog/img?id=N&share_token=…&v=…&w=1600）里读出文件 id。
+//
+// 两者都是正文图片，且都把 id 放在最前，因此一个读取函数服务两者；它们的区别在路由的缓存策略，
+// 而不在文件的身份。
 func sharedFileID(src string) (int64, bool) {
-	if !strings.HasPrefix(src, sharedFileURLPrefix) {
+	var rest string
+	switch {
+	case strings.HasPrefix(src, sharedFileURLPrefix):
+		rest = src[len(sharedFileURLPrefix):]
+	case strings.HasPrefix(src, blogImageURLPrefix):
+		rest = src[len(blogImageURLPrefix):]
+	default:
 		return 0, false
 	}
-	rest := src[len(sharedFileURLPrefix):]
 	end := strings.IndexByte(rest, '&')
 	if end < 0 {
 		end = len(rest)

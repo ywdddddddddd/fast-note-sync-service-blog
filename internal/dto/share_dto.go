@@ -66,6 +66,17 @@ type ShareListRequest struct {
 	pkgapp.PaginationRequest
 	SortBy    string `json:"sort_by" form:"sort_by" example:"created_at"` // Sort field: created_at, updated_at, expires_at // 排序字段: created_at, updated_at, expires_at
 	SortOrder string `json:"sort_order" form:"sort_order" example:"desc"` // Sort direction: asc or desc // 排序方向: asc 或 desc
+	// Vault keeps only shares whose resource lives in that vault. Empty means "every vault",
+	// which is what every existing client sends by not sending it at all.
+	//
+	// Vault 只保留资源位于该仓库的分享。留空表示「所有仓库」，也就是每个既有客户端
+	// 因为根本不传它而发送的值。
+	Vault string `json:"vault" form:"vault" example:"main"`
+	// IncludeRevoked also returns cancelled shares. The accepted spellings are the ones a query
+	// string actually produces: 1/true/yes/on.
+	//
+	// IncludeRevoked 一并返回已撤销的分享。接受的写法就是查询串里实际会出现的那些：1/true/yes/on。
+	IncludeRevoked string `json:"include_revoked" form:"include_revoked" example:"1"`
 }
 
 // ---------------- DTO / Response ----------------
@@ -101,6 +112,16 @@ type ShareListItem struct {
 	CreatedAt    time.Time           `json:"createdAt"`    // Created at // 创建时间
 	UpdatedAt    time.Time           `json:"updatedAt"`    // Updated at // 更新时间
 	BaseUrl      string              `json:"baseUrl"`      // Base URL for sharing // 分享基础 URL
+
+	// BlogSlug is the built-in short link slug (uid.sid-hmac10) of an active public share, and
+	// BlogURL is its absolute /blog/<slug> address. Both are omitted for a private share, a
+	// cancelled one, and for non-note shares — a client that only knows the older fields sees
+	// exactly the JSON it saw before.
+	//
+	// BlogSlug 是有效公开分享的内置短链 slug（uid.sid-hmac10），BlogURL 是它绝对的 /blog/<slug>
+	// 地址。私密分享、已撤销分享与非笔记分享都会省略两者——只认识旧字段的客户端看到的 JSON 与从前完全一致。
+	BlogSlug string `json:"blog_slug,omitempty"`
+	BlogURL  string `json:"blog_url,omitempty"`
 }
 
 // ShareListResponse Response for listing shares

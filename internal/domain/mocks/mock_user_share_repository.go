@@ -106,6 +106,19 @@ func (m *MockUserShareRepository) CountByUID(ctx context.Context, uid int64) (in
 	return args.Get(0).(int64), args.Error(1)
 }
 
+func (m *MockUserShareRepository) ListByUIDFiltered(ctx context.Context, uid int64, vault string, includeRevoked bool, page, pageSize int) ([]*domain.UserShare, error) {
+	args := m.Called(ctx, uid, vault, includeRevoked, page, pageSize)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).([]*domain.UserShare), args.Error(1)
+}
+
+func (m *MockUserShareRepository) CountByUIDFiltered(ctx context.Context, uid int64, vault string, includeRevoked bool) (int64, error) {
+	args := m.Called(ctx, uid, vault, includeRevoked)
+	return args.Get(0).(int64), args.Error(1)
+}
+
 func (m *MockUserShareRepository) ListActiveNoteResIDs(ctx context.Context, uid int64) ([]int64, error) {
 	args := m.Called(ctx, uid)
 	if args.Get(0) == nil {

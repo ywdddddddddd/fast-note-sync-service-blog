@@ -1,4 +1,4 @@
-package service
+﻿package service
 
 import (
 	"context"
@@ -70,10 +70,52 @@ type blogSourceCache struct {
 }
 
 func newBlogSourceCache(ttl time.Duration) *blogSourceCache {
-	return &blogSourceCache{
+	c := &blogSourceCache{
 		ttl:   ttl,
 		now:   time.Now,
 		byUID: make(map[int64]*blogSourceEntry),
+	}
+	registerBlogSourceCache(c)
+	return c
+}
+
+// blogSourceCacheRegistry tracks every source cache the process has built, so a package-level
+// invalidation hook can reach them without the service handing out its field.
+//
+// The set is tiny — one per service instance, and tests build a few — so a plain map is enough.
+// Entries are never removed: a cache lives as long as the service that owns it, and a test's
+// cache dying with the test is not a leak that matters at this scale.
+//
+// blogSourceCacheRegistry 记录进程构建过的每一份来源缓存，使包级失效钩子无需服务交出字段
+// 就能触达它们。
+//
+// 这个集合很小——每个服务实例一份，测试再建几个——因此一张普通 map 就够。条目从不移除：
+// 缓存与持有它的服务同寿，测试的缓存随测试结束，在这个量级上不算泄漏。
+var blogSourceCacheRegistry = struct {
+	sync.Mutex
+	caches map[*blogSourceCache]struct{}
+}{caches: make(map[*blogSourceCache]struct{})}
+
+func registerBlogSourceCache(c *blogSourceCache) {
+	if c == nil {
+		return
+	}
+	blogSourceCacheRegistry.Lock()
+	blogSourceCacheRegistry.caches[c] = struct{}{}
+	blogSourceCacheRegistry.Unlock()
+}
+
+// invalidateBlogSourceCaches drops uid's source list from every registered cache.
+// invalidateBlogSourceCaches 从每一份已注册缓存中丢弃 uid 的来源清单。
+func invalidateBlogSourceCaches(uid int64) {
+	blogSourceCacheRegistry.Lock()
+	caches := make([]*blogSourceCache, 0, len(blogSourceCacheRegistry.caches))
+	for c := range blogSourceCacheRegistry.caches {
+		caches = append(caches, c)
+	}
+	blogSourceCacheRegistry.Unlock()
+	for _, c := range caches {
+		c.Invalidate(uid)
 	}
 }
 
@@ -115,6 +157,22 @@ func (c *blogSourceCache) get(ctx context.Context, uid int64, load func(context.
 	}
 	sources, tagCount := v.(*blogSourceEntry).snapshot()
 	return sources, tagCount, nil
+}
+
+// Invalidate drops the cached source list for uid.
+//
+// The next request reloads it. This is what makes a note write visible immediately instead of
+// after the 60-second TTL: the write path calls InvalidateBlogCaches, which reaches every
+// registered source cache and removes exactly this user's entry.
+//
+// Invalidate 丢弃 uid 已缓存的来源清单。
+//
+// 下一个请求会重新加载它。这正是笔记写入立即可见、而不是等 60 秒 TTL 的原因：写入路径调用
+// InvalidateBlogCaches，它触达每一份已注册的来源缓存并只删除这个用户的条目。
+func (c *blogSourceCache) Invalidate(uid int64) {
+	c.mu.Lock()
+	delete(c.byUID, uid)
+	c.mu.Unlock()
 }
 
 // fresh returns the entry for uid while it is still within the TTL, else nil.

@@ -42,7 +42,7 @@ package routers
 //
 // 脚本以较长的 max-age 投递。URL 里没有版本号时，已经加载过的读者会在整个缓存周期内
 // 继续使用旧副本——这正是图谱脚本踩过的坑：一个已修好的图谱在读者那里坏了整整一年。
-const blogLightboxAssetVersion = "lb-1"
+const blogLightboxAssetVersion = "lb-2"
 
 const blogLightboxScript = `(function () {
   'use strict';
@@ -318,6 +318,54 @@ const blogLightboxScript = `(function () {
     } else {
       view.onload = reveal;
       view.onerror = reveal;
+    }
+
+    // ── Double track ─────────────────────────────────────────────────────────
+    //
+    // The article's <img> is the fast copy: a 1600px WebP served from a disk cache. Showing it
+    // first is what makes the lightbox open instantly — the browser already has those bytes, so
+    // there is no white stage while a second, larger file downloads.
+    //
+    // The untouched original then loads silently in the background and replaces it when it
+    // arrives. A reader who only glances at the picture never pays for the download; a reader who
+    // zooms in gets full detail, and never saw an empty frame in between.
+    //
+    // 双轨。
+    //
+    // 文章里的 <img> 是快图：由磁盘缓存提供的 1600px WebP。先显示它，灯箱才能秒开——
+    // 那些字节浏览器已经有了，因此不会出现等待第二个更大文件下载时的白色舞台。
+    //
+    // 未处理的原图随后在后台静默加载，到达时替换它。只是瞥一眼的读者不必为这次下载付费；
+    // 放大细看的读者拿到全画质，而两者之间从未看到空帧。
+    var origin = img.dataset ? img.dataset.originSrc : '';
+    if (origin && origin !== src) {
+      var full = new Image();
+      full.decoding = 'async';
+      full.onload = function () {
+        // The reader may have stepped to another image while this one was loading, and a late
+        // arrival must not overwrite what is on screen now.
+        //
+        // 这张图加载期间读者可能已经翻到别的图，迟到的结果不得覆盖此刻屏幕上的内容。
+        if (!open || items[current] !== img) return;
+        if (view.getAttribute('src') === origin) return;
+        view.classList.remove('lb-ready');
+        view.setAttribute('src', origin);
+        var swap = function () {
+          view.classList.add('lb-ready');
+          if (!initial) return;
+          // The original may have different proportions from the fast copy; re-fit so it is not
+          // letterboxed inside a box sized for the other one.
+          //
+          // 原图的比例可能与快图不同；重新适配，免得它被装进一个按另一张图定尺寸的盒子里。
+          flyToTarget();
+        };
+        if (view.complete && view.naturalWidth) {
+          swap();
+        } else {
+          view.onload = swap;
+        }
+      };
+      full.src = origin;
     }
 
     var multi = items.length > 1;

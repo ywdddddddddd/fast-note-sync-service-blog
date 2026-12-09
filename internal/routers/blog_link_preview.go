@@ -5,8 +5,7 @@ import (
 	"html/template"
 	"regexp"
 
-	"github.com/gin-gonic/gin"
-	"github.com/haierkeys/fast-note-sync-service/internal/service"
+	"github.com/haierkeys/fast-note-sync-service/internal/dto"
 )
 
 // Link preview assembly for the article page.
@@ -46,42 +45,18 @@ var blogLinkHrefRegex = regexp.MustCompile(`href="/blog/(\d+\.\d+-[0-9a-fA-F]{4,
 // 这种降级不可见，也不产生代价。
 const blogPreviewMaxLinks = 40
 
-// linkPreviewJSON returns the JSON island for the article body's internal links, or an empty
-// value when there is nothing to preview.
+// linkPreviewJSONFrom serialises an already-resolved preview map into the page's JSON island.
 //
-// Every failure path returns an empty island rather than an error: a hover card is a convenience,
-// and it must never be able to break the article it decorates.
+// The article page now builds previews from the same index load that produces its graphs, so
+// this function only encodes. Every failure path returns an empty island rather than an error: a
+// hover card is a convenience, and it must never be able to break the article it decorates.
 //
-// linkPreviewJSON 返回文章正文内部链接的 JSON 岛，没有可预览目标时返回空值。
+// linkPreviewJSONFrom 把已解析的预览映射序列化为页面的 JSON 岛。
 //
-// 所有失败路径都返回空岛而不是错误：悬停卡片是一种便利，它绝不能破坏它所装饰的文章。
-func linkPreviewJSON(shareSvc service.ShareService, c *gin.Context, cfg *blogRuntimeConfig, body string) template.JS {
-	if shareSvc == nil || body == "" {
-		return template.JS("")
-	}
-
-	seen := make(map[string]struct{}, 16)
-	slugs := make([]string, 0, 16)
-	for _, m := range blogLinkHrefRegex.FindAllStringSubmatch(body, -1) {
-		if len(m) < 2 {
-			continue
-		}
-		slug := m[1]
-		if _, dup := seen[slug]; dup {
-			continue
-		}
-		seen[slug] = struct{}{}
-		slugs = append(slugs, slug)
-		if len(slugs) >= blogPreviewMaxLinks {
-			break
-		}
-	}
-	if len(slugs) == 0 {
-		return template.JS("")
-	}
-
-	previews, err := shareSvc.GetLinkPreviews(c.Request.Context(), blogUID(cfg.UID), slugs)
-	if err != nil || len(previews) == 0 {
+// 文章页现在用构建图谱的同一次索引加载来生成预览，因此这个函数只负责编码。所有失败路径都返回
+// 空岛而不是错误：悬停卡片是一种便利，它绝不能破坏它所装饰的文章。
+func linkPreviewJSONFrom(previews map[string]*dto.BlogPreviewDTO) template.JS {
+	if len(previews) == 0 {
 		return template.JS("")
 	}
 

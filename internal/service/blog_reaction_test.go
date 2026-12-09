@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 // TestBlogReactionAddAndRetract 赞与取消赞。
@@ -171,8 +172,7 @@ func TestBlogReactionSnapshotIsACopy(t *testing.T) {
 	}
 }
 
-// TestBlogReactionFileShape 落盘结构是稳定的。
-//
+// TestBlogReactionFileShape 落盘结构是稳定的。//
 // slug 为键、字段名为 like/dislike/visits —— 一旦改动，已存在的文件就读不回来了。
 func TestBlogReactionFileShape(t *testing.T) {
 	dir := t.TempDir()
@@ -205,5 +205,77 @@ func TestBlogReactionFileShape(t *testing.T) {
 	// dislike 即使为 0 也要写出，使结构稳定、便于人读。
 	if _, ok := tally["dislike"]; !ok {
 		t.Fatal("missing the dislike key")
+	}
+}
+
+// TestQueueBlogVisitDeduplicatesWithinWindow pins the anti-refresh rule: one address viewing one
+// page twice inside the window counts once, and a different page or a later window counts again.
+//
+// TestQueueBlogVisitDeduplicatesWithinWindow 钉住防刷新规则：同一地址在窗口内两次浏览同一页面
+// 只计一次，而不同页面或更晚的窗口会再计一次。
+func TestQueueBlogVisitDeduplicatesWithinWindow(t *testing.T) {
+	b := newBlogReactionLog(t.TempDir(), nil)
+	now := time.Unix(1_800_000_000, 0)
+	b.now = func() time.Time { return now }
+	b.lastFlush = now
+
+	if got := b.queueVisit("s1", "1.2.3.4"); got != 1 {
+		t.Fatalf("first view = %d, want 1", got)
+	}
+	if got := b.queueVisit("s1", "1.2.3.4"); got != 1 {
+		t.Fatalf("repeat view inside the window = %d, want 1 (deduplicated)", got)
+	}
+	if got := b.queueVisit("s2", "1.2.3.4"); got != 2 {
+		t.Fatalf("a different page = %d, want 2", got)
+	}
+	if got := b.queueVisit("s1", "5.6.7.8"); got != 3 {
+		t.Fatalf("a different address = %d, want 3", got)
+	}
+
+	now = now.Add(blogVisitDedupWindow + time.Second)
+	if got := b.queueVisit("s1", "1.2.3.4"); got != 4 {
+		t.Fatalf("view after the window = %d, want 4", got)
+	}
+}
+
+// TestQueueBlogVisitFlushesToDisk pins the batching: queued views are visible to readers
+// immediately (snapshot adds the pending total) and land in the file on the flush.
+//
+// TestQueueBlogVisitFlushesToDisk 钉住批量化：排队中的访问对读者立即可见（快照加上待写入合计），
+// 并在刷新时落盘。
+func TestQueueBlogVisitFlushesToDisk(t *testing.T) {
+	dir := t.TempDir()
+	b := newBlogReactionLog(dir, nil)
+	now := time.Unix(1_800_000_000, 0)
+	b.now = func() time.Time { return now }
+	b.lastFlush = now
+
+	b.queueVisit("s1", "1.2.3.4")
+	b.queueVisit("s2", "1.2.3.4")
+
+	if got := b.snapshot().Visits; got != 2 {
+		t.Fatalf("snapshot visits = %d, want 2 (pending views must be counted)", got)
+	}
+
+	b.mu.Lock()
+	b.flushLocked(now)
+	b.mu.Unlock()
+
+	fresh := newBlogReactionLog(dir, nil)
+	if got := fresh.snapshot().Visits; got != 2 {
+		t.Fatalf("persisted visits = %d, want 2", got)
+	}
+	if got := b.snapshot().Visits; got != 2 {
+		t.Fatalf("visits after flush = %d, want 2 (must not double-count)", got)
+	}
+}
+
+// TestQueueBlogVisitNilStoreIsSafe pins that a host with no writable storage still answers.
+//
+// TestQueueBlogVisitNilStoreIsSafe 钉住没有可写存储的主机仍然能作答。
+func TestQueueBlogVisitNilStoreIsSafe(t *testing.T) {
+	var b *blogReactionLog
+	if got := b.queueVisit("s1", "1.2.3.4"); got != 0 {
+		t.Fatalf("nil store returned %d, want 0", got)
 	}
 }

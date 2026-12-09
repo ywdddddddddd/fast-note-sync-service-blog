@@ -276,8 +276,51 @@ func (s *shareService) askRT() *askRuntime {
 			lastRun:  make(map[string]time.Time),
 			cooldown: make(map[string]time.Time),
 		}
+		registerAskRuntime(s.askRuntime)
 	}
 	return s.askRuntime
+}
+
+// askCorpusRegistry tracks every ask runtime the process has built, so the package-level blog
+// cache invalidation hook can drop a user's corpus without holding a service reference.
+//
+// The corpus is rebuilt from the notes anyway, so the only thing a flush must do is forget it:
+// the next question reloads. Without this, a note edited now would still be quoted from the
+// corpus built before the edit for up to its TTL.
+//
+// askCorpusRegistry 记录进程构建过的每一份问答运行时，使包级博客缓存失效钩子无需持有服务引用
+// 就能丢弃某个用户的语料。
+//
+// 语料本来就会从笔记重建，因此刷新只需忘掉它：下一个问题会重新加载。没有这一步，刚编辑过的
+// 笔记会在语料 TTL 到期前继续被旧语料引用。
+var askCorpusRegistry = struct {
+	sync.Mutex
+	runtimes map[*askRuntime]struct{}
+}{runtimes: make(map[*askRuntime]struct{})}
+
+func registerAskRuntime(rt *askRuntime) {
+	if rt == nil {
+		return
+	}
+	askCorpusRegistry.Lock()
+	askCorpusRegistry.runtimes[rt] = struct{}{}
+	askCorpusRegistry.Unlock()
+}
+
+// invalidateAskCorpus drops uid's cached corpus from every registered runtime.
+// invalidateAskCorpus 从每一份已注册运行时中丢弃 uid 的缓存语料。
+func invalidateAskCorpus(uid int64) {
+	askCorpusRegistry.Lock()
+	runtimes := make([]*askRuntime, 0, len(askCorpusRegistry.runtimes))
+	for rt := range askCorpusRegistry.runtimes {
+		runtimes = append(runtimes, rt)
+	}
+	askCorpusRegistry.Unlock()
+	for _, rt := range runtimes {
+		rt.mu.Lock()
+		delete(rt.corpus, uid)
+		rt.mu.Unlock()
+	}
 }
 
 // askRouteKey identifies a route for pacing and cooldown bookkeeping.
@@ -403,7 +446,7 @@ func (s *shareService) publishedCorpus(ctx context.Context, uid int64, ttl time.
 	seen := make(map[string]struct{})
 
 	for _, sh := range shares {
-		if !s.isShareUsable(sh) || sh.ResType != "note" {
+		if !s.isShareUsable(sh) || sh.ResType != "note" || strings.TrimSpace(sh.Password) != "" {
 			continue
 		}
 		note, err := s.noteRepo.GetByID(ctx, sh.ResID, uid)

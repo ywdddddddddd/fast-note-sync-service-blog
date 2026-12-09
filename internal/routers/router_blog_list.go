@@ -72,7 +72,6 @@ func serveBlogList(c *gin.Context, appContainer *app.App, shareSvc service.Share
 	//
 	// 推荐排的是文件夹而不是文章，且来自整个已发布集合——与名片页胶囊展示的是同一份。
 	// 覆盖哪一层由 service 决定：/blog/all 上是顶层，版块页上下移一层，二级栏目页上没有。
-	list.Hot = nil
 	root := strings.TrimRight(base, "/")
 	canonical := root + "/blog/all"
 	switch {
@@ -120,6 +119,7 @@ func serveBlogList(c *gin.Context, appContainer *app.App, shareSvc service.Share
 			// A section page autodiscovers its own feed: the section feed carries exactly the
 			// articles this page lists, so subscribing here subscribes to the section.
 			FeedURL:     blogFeedURL(base, section),
+			OGImage:     blogDefaultOGImage(base),
 			CSS:         template.CSS(blogCSSServed()),
 			Pages:       pages,
 			HasShelf:    shelfHasBooks(),
@@ -220,6 +220,7 @@ func serveBlogArchives(c *gin.Context, appContainer *app.App, shareSvc service.S
 			Canonical:   canonical,
 			Description: desc,
 			FeedURL:     strings.TrimRight(base, "/") + "/blog/rss.xml",
+			OGImage:     blogDefaultOGImage(base),
 			CSS:         template.CSS(blogCSSServed()),
 			Pages:       home.Nav.Pages,
 			HasShelf:    shelfHasBooks(),

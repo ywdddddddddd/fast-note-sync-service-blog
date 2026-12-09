@@ -82,6 +82,16 @@ var (
 	// htmlSourceRegex 匹配 <source> 标签，通常嵌套在 <video>/<audio> 内，且
 	// 多以自闭合形式书写。
 	htmlSourceRegex = regexp.MustCompile(`(?i)<source\b([^>]*?)\bsrc\s*=\s*(['"])(.*?)['"]([^>]*)>`)
+	// wikiEmbedSizeRegex matches an embed option that is a size: "400" or "400x300".
+	//
+	// It used to be compiled inside the per-embed loop, which meant one compilation per image
+	// on every render of every article. A package-level value compiles it once for the process.
+	//
+	// wikiEmbedSizeRegex 匹配作为尺寸的嵌入选项："400" 或 "400x300"。
+	//
+	// 它原先在每条嵌入的循环里编译，于是每篇文章每次渲染、每张图都要编译一次。
+	// 提到包级后，整个进程只编译一次。
+	wikiEmbedSizeRegex = regexp.MustCompile(`^(\d+)(?:x(\d+))?$`)
 )
 
 // htmlMediaRegexes lists the HTML media tags whose `src` attribute should be
@@ -262,7 +272,14 @@ type ShareService interface {
 
 	// ListShares lists all shares of a user with sorting and pagination
 	// ListShares 列出用户的所有分享（支持排序和分页）
-	ListShares(ctx context.Context, uid int64, sortBy string, sortOrder string, pager *pkgapp.Pager) ([]*dto.ShareListItem, int, error)
+	//
+	// vault and includeRevoked are the optional management filters: vault keeps only shares
+	// whose resource lives in that vault, includeRevoked also returns cancelled shares. Both
+	// zero values reproduce the original behaviour byte for byte.
+	//
+	// vault 与 includeRevoked 是可选的管理过滤：vault 只保留资源位于该仓库的分享，
+	// includeRevoked 一并返回已撤销的分享。两者取零值时与原有行为逐字节一致。
+	ListShares(ctx context.Context, uid int64, sortBy string, sortOrder string, vault string, includeRevoked bool, pager *pkgapp.Pager) ([]*dto.ShareListItem, int, error)
 
 	// GetShareByPath retrieves share info by path
 	// GetShareByPath 根据路径获取分享信息
@@ -279,6 +296,119 @@ type ShareService interface {
 	// Shutdown shuts down the service and flushes remaining data
 	// Shutdown 关闭服务并同步最后的数据
 	Shutdown(ctx context.Context) error
+}
+
+// ── Blog cache invalidation ──────────────────────────────────────────────────────────────────
+// ── 博客缓存失效 ────────────────────────────────────────────────────────────────────────────
+
+// blogCacheInvalidator is the blog's published-note cache flush hook.
+//
+// The cache lives in the router layer (it holds rendered page sources), and the service must not
+// depend on the router. So the router installs itself here at startup, and every share write that
+// changes what the blog would show calls triggerBlogCacheInvalidate. Nil until then, which is why
+// every trigger is guarded — a unit test that builds the service directly has no blog to flush.
+//
+// blogCacheInvalidator 是博客「已发布笔记」缓存的刷新钩子。
+//
+// 那份缓存位于路由层（它持有渲染用的页面来源），而服务层不得依赖路由层。因此由路由层在启动时
+// 把自身装进来，而每一次会改变博客内容的分享写入都调用 triggerBlogCacheInvalidate。
+// 在此之前它为 nil，所以每次触发都要判空——直接逐字段构造服务的单元测试根本没有博客可刷。
+var blogCacheInvalidator func(uid int64)
+
+// RegisterBlogCacheInvalidator installs the blog cache flush hook. Passing nil removes it.
+// RegisterBlogCacheInvalidator 装博客缓存刷新钩子；传 nil 即卸载。
+func RegisterBlogCacheInvalidator(fn func(uid int64)) {
+	blogCacheInvalidator = fn
+}
+
+// triggerBlogCacheInvalidate asks the blog to forget everything it cached for uid.
+//
+// It is called on the write paths that change publication state — create, cancel, revive,
+// password/permission change — because those are exactly the writes after which a cached index,
+// article list or slug table is no longer true. Rendering never calls it: a stale cache on a read
+// path would only ever be refreshed by a write that may never come.
+//
+// triggerBlogCacheInvalidate 请求博客忘掉为 uid 缓存的一切。
+//
+// 它在改变发布状态的写路径上调用——创建、取消、复活、改密码/权限——因为正是在这些写入之后，
+// 缓存下来的索引、文章列表或 slug 表不再为真。渲染路径绝不调用它：读路径上的陈旧缓存
+// 只会等一个可能永远不来的写入来刷新。
+func triggerBlogCacheInvalidate(uid int64) {
+	if blogCacheInvalidator != nil {
+		blogCacheInvalidator(uid)
+	}
+}
+
+// isShareUsable reports whether a share record is currently readable: active and not expired.
+//
+// It is a package-level function, not only a method, because the blog's publication rule is
+// expressed in terms of it and that rule must be testable without a service instance.
+//
+// isShareUsable 判断分享记录当前是否可读：状态有效且未过期。
+//
+// 它既是包级函数（而非只有方法），因为博客的发布规则以它为前提，而那条规则必须能在没有服务实例时被测试。
+func isShareUsable(sh *domain.UserShare) bool {
+	if sh == nil || sh.Status != domain.UserShareStatusActive {
+		return false
+	}
+	if !sh.ExpiresAt.IsZero() && time.Now().After(sh.ExpiresAt) {
+		return false
+	}
+	return true
+}
+
+// isBlogPublicShare reports whether a share may appear on the public blog at all.
+//
+// A password-protected share is a private, single-page share: its reader proved knowledge of a
+// password to see it. The blog is unauthenticated by definition, so such a share must never be
+// listed, linked or rendered there — not even as a title. Keeping the rule in one function is
+// what makes that guarantee checkable: every public read path asks this, and nothing else.
+//
+// isBlogPublicShare 判断一条分享是否可以出现在公开博客上。
+//
+// 带密码的分享是私密的单页分享：它的读者证明过自己知道密码才看到内容。博客按定义是无认证的，
+// 因此这类分享绝不能出现在博客上——连标题都不行。把规则收在一个函数里，这条保证才是可检查的：
+// 每一条公开读取路径都问它，别处不问。
+func isBlogPublicShare(sh *domain.UserShare) bool {
+	return isShareUsable(sh) && strings.TrimSpace(sh.Password) == ""
+}
+
+// shareAuthorizesFile reports whether a share record may serve one file.
+//
+// Two independent gates, both required:
+//
+//   - the file must be in the share's own authorization list, which is the same check the share
+//     token path makes. A stable token is scoped to a share, so it must not reach beyond it.
+//   - the file must exist and belong to the share's owner, which is what stops a token minted
+//     for one user's article from naming another user's attachment id.
+//
+// The second gate is the one a prefix-only check would miss: the token carries a file id, and an
+// id is not a secret.
+//
+// shareAuthorizesFile 判断一条分享记录是否可以投递某个文件。
+//
+// 两道彼此独立的关卡，都必须通过：
+//
+//   - 文件必须在该分享自己的授权清单里，这与分享令牌路径所做的是同一个检查。稳定令牌以分享为界，
+//     因此不得越界。
+//   - 文件必须存在，且属于该分享的所有者，这挡住了「为甲的文章签发的令牌指名乙的附件 id」。
+//
+// 第二道正是只查前缀会漏掉的那道：令牌携带文件 id，而 id 不是秘密。
+func (s *shareService) shareAuthorizesFile(ctx context.Context, sh *domain.UserShare, fileID int64) bool {
+	if sh == nil || fileID <= 0 {
+		return false
+	}
+	if !util.Inarray(sh.Resources["file"], strconv.FormatInt(fileID, 10)) {
+		return false
+	}
+	if s.fileRepo == nil {
+		return false
+	}
+	file, err := s.fileRepo.GetByID(ctx, fileID, sh.UID)
+	if err != nil || file == nil || file.Action == domain.FileActionDelete {
+		return false
+	}
+	return true
 }
 
 // aggStats aggregated statistics
@@ -304,7 +434,7 @@ type shareService struct {
 	// ftsRepo 是 Bleve 全文索引。可选：为 nil 时问答的关键词通道回退到内存 BM25 扫描，
 	// 后者完全不需要索引。
 	ftsRepo domain.NoteFTSRepository
-	logger       *zap.Logger                // Logger // 日志器
+	logger  *zap.Logger // Logger // 日志器
 	// blogAccess is nil when no log directory is configured; every method on it tolerates
 	// that, so the blog keeps working on a read-only or misconfigured host.
 	// blogAccess 在未配置日志目录时为 nil；它的每个方法都能容忍这一点，
@@ -314,7 +444,7 @@ type shareService struct {
 	// storage directory is configured; every method tolerates that.
 	//
 	// blogReactions 保存赞/踩计数与累计访问计数。未配置存储目录时为 nil；每个方法都能容忍它。
-	blogReactions *blogReactionLog  // Blog reactions and visit total // 博客反应与访问总数
+	blogReactions *blogReactionLog // Blog reactions and visit total // 博客反应与访问总数
 	// blogQuiz holds chapter-end exercise scores, the all-site total and the wrong-question
 	// book. Nil when no storage directory is configured; every method tolerates that, the
 	// same way blogReactions does — a deployment that cannot write the file still serves a
@@ -662,6 +792,13 @@ func (s *shareService) ShareGenerate(ctx context.Context, uid int64, vaultName s
 		if err := s.repo.ReviveShare(ctx, uid, existing.ID, expiresAt); err != nil {
 			return nil, err
 		}
+		// A revived share changes what the blog publishes: it was gone, now it is back, and its
+		// password may just have been cleared. Every cached index, article and slug table that
+		// was built while it was gone is now wrong.
+		//
+		// 复活的分享改变了博客发布的内容：它曾经消失，现在回来了，而且密码可能刚被清空。
+		// 在它消失期间构建的每一份缓存索引、文章与 slug 表现在都不对了。
+		triggerBlogCacheInvalidate(uid)
 
 		// 4. Generate Token (using underlying SID encryption scheme)
 		// 4. 生成 Token (使用底层 SID 加密方案)
@@ -683,6 +820,7 @@ func (s *shareService) ShareGenerate(ctx context.Context, uid int64, vaultName s
 	if err := s.repo.Create(ctx, uid, share); err != nil {
 		return nil, err
 	}
+	triggerBlogCacheInvalidate(uid)
 
 	// 4. Generate Token (using underlying SID encryption scheme)
 	// 4. 生成 Token (使用底层 SID 加密方案)
@@ -704,10 +842,44 @@ func (s *shareService) ShareGenerate(ctx context.Context, uid int64, vaultName s
 // VerifyShare verifies share token and its status
 // VerifyShare 验证分享 Token 及其状态
 func (s *shareService) VerifyShare(ctx context.Context, token string, rid string, rtp string, password string) (*pkgapp.ShareEntity, error) {
+	return s.verifyShare(ctx, token, rid, rtp, password, true)
+}
+
+// verifyShare is VerifyShare with the two behaviours a caller may need to switch off: recording a
+// view, and refusing a stable blog file token.
+//
+// recordView is false on the blog article path. That page is a public document a crawler may fetch
+// on every revalidation; counting each render as a reader visit would inflate the counter with
+// machines and with the same reader reloading. The /share/... page keeps recording, because there
+// a visit really is a visit.
+//
+// verifyShare 是 VerifyShare 加上两个调用方可能需要关掉的行为：记录访问，以及拒绝稳定博客文件令牌。
+//
+// recordView 在博客文章路径上为 false。那是一个公开文档，爬虫每次重新校验都可能来取；把每次渲染
+// 都算成一次读者访问，会让计数里混进机器和同一个读者的反复刷新。/share/... 页面继续记录，
+// 因为在那里一次访问确实是一次访问。
+func (s *shareService) verifyShare(ctx context.Context, token string, rid string, rtp string, password string, recordView bool) (*pkgapp.ShareEntity, error) {
 	entity, err := s.tokenManager.ShareParse(token)
 
+	// A stable blog file token is not a share token: it carries no expiry and no resources, and
+	// it is only ever valid for one file. It is accepted here — rather than only in the file
+	// handler — because the share-token middleware runs VerifyShare before any handler does, so a
+	// token rejected here never reaches the code that would accept it.
+	//
+	// 稳定博客文件令牌不是分享令牌：它不带过期时间、不带资源清单，且只对某一个文件有效。
+	// 在这里接受它——而不是只在文件处理器里——是因为分享令牌中间件先于任何处理器调用 VerifyShare，
+	// 在这里被拒的令牌根本到不了会接受它的代码。
+	stableFile := false
+	stableFileID := int64(0)
 	if err != nil {
-		return nil, err
+		if sid, uid, fileID, ok := pkgapp.ParseStableBlogFileToken(token, s.stableFileTokenSecret()); ok &&
+			rtp == "file" && rid == strconv.FormatInt(fileID, 10) {
+			entity = &pkgapp.ShareEntity{SID: sid, UID: uid}
+			stableFile = true
+			stableFileID = fileID
+		} else {
+			return nil, err
+		}
 	}
 
 	share, err := s.repo.GetByID(ctx, entity.UID, entity.SID)
@@ -726,12 +898,38 @@ func (s *shareService) VerifyShare(ctx context.Context, token string, rid string
 		return nil, domain.ErrShareExpired
 	}
 
-	// 添加限速延迟防止暴力枚举攻击
-	time.Sleep(time.Millisecond * 100)
+	if stableFile {
+		// A stable file token is only ever minted for a public share's body image. If the share
+		// has since been given a password, the image must stop being readable: the reader who
+		// once had the article no longer has the right to its attachments.
+		//
+		// 稳定文件令牌只为公开分享的正文图片签发。若该分享后来被加上密码，图片必须立刻不再可读：
+		// 曾经拿到文章的人，不再有读取其附件的权利。
+		if !isBlogPublicShare(share) {
+			return nil, domain.ErrShareCancelled
+		}
+		if !s.shareAuthorizesFile(ctx, share, stableFileID) {
+			return nil, domain.ErrShareCancelled
+		}
+		entity.Resources = share.Resources
+		// An image fetch is not a page view; counting it would turn one reader into fifteen.
+		// 取一张图不是一次页面访问；把它算进去会把一个读者变成十五个。
+		return entity, nil
+	}
 
 	// Add password verification logic with upgrade support
 	// 增加密码校验与升级逻辑
 	if share.Password != "" {
+		// The brute-force delay belongs here and only here. It exists to make guessing a
+		// password expensive; a public share has no password to guess, so sleeping before its
+		// check bought nothing and cost every blog article render 100 ms — on the hot path of
+		// every page, image and feed entry.
+		//
+		// 防爆破延迟只属于这里。它的存在是让猜密码变贵；公开分享没有密码可猜，
+		// 在它的校验之前睡眠什么也没换来，却让每次博客文章渲染多花 100 ms——
+		// 而那是每个页面、每张图、每条订阅条目的热路径。
+		time.Sleep(time.Millisecond * 100)
+
 		if password == "" {
 			return nil, domain.ErrSharePasswordRequired
 		}
@@ -796,7 +994,9 @@ func (s *shareService) VerifyShare(ctx context.Context, token string, rid string
 
 	// In-memory record access statistics (delayed 5 minutes update)
 	// 内存记录访问统计 (延迟 5 分钟更新)
-	s.RecordView(share.UID, share.ID)
+	if recordView {
+		s.RecordView(share.UID, share.ID)
+	}
 
 	return entity, nil
 }
@@ -856,7 +1056,13 @@ func (s *shareService) flush() {
 // StopShare revokes a share
 // StopShare 撤销分享
 func (s *shareService) StopShare(ctx context.Context, uid int64, id int64) error {
-	return s.repo.UpdateStatus(ctx, uid, id, domain.UserShareStatusRevoked)
+	if err := s.repo.UpdateStatus(ctx, uid, id, domain.UserShareStatusRevoked); err != nil {
+		return err
+	}
+	// The article must leave the blog now, not in five minutes when the cache happens to expire.
+	// 文章必须立刻从博客消失，而不是等缓存碰巧在五分钟后过期。
+	triggerBlogCacheInvalidate(uid)
+	return nil
 }
 
 // UpdateSharePassword updates password and expiration time for a share
@@ -898,27 +1104,59 @@ func (s *shareService) UpdateSharePassword(ctx context.Context, uid int64, vault
 	if expireAt > 0 {
 		expiresAt = time.Unix(expireAt, 0)
 	}
-	return s.repo.UpdateExpiresAt(ctx, uid, share.ID, expiresAt)
+	if err := s.repo.UpdateExpiresAt(ctx, uid, share.ID, expiresAt); err != nil {
+		return err
+	}
+	// Setting a password turns a public article into a private page and clearing one does the
+	// reverse, so this is a publication change, not a settings tweak.
+	//
+	// 设置密码会把公开文章变成私密页面，清空密码则相反，因此这是发布状态的改变，不是设置调整。
+	triggerBlogCacheInvalidate(uid)
+	return nil
 }
 
 // ListShares lists all shares of a user with sorting, pagination and fills in resource titles
 // ListShares 列出用户的所有分享，支持排序、分页，并填充资源标题
-func (s *shareService) ListShares(ctx context.Context, uid int64, sortBy string, sortOrder string, pager *pkgapp.Pager) ([]*dto.ShareListItem, int, error) {
-	// 1. 获取总数
-	count64, err := s.repo.CountByUID(ctx, uid)
-	if err != nil {
-		return nil, 0, err
-	}
-	count := int(count64)
+func (s *shareService) ListShares(ctx context.Context, uid int64, sortBy string, sortOrder string, vault string, includeRevoked bool, pager *pkgapp.Pager) ([]*dto.ShareListItem, int, error) {
+	// The filtered list is a different query, not a post-filter: paging a filtered view by
+	// fetching a page of unfiltered rows and then dropping some would return short pages and a
+	// total that does not match the list.
+	//
+	// 过滤视图是另一条查询，而不是事后过滤：先取一页未过滤的行再丢掉一部分，会返回不满的页
+	// 以及一个与列表对不上的总数。
+	filtered := strings.TrimSpace(vault) != "" || includeRevoked
 
-	if count == 0 {
-		return []*dto.ShareListItem{}, 0, nil
-	}
+	var shares []*domain.UserShare
+	var count int
+	if filtered {
+		count64, err := s.repo.CountByUIDFiltered(ctx, uid, vault, includeRevoked)
+		if err != nil {
+			return nil, 0, err
+		}
+		count = int(count64)
+		if count == 0 {
+			return []*dto.ShareListItem{}, 0, nil
+		}
+		shares, err = s.repo.ListByUIDFiltered(ctx, uid, vault, includeRevoked, pager.Page, pager.PageSize)
+		if err != nil {
+			return nil, 0, err
+		}
+	} else {
+		count64, err := s.repo.CountByUID(ctx, uid)
+		if err != nil {
+			return nil, 0, err
+		}
+		count = int(count64)
 
-	// 2. 获取分页数据
-	shares, err := s.repo.ListByUID(ctx, uid, sortBy, sortOrder, pkgapp.GetPageOffset(pager.Page, pager.PageSize), pager.PageSize)
-	if err != nil {
-		return nil, 0, err
+		if count == 0 {
+			return []*dto.ShareListItem{}, 0, nil
+		}
+
+		// 2. 获取分页数据
+		shares, err = s.repo.ListByUID(ctx, uid, sortBy, sortOrder, pkgapp.GetPageOffset(pager.Page, pager.PageSize), pager.PageSize)
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 
 	items := make([]*dto.ShareListItem, 0, len(shares))
@@ -1007,6 +1245,17 @@ func (s *shareService) ListShares(ctx context.Context, uid int64, sortBy string,
 			}
 		}
 
+		// The blog address of an active public note share, so a management client can offer
+		// "open the article" without re-deriving the slug. A private share has no public page,
+		// so it gets neither field — emitting a URL that 404s would be worse than emitting none.
+		//
+		// 有效公开笔记分享的博客地址，使管理端不必自行推导 slug 就能提供「打开文章」。
+		// 私密分享没有公开页面，因此两个字段都不给——给出一个会 404 的地址比不给更糟。
+		if share.ResType == "note" && isBlogPublicShare(share) {
+			item.BlogSlug = s.BuildLocalShortLink(uid, share.ID)
+			item.BlogURL = "/blog/" + item.BlogSlug
+		}
+
 		items = append(items, item)
 	}
 
@@ -1075,6 +1324,61 @@ func (s *shareService) localShortLinkSig(payload string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// localShortLinkSigWith returns the hex HMAC of a payload under an explicit key, using the same
+// derivation localShortLinkSecret applies to the live key.
+//
+// localShortLinkSigWith 用显式密钥返回载荷的十六进制 HMAC，派生方式与 localShortLinkSecret
+// 对当前密钥所做的完全一致。
+func localShortLinkSigWith(key, payload string) string {
+	h := hmac.New(sha256.New, []byte(key+"_shortlink_v1"))
+	h.Write([]byte(payload))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// verifyLocalShortLinkSig reports whether sig signs payload, accepting the rotated-away key as a
+// fallback.
+//
+// The fallback exists for one reason: rotating the short-link key would otherwise 404 every slug
+// already distributed — 127 articles' worth of links in this vault alone. It is deliberately
+// narrow. The old key is only consulted when it is configured, only for verification (nothing is
+// ever signed with it), and only for shares at or below legacy-max-share-id when that bound is
+// set — so a share created after the rotation cannot be protected by a key that may have leaked.
+//
+// verifyLocalShortLinkSig 判断 sig 是否为 payload 的签名，并接受轮换掉的旧密钥作为回退。
+//
+// 回退只为一个理由存在：否则轮换短链密钥会让每一个已分发出去的 slug 都 404——仅本仓库就有
+// 127 篇文章的链接。它刻意很窄：只有配置了旧密钥才会去查它，它只用于验签（绝不用它签发），
+// 并且在设置了 legacy-max-share-id 时只对 sid 不超过该值的分享生效——因此轮换之后新建的分享
+// 不可能被一个可能已经泄露的密钥保护。
+func (s *shareService) verifyLocalShortLinkSig(payload, sig string) bool {
+	if len(sig) != 10 || strings.ContainsAny(payload, "/?#") {
+		return false
+	}
+	if hmac.Equal([]byte(sig), []byte(s.localShortLinkSig(payload)[:10])) {
+		return true
+	}
+
+	legacyKey, maxSID := "", int64(0)
+	if s.config != nil {
+		legacyKey = strings.TrimSpace(s.config.App.ShortLink.LegacySigKey)
+		maxSID = s.config.App.ShortLink.LegacyMaxShareID
+	}
+	if legacyKey == "" {
+		return false
+	}
+	if maxSID > 0 {
+		parts := strings.Split(payload, ".")
+		if len(parts) != 2 {
+			return false
+		}
+		sid, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || sid <= 0 || sid > maxSID {
+			return false
+		}
+	}
+	return hmac.Equal([]byte(sig), []byte(localShortLinkSigWith(legacyKey, payload)[:10]))
+}
+
 // BuildLocalShortLink builds the slug of a built-in short link (uid.sid-hmac10).
 // BuildLocalShortLink 生成内置短链 slug（uid.sid-hmac10）。
 func (s *shareService) BuildLocalShortLink(uid int64, sid int64) string {
@@ -1088,26 +1392,15 @@ func (s *shareService) BuildLocalShortLink(uid int64, sid int64) string {
 // ResolveLocalShortLink 解析内置短链 slug 并返回当前分享地址。每次访问都会重新签发令牌，
 // 因此只要分享记录本身有效，短链就一直可用——包括原分享令牌过期之后。
 func (s *shareService) ResolveLocalShortLink(ctx context.Context, slug string, baseURL string) (string, error) {
-	idx := strings.LastIndex(slug, "-")
-	if idx <= 0 || idx >= len(slug)-1 {
-		return "", code.ErrorShareNotFound
-	}
-	payload, sig := slug[:idx], slug[idx+1:]
-	if len(sig) != 10 || strings.ContainsAny(payload, "/?#") {
-		return "", code.ErrorShareNotFound
-	}
-	if !hmac.Equal([]byte(sig), []byte(s.localShortLinkSig(payload)[:10])) {
-		return "", code.ErrorShareNotFound
-	}
-
-	parts := strings.Split(payload, ".")
-	if len(parts) != 2 {
-		return "", code.ErrorShareNotFound
-	}
-	uid, errUID := strconv.ParseInt(parts[0], 10, 64)
-	sid, errSID := strconv.ParseInt(parts[1], 10, 64)
-	if errUID != nil || errSID != nil || uid <= 0 || sid <= 0 {
-		return "", code.ErrorShareNotFound
+	// Resolution goes through parseLocalShortLink rather than repeating the signature check, so
+	// the legacy-key fallback covers the short-link redirect and the blog article route alike.
+	// A slug that resolves in one place and 404s in the other would be the worst of both.
+	//
+	// 解析走 parseLocalShortLink 而不是重抄一遍验签，这样旧密钥回退同时覆盖短链跳转与博客文章路由。
+	// 一个 slug 在一处能解析、在另一处 404，会是两种结果里最糟的那种。
+	uid, sid, err := s.parseLocalShortLink(slug)
+	if err != nil {
+		return "", err
 	}
 
 	share, err := s.repo.GetByID(ctx, uid, sid)
@@ -1128,17 +1421,151 @@ func (s *shareService) ResolveLocalShortLink(ctx context.Context, slug string, b
 	return fmt.Sprintf("%s/share/%d/%s", strings.TrimRight(baseURL, "/"), share.ResID, token), nil
 }
 
-// isShareUsable reports whether a share record is currently readable.
-// isShareUsable 判断分享记录当前是否可读。
-func (s *shareService) isShareUsable(sh *domain.UserShare) bool {
-	if sh == nil || sh.Status != domain.UserShareStatusActive {
-		return false
+// isShareUsable is the method form of the package-level rule, kept so the existing call sites
+// keep reading naturally. There is exactly one implementation; this only forwards.
+//
+// isShareUsable 是那条包级规则的方法形态，保留它只为让既有调用点读起来自然。
+// 实现只有一份，这里仅转发。
+func (s *shareService) isShareUsable(sh *domain.UserShare) bool { return isShareUsable(sh) }
+
+// ── Stable blog file tokens ──────────────────────────────────────────────────────────────────
+// ── 稳定的博客文件令牌 ──────────────────────────────────────────────────────────────────────
+
+// stableFileTokenSecret is the key the blog signs its body-image tokens with.
+//
+// It is derived from the same share-token key the short links use, so rotating that key rotates
+// this one too — and rotating it invalidates every previously emitted image URL, which is the
+// intended consequence of a key rotation, not an accident.
+//
+// stableFileTokenSecret 是博客给正文图片令牌签名所用的密钥。
+//
+// 它由短链所用的同一个分享令牌密钥派生，因此轮换那个密钥也会轮换这个——而轮换会使此前发出的
+// 每个图片地址失效，这是密钥轮换的预期后果，不是意外。
+func (s *shareService) stableFileTokenSecret() string {
+	key := ""
+	if s.config != nil {
+		key = s.config.App.ShortLink.SigKey
 	}
-	if !sh.ExpiresAt.IsZero() && time.Now().After(sh.ExpiresAt) {
-		return false
-	}
-	return true
+	return pkgapp.BlogFileTokenSecret(key)
 }
+
+// blogBodyImages builds the two URLs every body image needs on a public article.
+//
+// The design is a double track. src is a 1600px q85 WebP served from a persistent disk cache,
+// which is what makes an article with fifteen photographs readable on a slow link. origin is the
+// untouched original, kept in data-origin-src so the lightbox can swap it in after the reader has
+// already seen something — no white flash, and full detail on demand.
+//
+// Both URLs carry a stable token rather than the share token: the share token expires (30 days by
+// default) while the page that embeds these URLs may be cached for a year, so an expiring token
+// inside it would eventually break every image on every cached page.
+//
+// blogBodyImages 为公开文章的每张正文图片构造两个地址。
+//
+// 设计是双轨。src 是由持久磁盘缓存提供的 1600px q85 WebP，正是它让一篇有十五张照片的文章
+// 在慢速链路上可读。origin 是未经处理的原图，放在 data-origin-src 里，使灯箱能在读者已经看到
+// 东西之后再换上——没有白屏，需要时又是全画质。
+//
+// 两个地址都携带稳定令牌而不是分享令牌：分享令牌会过期（默认 30 天），而嵌入这些地址的页面
+// 可能被缓存一年，里面的过期令牌最终会让每个被缓存页面上的每张图都失效。
+type blogBodyImages struct {
+	sid    int64
+	uid    int64
+	secret string
+}
+
+// revision is the cache-busting value for one file: its mtime, or its content hash when the
+// mtime is unknown. It is what lets the image cache be immutable for a year — the URL changes
+// when the bytes do.
+//
+// revision 是某个文件的缓存击穿值：mtime，mtime 未知时用内容哈希。正是它让图片缓存可以
+// 一年不可变——字节一变，地址就变。
+func (b *blogBodyImages) revision(file *domain.File) string {
+	if file == nil {
+		return ""
+	}
+	if file.Mtime > 0 {
+		return strconv.FormatInt(file.Mtime, 10)
+	}
+	if h := strings.TrimSpace(file.ContentHash); h != "" {
+		if len(h) > 16 {
+			h = h[:16]
+		}
+		return h
+	}
+	return ""
+}
+
+// passthrough reports whether a file must be served as-is rather than re-encoded.
+//
+// A GIF that is re-encoded loses its animation and an SVG that is rasterised loses the property
+// that makes it worth using — it stays sharp at any size. Both therefore point straight at the
+// original file.
+//
+// passthrough 判断某个文件必须原样投递而不是重新编码。
+//
+// 被重新编码的 GIF 会失去动画，被栅格化的 SVG 会失去它值得使用的那个性质——任意尺寸下都清晰。
+// 因此两者直接指向原文件。
+func (b *blogBodyImages) passthrough(file *domain.File) bool {
+	if file == nil {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(file.Path)) {
+	case ".svg", ".gif":
+		return true
+	}
+	return false
+}
+
+// token mints the stable token for one file of this share.
+// token 为这条分享的某个文件签发稳定令牌。
+func (b *blogBodyImages) token(file *domain.File) string {
+	return pkgapp.GenerateStableBlogFileToken(b.sid, b.uid, file.ID, b.secret)
+}
+
+// originURL is the untouched original file.
+// originURL 是未经处理的原文件。
+func (b *blogBodyImages) originURL(file *domain.File) string {
+	if file == nil {
+		return ""
+	}
+	u := "/api/share/file?id=" + strconv.FormatInt(file.ID, 10) +
+		"&share_token=" + url.QueryEscape(b.token(file))
+	if v := b.revision(file); v != "" {
+		u += "&v=" + url.QueryEscape(v)
+	}
+	return u
+}
+
+// srcURL is what the <img> should load: the cached WebP, or the original for a format that must
+// not be re-encoded.
+// srcURL 是 <img> 应当加载的地址：缓存 WebP，或对于不可重新编码的格式则是原图。
+func (b *blogBodyImages) srcURL(file *domain.File) string {
+	if file == nil {
+		return ""
+	}
+	if b.passthrough(file) {
+		return b.originURL(file)
+	}
+	u := "/blog/img?id=" + strconv.FormatInt(file.ID, 10) +
+		"&share_token=" + url.QueryEscape(b.token(file))
+	if v := b.revision(file); v != "" {
+		u += "&v=" + url.QueryEscape(v)
+	}
+	return u + "&w=1600"
+}
+
+// bodyImageURLs returns the (src, origin) pair for one body image. origin is empty when the
+// image has no separate original to offer the lightbox.
+//
+// A nil value means "the share page", where images keep pointing at /api/share/file: that page is
+// behind the share token, is not cached for a year, and has no lightbox to feed.
+//
+// bodyImageURLs 返回一张正文图片的 (src, origin) 对。origin 为空表示这张图没有可交给灯箱的独立原图。
+//
+// nil 表示「分享页」：那里的图片继续指向 /api/share/file——该页在分享令牌之后、不会被缓存一年，
+// 也没有灯箱需要喂。
+type bodyImageURLs func(file *domain.File) (src, origin string)
 
 // parseLocalShortLink verifies a built-in short link slug and returns uid/sid.
 // parseLocalShortLink 校验内置短链 slug 并返回 uid/sid。
@@ -1151,9 +1578,6 @@ func (s *shareService) parseLocalShortLink(slug string) (int64, int64, error) {
 	if len(sig) != 10 || strings.ContainsAny(payload, "/?#") {
 		return 0, 0, code.ErrorShareNotFound
 	}
-	if !hmac.Equal([]byte(sig), []byte(s.localShortLinkSig(payload)[:10])) {
-		return 0, 0, code.ErrorShareNotFound
-	}
 	parts := strings.Split(payload, ".")
 	if len(parts) != 2 {
 		return 0, 0, code.ErrorShareNotFound
@@ -1161,6 +1585,15 @@ func (s *shareService) parseLocalShortLink(slug string) (int64, int64, error) {
 	uid, errUID := strconv.ParseInt(parts[0], 10, 64)
 	sid, errSID := strconv.ParseInt(parts[1], 10, 64)
 	if errUID != nil || errSID != nil || uid <= 0 || sid <= 0 {
+		return 0, 0, code.ErrorShareNotFound
+	}
+	// The signature is checked after the ids are parsed, because the legacy fallback is bounded
+	// by sid and therefore needs it. Checking a signature is not cheaper before parsing, and a
+	// slug whose ids do not parse has no share to resolve either way.
+	//
+	// 签名在 id 解析之后校验，因为旧密钥回退以 sid 为界，需要它。先解析并不会让验签更便宜，
+	// 而 id 解析不出来的 slug 无论如何都没有可解析的分享。
+	if !s.verifyLocalShortLinkSig(payload, sig) {
 		return 0, 0, code.ErrorShareNotFound
 	}
 	return uid, sid, nil
@@ -1176,7 +1609,12 @@ func (s *shareService) ListBlogEntries(ctx context.Context, uid int64) ([]*dto.B
 	out := make([]*dto.BlogEntryDTO, 0, len(shares))
 	seen := make(map[string]struct{}, len(shares))
 	for _, sh := range shares {
-		if !s.isShareUsable(sh) {
+		// Public shares only. A password-protected share is a private page; listing its title
+		// here would publish the existence and name of something its owner deliberately locked.
+		//
+		// 仅公开分享。带密码的分享是私密页面；在这里列出它的标题，等于公开一件所有者刻意上锁
+		// 的东西的存在与名字。
+		if !isBlogPublicShare(sh) {
 			continue
 		}
 		entry := &dto.BlogEntryDTO{Slug: s.BuildLocalShortLink(uid, sh.ID)}
@@ -1435,8 +1873,14 @@ func (s *shareService) RenderBlogBySlug(ctx context.Context, slug string) (*dto.
 	if err != nil || share == nil {
 		return nil, code.ErrorShareNotFound
 	}
-	if !s.isShareUsable(share) {
-		return nil, domain.ErrShareCancelled
+	// A password-protected share is not a blog article. The blog is unauthenticated, so a share
+	// whose reader must prove a password has no public page at all — not a locked one, not an
+	// empty one. Answering 404 keeps even its existence out of the public surface.
+	//
+	// 带密码的分享不是博客文章。博客无认证，因此需要读者证明密码的分享根本没有公开页面——
+	// 不是上锁的页面，也不是空页面。返回 404 连它的存在都不进入公开面。
+	if !isBlogPublicShare(share) {
+		return nil, code.ErrorShareNotFound
 	}
 	if share.ResType != "note" {
 		return nil, code.ErrorShareNotFound
@@ -1444,12 +1888,22 @@ func (s *shareService) RenderBlogBySlug(ctx context.Context, slug string) (*dto.
 
 	// Reuse the share pipeline so attachment links inside the note are rewritten exactly
 	// the way they are on the normal share page (titles, file URLs, path handling).
-	// 复用分享管线，使正文中的附件引用与常规分享页保持完全一致的改写方式。
+	//
+	// Two differences, both deliberate. The body images are rewritten onto the blog's double
+	// track (a 1600px cached WebP for display, the untouched original for the lightbox), and the
+	// read does not count as a visit: this page is a public document that crawlers and reloads
+	// fetch, and a view counter fed by those is a counter of nothing.
+	//
+	// 复用分享管线，使正文中的附件引用与常规分享页保持完全一致的改写方式（标题、文件地址、路径处理）。
+	//
+	// 两处差异都是刻意的。正文图片被改写为博客的双轨（显示用缓存的 1600px WebP，灯箱用原图），
+	// 且这次读取不计为访问：该页是爬虫与刷新都会来取的公开文档，被它们喂出来的访问计数什么也不计。
 	token, err := s.tokenManager.ShareGenerate(share.ID, uid, share.Resources)
 	if err != nil {
 		return nil, err
 	}
-	post, err := s.GetSharedNote(ctx, token, share.ResID, "")
+	blog := &blogBodyImages{sid: share.ID, uid: uid, secret: s.stableFileTokenSecret()}
+	post, err := s.getSharedNote(ctx, token, share.ResID, "", blog, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1485,9 +1939,21 @@ func (s *shareService) RenderBlogBySlug(ctx context.Context, slug string) (*dto.
 			if note, nerr := s.noteRepo.GetByID(ctx, share.ResID, uid); nerr == nil && note != nil {
 				if file, ferr := s.resolveBlogCoverFile(ctx, uid, note.VaultID, post.Path, ref); ferr == nil && file != nil {
 					s.ensureCoverResource(ctx, uid, share, file)
+					// The cover carries the same stable token and revision as the body images,
+					// for the same reason: this page is cached for a week and its token must not
+					// be the one that expires in thirty days. Without `v`, a replaced cover kept
+					// serving the old thumbnail for the whole cache lifetime.
+					//
+					// 封面携带与正文图片相同的稳定令牌与版本号，理由也相同：该页缓存一周，
+					// 它的令牌不能是那个三十天后过期的。没有 `v`，换掉的封面会在整个缓存周期里
+					// 继续投递旧缩略图。
+					coverURL := "/blog/thumb?id=" + strconv.FormatInt(file.ID, 10) +
+						"&share_token=" + url.QueryEscape(blog.token(file))
+					if v := blog.revision(file); v != "" {
+						coverURL += "&v=" + url.QueryEscape(v)
+					}
 					out.Cover = &dto.BlogCoverDTO{
-						URL: "/blog/thumb?id=" + strconv.FormatInt(file.ID, 10) +
-							"&share_token=" + url.QueryEscape(token),
+						URL:    coverURL,
 						Kind:   cov.Kind,
 						FocusX: cov.FocusX, FocusY: cov.FocusY, Zoom: cov.Zoom,
 					}
@@ -2150,8 +2616,23 @@ func (s *shareService) GetActiveNotePathsByVault(ctx context.Context, uid int64,
 // GetSharedNote retrieves specific shared note details
 // GetSharedNote 获取分享的单条笔记详情
 func (s *shareService) GetSharedNote(ctx context.Context, shareToken string, noteID int64, password string) (*dto.NoteDTO, error) {
+	return s.getSharedNote(ctx, shareToken, noteID, password, nil, true)
+}
+
+// getSharedNote is GetSharedNote with the two things the blog article path needs to change: the
+// body images it emits, and whether the read counts as a visit.
+//
+// blog is nil for the /share/... page, which keeps the original URLs. When it is set, every body
+// image is rewritten onto the /blog/img double track (1600px WebP for display, untouched original
+// in data-origin-src for the lightbox) and the stable token replaces the share token.
+//
+// getSharedNote 是 GetSharedNote，加上博客文章路径需要改的两件事：它输出的正文图片，以及这次读取是否计为访问。
+//
+// /share/... 页面传入 nil，保持原有地址。传入时，每张正文图片都被改写为 /blog/img 的双轨
+// （显示用 1600px WebP，灯箱用 data-origin-src 里的原图），并用稳定令牌取代分享令牌。
+func (s *shareService) getSharedNote(ctx context.Context, shareToken string, noteID int64, password string, blog *blogBodyImages, recordView bool) (*dto.NoteDTO, error) {
 	ridStr := strconv.FormatInt(noteID, 10)
-	shareEntity, err := s.VerifyShare(ctx, shareToken, ridStr, "note", password)
+	shareEntity, err := s.verifyShare(ctx, shareToken, ridStr, "note", password, recordView)
 	if err != nil {
 		if cObj, ok := err.(*code.Code); ok {
 			return nil, cObj
@@ -2208,68 +2689,20 @@ func (s *shareService) GetSharedNote(ctx context.Context, shareToken string, not
 		}
 	}
 
-	// Handle Obsidian attachment embedded tags ![[...]]
-	// 处理 Obsidian 附件嵌入标签 ![[...]]
-	newContent := attachmentRegex.ReplaceAllStringFunc(noteDTO.Content, func(match string) string {
-		submatches := attachmentRegex.FindStringSubmatch(match)
-		if len(submatches) < 2 {
-			return match
+	// Build the body-image URL builder for this render: nil on the share page, the blog's double
+	// track on a public article.
+	//
+	// 为本次渲染构造正文图片地址构造器：分享页为 nil，公开文章上是博客的双轨。
+	var urls bodyImageURLs
+	if blog != nil {
+		urls = func(file *domain.File) (string, string) {
+			return blog.srcURL(file), blog.originURL(file)
 		}
+	}
 
-		inner := submatches[1]
-		rawPath := inner
-		options := ""
-
-		// Extract resource path (remove part after alias | and anchor #)
-		// 提取资源路径（移除别名 | 和锚点 # 之后的部分）
-		if idx := strings.IndexAny(inner, "|#"); idx != -1 {
-			rawPath = inner[:idx]
-			if inner[idx] == '|' {
-				options = strings.TrimSpace(inner[idx+1:])
-			}
-		}
-		rawPath = strings.TrimSpace(rawPath)
-		if rawPath == "" {
-			return match
-		}
-
-		file := fileRefs[rawPath]
-		if file == nil {
-			return match
-		}
-
-		apiUrl := buildSharedFileAPIURL(file.ID, shareToken, password)
-		lowerPath := strings.ToLower(file.Path)
-		ext := filepath.Ext(lowerPath)
-
-		isImage := strings.Contains(".png.jpg.jpeg.gif.svg.webp.bmp", ext) && ext != ""
-		isVideo := strings.Contains(".mp4.webm.ogg.mov", ext) && ext != ""
-		isAudio := strings.Contains(".mp3.wav.ogg.m4a.flac", ext) && ext != ""
-
-		if isImage {
-			width := ""
-			height := ""
-			if options != "" {
-				sizeRe := regexp.MustCompile(`^(\d+)(?:x(\d+))?`)
-				sizeMatch := sizeRe.FindStringSubmatch(options)
-				if len(sizeMatch) > 1 && sizeMatch[1] != "" {
-					width = ` width="` + sizeMatch[1] + `"`
-				}
-				if len(sizeMatch) > 2 && sizeMatch[2] != "" {
-					height = ` height="` + sizeMatch[2] + `"`
-				}
-			}
-			return `<img src="` + apiUrl + `" alt="` + rawPath + `"` + width + height + ` />`
-		} else if isVideo {
-			return `<video src="` + apiUrl + `" controls style="max-width:100%"></video>`
-		} else if isAudio {
-			return `<audio src="` + apiUrl + `" controls></audio>`
-		} else {
-			return `<a href="` + apiUrl + `" target="_blank">📎 ` + rawPath + `</a>`
-		}
-	})
-	newContent = rewriteMarkdownImageLinks(newContent, fileRefs, shareToken, password)
-	newContent = rewriteHTMLImageSources(newContent, fileRefs, shareToken, password)
+	newContent := rewriteWikiAttachmentEmbeds(noteDTO.Content, fileRefs, shareToken, password, urls)
+	newContent = rewriteMarkdownImageLinks(newContent, fileRefs, shareToken, password, urls)
+	newContent = rewriteHTMLImageSources(newContent, fileRefs, shareToken, password, urls)
 	// Rewrite any inline HTML <video>/<audio>/<source> the user wrote
 	// directly in their note. Each tag has the same `src` capture shape as
 	// <img>, so reuse rewriteHTMLMediaSources for all three. This pairs with
@@ -2604,7 +3037,183 @@ func renderPDFReference(apiURL, path string, size int64, alt string) string {
 		esc(label) + `</a><span class="pdfnote">` + reason + `</span>`
 }
 
-func rewriteMarkdownImageLinks(content string, fileRefs map[string]*domain.File, shareToken string, password string) string {
+// wikiEmbedOptions is the parsed option list of an Obsidian embed, ![[file|…]].
+//
+// Obsidian itself puts nothing but a size in that slot, but notes written by hand use it as a
+// caption too, and both readings appear in this vault. The two are told apart by what they can
+// mean: a number in a plausible width range is a size, anything else is a caption.
+//
+// wikiEmbedOptions 是 Obsidian 嵌入 ![[file|…]] 解析后的选项列表。
+//
+// Obsidian 本身在那个位置只放尺寸，但手写的笔记也把它当图注用，而两种写法在本仓库里都出现过。
+// 区分依据是它们能意味着什么：落在合理宽度区间内的数字是尺寸，其它一切都是图注。
+type wikiEmbedOptions struct {
+	Width   int
+	Height  int
+	Caption string
+}
+
+// parseWikiEmbedOptions reads the `|`-separated options of an embed.
+//
+// Accepted forms, all of which occur in real notes:
+//
+//	![[img.png]]                  no options
+//	![[img.png|400]]              width
+//	![[img.png|400x300]]          width and height
+//	![[img.png|图注文字]]           caption
+//	![[img.png|图注文字|400]]       caption and width
+//
+// A second size token is ignored rather than applied: two widths cannot both be true, and the
+// first one is the one the author wrote next to the file name.
+//
+// parseWikiEmbedOptions 读取嵌入的 `|` 分隔选项。
+//
+// 接受的形式（真实笔记里都出现过）：
+//
+//	![[img.png]]                  无选项
+//	![[img.png|400]]              宽度
+//	![[img.png|400x300]]          宽与高
+//	![[img.png|图注文字]]           图注
+//	![[img.png|图注文字|400]]       图注与宽度
+//
+// 第二个尺寸会被忽略而不是叠加：两个宽度不可能同时为真，而第一个才是作者写在文件名旁边的那个。
+func parseWikiEmbedOptions(options string) wikiEmbedOptions {
+	var out wikiEmbedOptions
+	for _, raw := range strings.Split(options, "|") {
+		part := strings.TrimSpace(raw)
+		if part == "" {
+			continue
+		}
+		if wikiEmbedSizeRegex.MatchString(part) {
+			if w, h, ok := parseSizeFromAlt(part); ok {
+				if out.Width == 0 {
+					out.Width, out.Height = w, h
+				}
+				continue
+			}
+		}
+		if out.Caption == "" {
+			out.Caption = part
+		} else {
+			out.Caption += " " + part
+		}
+	}
+	return out
+}
+
+// rewriteWikiAttachmentEmbeds turns Obsidian's ![[file]] embeds into HTML.
+//
+// images go through the caller's URL builder when one is supplied (the blog's double track),
+// and keep pointing at /api/share/file otherwise (the share page). A caption becomes both the
+// alt text and a visible <figcaption> inside <figure class="post-fig">, so a figure is announced
+// to a screen reader and printed under the picture — the same two places a reader expects it.
+//
+// rewriteWikiAttachmentEmbeds 把 Obsidian 的 ![[file]] 嵌入改写为 HTML。
+//
+// 图片在调用方提供了地址构造器时走它（博客的双轨），否则继续指向 /api/share/file（分享页）。
+// 图注同时成为 alt 文本与 <figure class="post-fig"> 里可见的 <figcaption>，
+// 于是同一段文字既会被读屏软件念出，也会印在图片下方——正是读者期待的这两处。
+func rewriteWikiAttachmentEmbeds(content string, fileRefs map[string]*domain.File, shareToken string, password string, urls bodyImageURLs) string {
+	return attachmentRegex.ReplaceAllStringFunc(content, func(match string) string {
+		submatches := attachmentRegex.FindStringSubmatch(match)
+		if len(submatches) < 2 {
+			return match
+		}
+
+		inner := submatches[1]
+		rawPath := inner
+		options := ""
+
+		// Extract resource path (remove part after alias | and anchor #)
+		// 提取资源路径（移除别名 | 和锚点 # 之后的部分）
+		if idx := strings.IndexAny(inner, "|#"); idx != -1 {
+			rawPath = inner[:idx]
+			if inner[idx] == '|' {
+				options = strings.TrimSpace(inner[idx+1:])
+			}
+		}
+		rawPath = strings.TrimSpace(rawPath)
+		if rawPath == "" {
+			return match
+		}
+
+		file := fileRefs[rawPath]
+		if file == nil {
+			return match
+		}
+
+		apiURL := buildSharedFileAPIURL(file.ID, shareToken, password)
+		ext := filepath.Ext(strings.ToLower(file.Path))
+
+		isImage := strings.Contains(".png.jpg.jpeg.gif.svg.webp.bmp", ext) && ext != ""
+		isVideo := strings.Contains(".mp4.webm.ogg.mov", ext) && ext != ""
+		isAudio := strings.Contains(".mp3.wav.ogg.m4a.flac", ext) && ext != ""
+
+		if isImage {
+			opts := parseWikiEmbedOptions(options)
+			src, origin := apiURL, ""
+			if urls != nil {
+				if blogSrc, blogOrigin := urls(file); blogSrc != "" {
+					src, origin = blogSrc, blogOrigin
+				}
+			}
+			alt := rawPath
+			if opts.Caption != "" {
+				alt = opts.Caption
+			}
+
+			var b strings.Builder
+			b.WriteString(`<img src="`)
+			b.WriteString(src)
+			b.WriteString(`"`)
+			if origin != "" && origin != src {
+				b.WriteString(` data-origin-src="`)
+				b.WriteString(origin)
+				b.WriteString(`"`)
+			}
+			b.WriteString(` alt="`)
+			b.WriteString(calloutHTMLReplacer.Replace(alt))
+			b.WriteString(`"`)
+			if opts.Width > 0 {
+				b.WriteString(` width="`)
+				b.WriteString(itoa(int64(opts.Width)))
+				b.WriteString(`"`)
+			}
+			if opts.Height > 0 {
+				b.WriteString(` height="`)
+				b.WriteString(itoa(int64(opts.Height)))
+				b.WriteString(`"`)
+			}
+			b.WriteString(` />`)
+
+			if opts.Caption == "" {
+				return b.String()
+			}
+			return `<figure class="post-fig">` + b.String() +
+				`<figcaption>` + calloutHTMLReplacer.Replace(opts.Caption) + `</figcaption></figure>`
+		}
+		if isVideo {
+			return `<video src="` + apiURL + `" controls style="max-width:100%"></video>`
+		}
+		if isAudio {
+			return `<audio src="` + apiURL + `" controls></audio>`
+		}
+		return `<a href="` + apiURL + `" target="_blank">📎 ` + calloutHTMLReplacer.Replace(rawPath) + `</a>`
+	})
+}
+
+// imageURLBuilder is the optional last argument of every body-image rewriter. Passing one switches
+// the rewriter to the blog's double track; omitting it keeps the share page's single URL.
+// imageURLBuilder 是每个正文图片改写函数的可选末参。传入即切到博客的双轨；省略则保持分享页的单一地址。
+func imageURLBuilder(urls []bodyImageURLs) bodyImageURLs {
+	if len(urls) > 0 {
+		return urls[0]
+	}
+	return nil
+}
+
+func rewriteMarkdownImageLinks(content string, fileRefs map[string]*domain.File, shareToken string, password string, urls ...bodyImageURLs) string {
+	urlFor := imageURLBuilder(urls)
 	return markdownImageRegex.ReplaceAllStringFunc(content, func(match string) string {
 		submatches := markdownImageRegex.FindStringSubmatch(match)
 		if len(submatches) < 3 {
@@ -2622,6 +3231,12 @@ func rewriteMarkdownImageLinks(content string, fileRefs map[string]*domain.File,
 		}
 
 		apiURL := buildSharedFileAPIURL(file.ID, shareToken, password)
+		origin := ""
+		if urlFor != nil {
+			if blogSrc, blogOrigin := urlFor(file); blogSrc != "" {
+				apiURL, origin = blogSrc, blogOrigin
+			}
+		}
 		alt := submatches[1]
 
 		// Dispatch by file extension so that markdown image syntax pointing
@@ -2643,6 +3258,14 @@ func rewriteMarkdownImageLinks(content string, fileRefs map[string]*domain.File,
 			return `<audio src="` + apiURL + `" controls></audio>`
 		case "pdf":
 			return renderPDFReference(apiURL, file.Path, file.Size, alt)
+		}
+
+		// originAttr is empty on the share page, and on the blog it is what the lightbox swaps
+		// in once the reader has already seen the fast copy.
+		// originAttr 在分享页为空；在博客上它正是灯箱在读者看过快图之后换上的那张。
+		originAttr := ""
+		if origin != "" && origin != apiURL {
+			originAttr = ` data-origin-src="` + origin + `"`
 		}
 
 		// An alt that is a bare number is a width, not a caption.
@@ -2676,7 +3299,17 @@ func rewriteMarkdownImageLinks(content string, fileRefs map[string]*domain.File,
 			if h > 0 {
 				style = ` style="width:` + itoa(int64(w)) + `px;height:` + itoa(int64(h)) + `px;max-width:100%"`
 			}
-			return `<img src="` + apiURL + `" alt=""` + style + ` />`
+			return `<img src="` + apiURL + `" alt=""` + style + originAttr + ` />`
+		}
+
+		// The blog needs an HTML <img>: the lightbox reads data-origin-src, and Markdown image
+		// syntax has nowhere to carry an attribute. The share page keeps the Markdown form it
+		// always emitted, so nothing about that page changes.
+		//
+		// 博客需要 HTML <img>：灯箱要读 data-origin-src，而 Markdown 图片语法没有地方携带属性。
+		// 分享页保持它一直输出的 Markdown 形态，因此那个页面没有任何变化。
+		if urlFor != nil {
+			return `<img src="` + apiURL + `" alt="` + calloutHTMLReplacer.Replace(alt) + `"` + originAttr + ` />`
 		}
 
 		// Image (default) — preserve the original markdown image form, only
@@ -2691,7 +3324,8 @@ func rewriteMarkdownImageLinks(content string, fileRefs map[string]*domain.File,
 	})
 }
 
-func rewriteHTMLImageSources(content string, fileRefs map[string]*domain.File, shareToken string, password string) string {
+func rewriteHTMLImageSources(content string, fileRefs map[string]*domain.File, shareToken string, password string, urls ...bodyImageURLs) string {
+	urlFor := imageURLBuilder(urls)
 	return htmlImageRegex.ReplaceAllStringFunc(content, func(match string) string {
 		submatches := htmlImageRegex.FindStringSubmatch(match)
 		if len(submatches) < 5 {
@@ -2703,7 +3337,19 @@ func rewriteHTMLImageSources(content string, fileRefs map[string]*domain.File, s
 			return match
 		}
 
-		return "<img" + submatches[1] + "src=" + submatches[2] + buildSharedFileAPIURL(file.ID, shareToken, password) + submatches[2] + submatches[4] + ">"
+		src := buildSharedFileAPIURL(file.ID, shareToken, password)
+		origin := ""
+		if urlFor != nil {
+			if blogSrc, blogOrigin := urlFor(file); blogSrc != "" {
+				src, origin = blogSrc, blogOrigin
+			}
+		}
+		after := submatches[4]
+		if origin != "" && origin != src && !strings.Contains(strings.ToLower(after), "data-origin-src") {
+			after += ` data-origin-src="` + origin + `"`
+		}
+
+		return "<img" + submatches[1] + "src=" + submatches[2] + src + submatches[2] + after + ">"
 	})
 }
 

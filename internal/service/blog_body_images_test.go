@@ -378,6 +378,65 @@ func TestTuneBodyImagesWithoutFileRepo(t *testing.T) {
 	}
 }
 
+// TestSharedFileIDReadsBothBodyImageURLs pins the two prefixes the tuner accepts. The blog's
+// <img> points at /blog/img; the share page's points at /api/share/file. A tuner that only knew
+// the second would leave every article image with no width or height — the exact defect this
+// file exists to prevent, on the one page that has fifteen of them.
+//
+// TestSharedFileIDReadsBothBodyImageURLs 钉住调优器接受的两种前缀。博客的 <img> 指向 /blog/img；
+// 分享页的指向 /api/share/file。只认识后者的调优器会让每张文章图片都没有宽高——正是本文件
+// 存在所要防止的那个缺陷，而且发生在有十五张图的那个页面上。
+func TestSharedFileIDReadsBothBodyImageURLs(t *testing.T) {
+	cases := []struct {
+		src  string
+		want int64
+		ok   bool
+	}{
+		{"/api/share/file?id=3388&share_token=T", 3388, true},
+		{"/blog/img?id=3388&share_token=T&v=1&w=1600", 3388, true},
+		{"/blog/img?id=3388", 3388, true},
+		{"/blog/img?id=0&share_token=T", 0, false},
+		{"/blog/img?id=abc&share_token=T", 0, false},
+		{"/blog/thumb?id=3388&share_token=T", 0, false},
+		{"https://example.com/a.png", 0, false},
+		{"", 0, false},
+	}
+	for _, tc := range cases {
+		id, ok := sharedFileID(tc.src)
+		if ok != tc.ok || id != tc.want {
+			t.Errorf("sharedFileID(%q) = (%d, %v), want (%d, %v)", tc.src, id, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// TestTuneBodyImageTagsHandlesBlogURL pins the whole treatment on a blog image: the size is
+// looked up, the lazy/async hints are added, and data-origin-src is left exactly as it was —
+// it is the lightbox's source, not the browser's, and rewriting it would break full resolution.
+//
+// TestTuneBodyImageTagsHandlesBlogURL 钉住博客图片上的整套处理：尺寸被查出、懒加载/异步提示被加上，
+// 而 data-origin-src 原样保留——它是灯箱的来源而不是浏览器的，改写它会毁掉全画质。
+func TestTuneBodyImageTagsHandlesBlogURL(t *testing.T) {
+	in := `<p><img src="/blog/img?id=7&share_token=T&v=1&w=1600" data-origin-src="/api/share/file?id=7&share_token=T&v=1" alt="图 1"></p>`
+
+	got := tuneBodyImageTags(in, func(id int64) (imageDims, bool) {
+		if id != 7 {
+			return imageDims{}, false
+		}
+		return imageDims{W: 320, H: 200}, true
+	})
+
+	for _, want := range []string{
+		`width="320"`,
+		`height="200"`,
+		`decoding="async"`,
+		`data-origin-src="/api/share/file?id=7&share_token=T&v=1"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("got %s, want it to contain %s", got, want)
+		}
+	}
+}
+
 // TestBodyImageDimsRemembersByFileState: the database is asked once per image, and asked again
 // only when the file on disk is no longer the one that was measured.
 //

@@ -298,8 +298,8 @@ func (m *MockShareService) CreateShortLink(ctx context.Context, uid int64, vault
 	return args.String(0), args.Error(1)
 }
 
-func (m *MockShareService) ListShares(ctx context.Context, uid int64, sortBy string, sortOrder string, pager *pkgapp.Pager) ([]*dto.ShareListItem, int, error) {
-	args := m.Called(ctx, uid, sortBy, sortOrder, pager)
+func (m *MockShareService) ListShares(ctx context.Context, uid int64, sortBy string, sortOrder string, vault string, includeRevoked bool, pager *pkgapp.Pager) ([]*dto.ShareListItem, int, error) {
+	args := m.Called(ctx, uid, sortBy, sortOrder, vault, includeRevoked, pager)
 	if v := args.Get(0); v != nil {
 		return v.([]*dto.ShareListItem), args.Int(1), args.Error(2)
 	}

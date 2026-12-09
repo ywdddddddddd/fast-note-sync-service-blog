@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
@@ -236,6 +238,104 @@ func (t *tokenManager) ShareParse(tokenString string) (*ShareEntity, error) {
 	}
 
 	return nil, fmt.Errorf("invalid token signature or fallback failed")
+}
+
+// ── Stable blog file tokens ──────────────────────────────────────────────────────────────────
+// ── 稳定的博客文件令牌 ──────────────────────────────────────────────────────────────────────
+
+// stableBlogFileTokenPrefix marks a token as a stable blog file token. It is part of the signed
+// payload, so a token can never be reinterpreted as another kind.
+//
+// stableBlogFileTokenPrefix 标记一个令牌是「稳定的博客文件令牌」。它在被签名的载荷之内，
+// 因此一个令牌不可能被重新解释成另一种令牌。
+const stableBlogFileTokenPrefix = "bf1"
+
+// BlogFileTokenSecret derives the signing secret for stable blog file tokens from the
+// deployment's share-token key.
+//
+// Both the service (which mints the tokens while rendering an article) and the router (which
+// verifies them on /blog/img) must derive the same value, so the derivation lives here rather
+// than being written twice.
+//
+// BlogFileTokenSecret 由部署的分享令牌密钥派生出稳定博客文件令牌的签名密钥。
+//
+// 服务层（渲染文章时签发令牌）与路由层（在 /blog/img 上验签）必须派生出同一个值，
+// 因此派生逻辑放在这里，而不是写两遍。
+func BlogFileTokenSecret(shareTokenKey string) string {
+	if shareTokenKey == "" {
+		shareTokenKey = "fns"
+	}
+	return shareTokenKey + "_blogfile_v1"
+}
+
+// stableBlogFilePayload is the exact byte string that gets signed.
+//
+// It carries no timestamp on purpose. A body image URL is baked into an article page that may be
+// cached for a year, and an expiring token inside it would turn every cached page into a wall of
+// broken images once the token aged out. What protects the token instead is its scope: one share,
+// one owner, one file, and the server re-checks on every request that the share is still active
+// and still public.
+//
+// stableBlogFilePayload 是被签名的确切字节串。
+//
+// 它刻意不带时间戳。正文图片地址会被写进可能缓存一年的文章页面，里面若有一个会过期的令牌，
+// 令牌一老，每个被缓存的页面就变成一墙破图。真正保护这个令牌的是它的作用域：一条分享、
+// 一个所有者、一个文件，而服务端每次请求都会重新确认该分享仍然有效且仍然公开。
+func stableBlogFilePayload(sid, uid, fileID int64) string {
+	return stableBlogFileTokenPrefix + "." +
+		strconv.FormatInt(sid, 10) + "." +
+		strconv.FormatInt(uid, 10) + "." +
+		strconv.FormatInt(fileID, 10)
+}
+
+// stableBlogFileSig is the base64url HMAC-SHA256 of a payload.
+// stableBlogFileSig 是载荷的 base64url HMAC-SHA256。
+func stableBlogFileSig(payload, secret string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(payload))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// GenerateStableBlogFileToken mints a token that authorises one file of one public share,
+// forever: bf1.<sid>.<uid>.<fileID>.<sig>.
+//
+// GenerateStableBlogFileToken 签发一个永久有效的令牌，只授权某条公开分享里的某一个文件：
+// bf1.<sid>.<uid>.<fileID>.<sig>。
+func GenerateStableBlogFileToken(sid, uid, fileID int64, secret string) string {
+	payload := stableBlogFilePayload(sid, uid, fileID)
+	return payload + "." + stableBlogFileSig(payload, secret)
+}
+
+// ParseStableBlogFileToken verifies a stable blog file token and returns the ids it carries.
+// ok is false for anything malformed, out of range, or signed with another secret.
+//
+// ParseStableBlogFileToken 校验稳定博客文件令牌并返回它携带的 id。
+// 任何格式错误、数值越界或用别的密钥签发的令牌都返回 ok=false。
+func ParseStableBlogFileToken(token string, secret string) (sid, uid, fileID int64, ok bool) {
+	// A signature is 43 base64url characters, so the whole token is bounded. Rejecting long
+	// input early keeps a hostile caller from making the split allocate.
+	//
+	// 签名是 43 个 base64url 字符，因此整个令牌长度有限。提前拒绝过长输入，
+	// 使恶意调用方无法让 split 分配内存。
+	if len(token) == 0 || len(token) > 128 {
+		return 0, 0, 0, false
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) != 5 || parts[0] != stableBlogFileTokenPrefix {
+		return 0, 0, 0, false
+	}
+	var errSID, errUID, errFile error
+	sid, errSID = strconv.ParseInt(parts[1], 10, 64)
+	uid, errUID = strconv.ParseInt(parts[2], 10, 64)
+	fileID, errFile = strconv.ParseInt(parts[3], 10, 64)
+	if errSID != nil || errUID != nil || errFile != nil || sid <= 0 || uid <= 0 || fileID <= 0 {
+		return 0, 0, 0, false
+	}
+	expected := stableBlogFileSig(stableBlogFilePayload(sid, uid, fileID), secret)
+	if !hmac.Equal([]byte(parts[4]), []byte(expected)) {
+		return 0, 0, 0, false
+	}
+	return sid, uid, fileID, true
 }
 
 // Validate validates if Token is valid

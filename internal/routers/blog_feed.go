@@ -1,4 +1,4 @@
-package routers
+﻿package routers
 
 import (
 	"crypto/sha256"
@@ -9,9 +9,7 @@ import (
 	"html/template"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -323,104 +321,45 @@ func cdataSafe(s string) string {
 // 何时拉取由订阅者的客户端决定，所以订阅源本来就会晚几分钟到几小时。
 // 这个窗口唯一可能破坏的性质是「此刻发布的笔记立刻出现」，而十分钟远在读者对订阅源
 // 本就预期的延迟之内。
-const blogFeedCacheTTL = 10 * time.Minute
-
-var blogFeedCacheMu sync.Mutex
-var blogFeedCaches = map[string]*blogFeedCacheEntry{}
-
-// blogFeedCacheEntry is one cached feed document plus the metadata conditional GET needs.
+// writeFeedDocument serves the feed with a content-hash ETag and a five-minute freshness window.
 //
-// builtAt is the moment the content last changed, not the moment the bytes were rebuilt: a
-// rebuild that reproduces an identical document keeps the previous timestamp, so
-// If-Modified-Since readers keep getting 304 across cache expiries. The ETag is a content hash
-// and is stable for the same reason.
+// The document itself is cached by the shared render cache, which the note and settings write
+// paths flush immediately. This function therefore only encodes the response headers: an ETag
+// derived from the bytes, and max-age=300 so a reader's own client may reuse it between polls.
+// The old private feed cache is gone — it had a ten-minute TTL that no invalidation could reach,
+// so a note published now could stay invisible for ten minutes.
 //
-// blogFeedCacheEntry 是一份缓存的订阅源文档外加条件请求所需的元数据。
+// writeFeedDocument 带内容哈希 ETag 与五分钟新鲜度窗口输出订阅源。
 //
-// builtAt 是内容最后一次变化的时刻，而不是字节重建的时刻：重建出完全相同的文档时保留原
-// 时间戳，使 If-Modified-Since 阅读器在缓存过期后依然拿到 304。ETag 是内容哈希，出于同样
-// 的原因保持稳定。
-type blogFeedCacheEntry struct {
-	body    []byte
-	builtAt time.Time
-	etag    string
-}
-
-// blogFeedCacheMaxEntries bounds the cache: one entry per feed shape (main feed plus one per
-// section) is a handful in practice, and the bound only stops a pathological URL set from
-// growing the map forever.
-//
-// blogFeedCacheMaxEntries 限制缓存条数：每个「源的形状」一条（主源 + 每个栏目一条），
-// 实际就是几条；这个上限只是防止病态的 URL 集合把 map 无限撑大。
-const blogFeedCacheMaxEntries = 16
-
-// cachedFeedBody returns a previously built document when it is still fresh.
-//
-// A stale entry is kept rather than cleared: if rendering fails, serving a ten-minute-old
-// document is strictly better than serving an error page to every subscriber at once.
-//
-// cachedFeedBody 在文档仍然新鲜时返回上次构建的结果。
-//
-// 过期条目保留而不是清除：如果渲染失败，提供一份十分钟前的文档严格优于同时向每位订阅者
-// 提供一个错误页。
-func cachedFeedBody(key string) *blogFeedCacheEntry {
-	blogFeedCacheMu.Lock()
-	defer blogFeedCacheMu.Unlock()
-	e, ok := blogFeedCaches[key]
-	if !ok {
-		return nil
-	}
-	if time.Since(e.builtAt) > blogFeedCacheTTL {
-		return nil
-	}
-	return e
-}
-
-// storeFeedBody records a freshly built document. When the bytes are identical to the previous
-// build, the old builtAt is kept so conditional readers see an unchanged Last-Modified.
-//
-// storeFeedBody 记录一份新构建的文档。当字节与上次构建完全相同时保留原 builtAt，
-// 使条件请求的读者看到的 Last-Modified 保持不变。
-func storeFeedBody(key string, body []byte) *blogFeedCacheEntry {
+// 文档本身由共用的渲染缓存缓存，笔记与设置的写入路径会立即刷新它。因此这个函数只负责编码响应头：
+// 由字节推导的 ETag，以及 max-age=300，使阅读器自己的客户端可以在两次轮询之间复用它。
+// 旧的私有订阅源缓存已移除——它有十分钟 TTL 且任何失效都触达不到，
+// 于是此刻发布的笔记可能十分钟都看不见。
+func writeFeedDocument(c *gin.Context, body []byte) {
 	sum := sha256.Sum256(body)
 	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
-	blogFeedCacheMu.Lock()
-	defer blogFeedCacheMu.Unlock()
-	builtAt := time.Now()
-	if old := blogFeedCaches[key]; old != nil && old.etag == etag {
-		builtAt = old.builtAt
+	c.Header("ETag", etag)
+	if ifNoneMatchSatisfied(c.GetHeader("If-None-Match"), etag) {
+		c.AbortWithStatus(http.StatusNotModified)
+		return
 	}
-	e := &blogFeedCacheEntry{body: body, builtAt: builtAt, etag: etag}
-	blogFeedCaches[key] = e
-	if len(blogFeedCaches) > blogFeedCacheMaxEntries {
-		blogFeedCacheEvictLocked()
-	}
-	return e
+	c.Header("Content-Type", "application/rss+xml; charset=utf-8")
+	c.Header("Cache-Control", "public, max-age=300")
+	c.Status(http.StatusOK)
+	_, _ = c.Writer.Write(body)
 }
-
-// staleFeedBody returns whatever was cached, ignoring freshness.
-// staleFeedBody 返回缓存中的内容，忽略新鲜度。
-func staleFeedBody(key string) *blogFeedCacheEntry {
-	blogFeedCacheMu.Lock()
-	defer blogFeedCacheMu.Unlock()
-	return blogFeedCaches[key]
-}
-
-// blogFeedCacheEvictLocked drops the oldest entry; the caller holds the mutex.
-// blogFeedCacheEvictLocked 淘汰最旧的一条；调用方持有互斥锁。
-func blogFeedCacheEvictLocked() {
-	oldestKey := ""
-	var oldest time.Time
-	for k, e := range blogFeedCaches {
-		if oldest.IsZero() || e.builtAt.Before(oldest) {
-			oldestKey, oldest = k, e.builtAt
-		}
-	}
-	if oldestKey != "" {
-		delete(blogFeedCaches, oldestKey)
-	}
-}
-
+// serveBlogFeed writes the RSS document for the built-in blog.
+//
+// The document is built behind the shared render cache: rendering a handful of full articles
+// costs seconds, and readers poll far more often than notes change. The cache is flushed by the
+// note and settings write paths, so a published note appears on the next poll rather than after
+// a private TTL — the old feed cache had a ten-minute window nothing could invalidate.
+//
+// serveBlogFeed 输出内置博客的 RSS 文档。
+//
+// 文档在共用渲染缓存之后构建：渲染几篇完整文章要以秒计，而阅读器轮询的频率远高于笔记变化的频率。
+// 缓存由笔记与设置的写入路径刷新，因此新发布的笔记会在下一次轮询出现，而不是等一个私有 TTL 到期
+// ——旧的订阅源缓存有十分钟窗口，且没有任何东西能使其失效。
 func serveBlogFeed(c *gin.Context, appContainer *app.App, section string) {
 	cfg, ok := blogEnabled(c, appContainer)
 	if !ok {
@@ -442,31 +381,25 @@ func serveBlogFeed(c *gin.Context, appContainer *app.App, section string) {
 	}
 
 	uid := blogUID(cfg.UID)
+	base := blogBaseURL(c, appContainer)
+	blogServeCached(c, uid, blogPageCacheKey("rss", section, base, cfg), func() {
+		serveBlogFeedUncached(c, appContainer, shareSvc, cfg, section)
+	})
+}
+
+func serveBlogFeedUncached(c *gin.Context, appContainer *app.App, shareSvc service.ShareService, cfg *blogRuntimeConfig, section string) {
+	uid := blogUID(cfg.UID)
 	siteTitle := blogSiteTitle(cfg.Title)
 	base := blogBaseURL(c, appContainer)
-
 	mode, days, max := blogFeedSettings(cfg)
-
-	// The cache key covers everything the document depends on — site identity plus the feed
-	// shape (section / mode / window / cap) — so changing any of them invalidates the entry
-	// instead of serving a document that describes a different feed.
-	// 缓存键覆盖文档依赖的一切——站点身份加上源的形状（版块 / 模式 / 时间窗 / 条数）——
-	// 改动其中任何一项都会让缓存失效，而不是继续提供一份描述着另一个源的文档。
-	cacheKey := strconv.FormatInt(uid, 10) + "|" + base + "|" + siteTitle + "|" + section + "|" + mode + "|" + strconv.Itoa(days) + "|" + strconv.Itoa(max)
-
-	if e := cachedFeedBody(cacheKey); e != nil {
-		writeFeedDocument(c, e)
-		return
-	}
 
 	// GetBlogFeed rather than GetBlogHome: the feed needs rendered bodies, and GetBlogHome's
 	// entry struct carries only an excerpt. It shares the same source list underneath, so the
-	// feed and the site still cannot disagree about what is published, while the graph layout,
-	// the heat map and the tag cloud stay out of this path entirely.
+	// feed and the site still cannot disagree about what is published.
 	//
 	// 用 GetBlogFeed 而不是 GetBlogHome：订阅源需要渲染好的正文，而 GetBlogHome 的条目结构里
 	// 只有摘要。它在底层共用同一份来源清单，因此订阅源与站点依然不可能在「什么算已发布」上
-	// 产生分歧，同时图谱布局、热力图与标签云完全不会进入这条路径。
+	// 产生分歧。
 	entries, err := shareSvc.GetBlogFeed(c.Request.Context(), uid, base, service.BlogFeedOptions{
 		Section:    section,
 		Mode:       mode,
@@ -486,10 +419,6 @@ func serveBlogFeed(c *gin.Context, appContainer *app.App, section string) {
 			)
 			return
 		}
-		if e := staleFeedBody(cacheKey); e != nil {
-			writeFeedDocument(c, e)
-			return
-		}
 		blogFail(c, appContainer, err.Error())
 		return
 	}
@@ -499,16 +428,11 @@ func serveBlogFeed(c *gin.Context, appContainer *app.App, section string) {
 		// Render into memory first, then write: an encoding failure must not leave a truncated
 		// document that readers cache as "the feed is broken".
 		// 先渲染到内存再写出：编码失败不能留下一个被阅读器缓存为「订阅源坏了」的半截文档。
-		if stale := staleFeedBody(cacheKey); stale != nil {
-			writeFeedDocument(c, stale)
-			return
-		}
 		blogFail(c, appContainer, err.Error())
 		return
 	}
 
-	e := storeFeedBody(cacheKey, body)
-	writeFeedDocument(c, e)
+	writeFeedDocument(c, body)
 }
 
 // blogFeedURL is a feed's own address: the main feed lives at /blog/rss.xml, a section feed
@@ -546,37 +470,6 @@ func blogFeedSettings(cfg *blogRuntimeConfig) (mode string, days, max int) {
 		max = 50
 	}
 	return
-}
-
-// writeFeedDocument serves a cached feed entry with conditional-GET support.
-//
-// The ETag is a content hash and Last-Modified the content's last-change time (see
-// blogFeedCacheEntry), so a reader re-polling an unchanged feed gets a body-less 304 — the
-// entire answer of a poll between updates. Readers sending neither header get the document,
-// exactly as before.
-//
-// writeFeedDocument 带条件请求支持地输出一份缓存的订阅源。
-//
-// ETag 是内容哈希，Last-Modified 是内容最后变化的时刻（见 blogFeedCacheEntry），因此阅读器
-// 在两次更新之间重新轮询时得到一个没有主体的 304——这正是更新间隔内一次轮询的全部答案。
-// 不带这两个头的阅读器照旧拿到完整文档。
-func writeFeedDocument(c *gin.Context, e *blogFeedCacheEntry) {
-	c.Header("ETag", e.etag)
-	c.Header("Last-Modified", e.builtAt.UTC().Format(http.TimeFormat))
-	if ifNoneMatchSatisfied(c.GetHeader("If-None-Match"), e.etag) {
-		c.AbortWithStatus(http.StatusNotModified)
-		return
-	}
-	if ims := c.GetHeader("If-Modified-Since"); ims != "" {
-		if t, err := http.ParseTime(ims); err == nil && !e.builtAt.Truncate(time.Second).After(t) {
-			c.AbortWithStatus(http.StatusNotModified)
-			return
-		}
-	}
-	c.Header("Content-Type", "application/rss+xml; charset=utf-8")
-	c.Header("Cache-Control", "no-cache")
-	c.Status(http.StatusOK)
-	_, _ = c.Writer.Write(e.body)
 }
 
 // ifNoneMatchSatisfied compares an If-None-Match header against the current ETag with weak

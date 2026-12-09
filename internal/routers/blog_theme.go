@@ -1,4 +1,4 @@
-package routers
+﻿package routers
 
 // Blog theme: the design language of the native share page, re-expressed as plain CSS.
 //
@@ -1149,11 +1149,9 @@ svg:not(.graph-svg) .g-node:hover text{opacity:1}
   /* .layout-home 自己只有 z-index:1，而顶栏是 30 —— 抽屉的 58 只在那块层叠上下文里有效，
      整块仍是 1，于是顶栏会盖住抽屉顶部那一截。打开抽屉时把整块抬到顶栏之上。 */
   body.drawer-nav .layout-home,
-  body.drawer-hot .layout-home,
   body.drawer-live .layout-home{z-index:40}
-  /* 首页三条抽屉共用同一条右栏容器：打开哪一条，就只留那一条在里面。
+  /* 首页的抽屉共用同一条右栏容器：打开时只留那一条在里面。
      这样每个模块的内容在服务端只渲染一次，DOM 不需要复制。 */
-  body.drawer-hot .layout-home .rail>.panel:not(.hot){display:none}
   body.drawer-live .layout-home .rail>.panel:not(.act){display:none}
 
   /* 首页窄屏的问答入口在这条 dock 上，原本的悬浮钮退场。 */
@@ -1188,12 +1186,10 @@ svg:not(.graph-svg) .g-node:hover text{opacity:1}
      现在只保留一句：高度自动。
      drawer-hold-* 也随之失去意义 —— 收起时高度本来就是 auto，不会出现
      「内容一点点、却先膨胀到整屏再滑走」的老毛病。 */
-  body.drawer-hot .layout-home .rail,
   body.drawer-live .layout-home .rail{
     height:auto;
     max-height:92dvh;
   }
-  body.drawer-hold-hot .layout-home .rail>.panel:not(.hot){display:none}
   body.drawer-hold-live .layout-home .rail>.panel:not(.act){display:none}
   /* 底部常驻一条，列表最后一项不该被它压住。 */
   body.is-home .layout{padding-bottom:5.5rem}
@@ -2326,34 +2322,6 @@ html.fns-arrived .shell{animation:fns-arrive .62s cubic-bezier(.22,1,.36,1) both
   html.fns-arrived .shell{animation:none;opacity:1}
 }
 
-/* ── 热门(首页右栏)──────────────────────────────────────────────────── */
-.hot{margin:.5rem 0 0;padding:0;list-style:none;counter-reset:h}
-.hot li{
-  display:flex;align-items:baseline;gap:.5rem;
-  padding:.3rem 0;
-  font-size:.8125rem;line-height:1.5;
-}
-/* 名次用计数器而不是手写数字:排序一变，名次跟着变，不必改数据。 */
-.hot li::before{
-  counter-increment:h;content:counter(h);
-  flex:0 0 1.05rem;
-  font-size:.6875rem;font-variant-numeric:tabular-nums;
-  color:var(--muted-foreground);opacity:.65;
-}
-.hot a{
-  flex:1;min-width:0;
-  color:var(--foreground);text-decoration:none;
-  /* 标题可能很长，单行截断而不是换行 —— 换行会让五条的列表高度参差不齐。 */
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-}
-.hot a:hover{color:var(--primary)}
-.hot-n{
-  flex:0 0 auto;
-  font-size:.6875rem;font-variant-numeric:tabular-nums;
-  color:#c2410c;
-}
-
-/* ── 文章底部互动条 ──────────────────────────────────────────────────── */
 .react{
   display:flex;align-items:center;gap:.35rem;
   margin:1.8rem 0 0;padding-top:1.1rem;
@@ -2945,7 +2913,6 @@ html.warp-flight-lock,body.warp-flight-lock{overflow:hidden}
   }
   body.drawer-nav .aside{transform:none}
   body.drawer-toc .rail,
-  body.drawer-hot .rail,
   body.drawer-live .rail{transform:none}
 
   /* 遮罩的打开态。基础规则给的是 opacity:0(为了能过渡),
@@ -2953,7 +2920,6 @@ html.warp-flight-lock,body.warp-flight-lock{overflow:hidden}
      抽屉看起来像浮在正文上,而不是把正文压到后面去。 */
   body.drawer-nav .fns-scrim,
   body.drawer-toc .fns-scrim,
-  body.drawer-hot .fns-scrim,
   body.drawer-live .fns-scrim{
     opacity:1;pointer-events:auto;
     -webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px);

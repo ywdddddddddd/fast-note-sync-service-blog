@@ -1,4 +1,4 @@
-package service
+﻿package service
 
 import (
 	"context"
@@ -95,42 +95,73 @@ type localGraphIndex struct {
 //
 // slug 同时携带所有者 uid 与分享 id，因此单个参数就能解析中心节点，调用方无需再传别的。
 func (s *shareService) GetLocalGraph(ctx context.Context, slug string, depth, maxNodes int) (*dto.BlogGraphDTO, error) {
-	if depth < 1 {
-		depth = 1
-	}
-	if depth > localGraphMaxDepth {
-		depth = localGraphMaxDepth
-	}
+	depth = clampLocalGraphDepth(depth)
 
 	uid, sid, err := s.parseLocalShortLink(slug)
 	if err != nil {
 		return nil, err
 	}
+	// The share is resolved before the index: a bogus slug must cost one lookup, not a
+	// whole published-set read.
+	//
+	// 先解析分享再加载索引：一个伪造的 slug 应当只付一次查询，而不是整份已发布集合的读取。
 	share, err := s.repo.GetByID(ctx, uid, sid)
 	if err != nil || share == nil {
 		return nil, code.ErrorShareNotFound
 	}
-	if !s.isShareUsable(share) {
+	if !s.isShareUsable(share) || strings.TrimSpace(share.Password) != "" {
 		return nil, domain.ErrShareCancelled
 	}
 	if share.ResType != "note" {
 		return nil, code.ErrorShareNotFound
 	}
 
-	idx, err := s.loadLocalGraphIndex(ctx, uid)
+	// The index is loaded once per request by the article page and handed to the graph builder;
+	// this entry point loads its own copy for callers outside that page.
+	//
+	// 索引由文章页每个请求加载一次并交给图构建器；这个入口为页面之外的调用方加载自己的一份。
+	idx, err := s.localGraphIndex(ctx, uid)
 	if err != nil {
 		return nil, err
+	}
+	return s.localGraphFromIndex(ctx, uid, idx, share, depth, maxNodes), nil
+}
+
+func clampLocalGraphDepth(depth int) int {
+	if depth < 1 {
+		return 1
+	}
+	if depth > localGraphMaxDepth {
+		return localGraphMaxDepth
+	}
+	return depth
+}
+
+// localGraphFromIndex builds one depth's graph from an already-loaded index.
+//
+// The article page asks for depths 1, 2 and 3 in one render. Each used to call GetLocalGraph,
+// which re-read the share list and rebuilt the whole path-hash index — four identical SQL passes
+// and four hash-variant builds for one page. The index is now loaded once and handed in.
+//
+// localGraphFromIndex 从已加载的索引构建某个深度的图。
+//
+// 文章页一次渲染会索取深度 1、2、3。每一次过去都调用 GetLocalGraph，于是重读分享列表、
+// 重建整份路径哈希索引——一个页面四次相同的 SQL 与四次哈希变体构建。现在索引只加载一次并传入。
+func (s *shareService) localGraphFromIndex(ctx context.Context, uid int64, idx *localGraphIndex, share *domain.UserShare, depth, maxNodes int) *dto.BlogGraphDTO {
+	depth = clampLocalGraphDepth(depth)
+	if idx == nil || share == nil {
+		return emptyLocalGraph()
 	}
 	if _, ok := idx.published[share.ResID]; !ok {
 		// The article is readable but not in the published set. Return an empty graph rather
 		// than an error: the page itself still renders.
 		// 文章可读但不在已发布集合中。返回空图而不是错误：页面本身仍要渲染。
-		return emptyLocalGraph(), nil
+		return emptyLocalGraph()
 	}
 
 	centerNode := idx.byNoteID[share.ResID]
 	if centerNode == nil {
-		return emptyLocalGraph(), nil
+		return emptyLocalGraph()
 	}
 
 	nodes := map[int64]*localGraphNode{centerNode.NoteID: centerNode}
@@ -147,7 +178,78 @@ func (s *shareService) GetLocalGraph(ctx context.Context, slug string, depth, ma
 		frontier = next
 	}
 
-	return finishLocalGraph(nodes, edges, centerNode.NoteID, maxNodes), nil
+	return finishLocalGraph(nodes, edges, centerNode.NoteID, maxNodes)
+}
+
+// BlogArticleGraphBundle is one article page's graph and preview work, computed from a single
+// published-note index load.
+//
+// BlogArticleGraphBundle 是一个文章页的图谱与预览工作，由一次已发布笔记索引加载算出。
+type BlogArticleGraphBundle struct {
+	Graphs   map[int]*dto.BlogGraphDTO
+	Previews map[string]*dto.BlogPreviewDTO
+}
+
+// LoadBlogArticleGraphs builds every local depth and the hover-card previews from one index.
+//
+// The article page used to call GetLocalGraph three times and GetLinkPreviews once, and each of
+// those four calls read the share list and rebuilt the path-hash index. This function reads it
+// once and reuses it for all four results — the single largest saving on the article path.
+//
+// LoadBlogArticleGraphs 用一份索引构建全部局部深度与悬停卡片预览。
+//
+// 文章页过去调用 GetLocalGraph 三次、GetLinkPreviews 一次，而这四次调用各自读取分享列表、
+// 重建路径哈希索引。本函数只读一次，并把它复用于全部四个结果——这是文章路径上最大的一笔节省。
+func LoadBlogArticleGraphs(svc ShareService, ctx context.Context, uid int64, slug string, depths []int, maxNodes int, previewSlugs []string) (*BlogArticleGraphBundle, error) {
+	s, ok := svc.(*shareService)
+	if !ok || s == nil {
+		return nil, code.ErrorShareNotFound
+	}
+
+	ownerUID, sid, err := s.parseLocalShortLink(slug)
+	if err != nil {
+		return nil, err
+	}
+	if ownerUID <= 0 {
+		ownerUID = uid
+	}
+
+	share, err := s.repo.GetByID(ctx, ownerUID, sid)
+	if err != nil || share == nil {
+		return nil, code.ErrorShareNotFound
+	}
+	if !s.isShareUsable(share) || strings.TrimSpace(share.Password) != "" {
+		return nil, domain.ErrShareCancelled
+	}
+	if share.ResType != "note" {
+		return nil, code.ErrorShareNotFound
+	}
+
+	idx, err := s.loadLocalGraphIndex(ctx, ownerUID)
+	if err != nil {
+		return nil, err
+	}
+
+	out := &BlogArticleGraphBundle{
+		Graphs:   make(map[int]*dto.BlogGraphDTO, len(depths)),
+		Previews: map[string]*dto.BlogPreviewDTO{},
+	}
+	for _, depth := range depths {
+		out.Graphs[depth] = s.localGraphFromIndex(ctx, ownerUID, idx, share, depth, maxNodes)
+	}
+	if len(previewSlugs) > 0 {
+		out.Previews = s.linkPreviewsFromIndex(ctx, ownerUID, idx, previewSlugs)
+	}
+	return out, nil
+}
+
+// localGraphIndex is the single entry point the read paths use to obtain the published-note
+// index. It exists as a method so a future request-scoped cache has one place to hook into.
+//
+// localGraphIndex 是读取路径获取已发布笔记索引的唯一入口。它作为方法存在，使将来若加请求级
+// 缓存只需挂一处。
+func (s *shareService) localGraphIndex(ctx context.Context, uid int64) (*localGraphIndex, error) {
+	return s.loadLocalGraphIndex(ctx, uid)
 }
 
 // localGraphEdge pairs an edge with its identity, so the caller can de-duplicate without
@@ -284,7 +386,7 @@ func (s *shareService) loadLocalGraphIndex(ctx context.Context, uid int64) (*loc
 	}
 	ids := make([]int64, 0, len(shares))
 	for _, sh := range shares {
-		if !s.isShareUsable(sh) || sh.ResType != "note" {
+		if !s.isShareUsable(sh) || sh.ResType != "note" || strings.TrimSpace(sh.Password) != "" {
 			continue
 		}
 		if _, dup := idx.published[sh.ResID]; dup {

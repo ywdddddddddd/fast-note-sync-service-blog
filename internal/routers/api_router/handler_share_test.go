@@ -184,7 +184,9 @@ func TestShareHandler_List_Success(t *testing.T) {
 		{ID: 1, VaultName: "main", NotePath: "test.md"},
 	}
 
-	mockSvc.On("ListShares", mock.Anything, int64(1), "created_at", "desc", mock.AnythingOfType("*app.Pager")).
+	// No filters: the call must look exactly like the one every existing client makes.
+	// 不带过滤：这次调用必须与每个既有客户端所发的完全一致。
+	mockSvc.On("ListShares", mock.Anything, int64(1), "created_at", "desc", "", false, mock.AnythingOfType("*app.Pager")).
 		Return(mockData, 1, nil)
 
 	handler := newTestShareHandler(mockSvc, nil)
@@ -195,4 +197,77 @@ func TestShareHandler_List_Success(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 	assertResponseCode(t, w, code.Success.Code())
 	mockSvc.AssertExpectations(t)
+}
+
+// TestShareHandler_List_ForwardsFilters pins that the two optional query parameters reach the
+// service unchanged. A filter accepted by the route and dropped before the query would return
+// every share while looking like it worked.
+//
+// TestShareHandler_List_ForwardsFilters 钉住两个可选查询参数原样到达服务层。被路由接受却在查询前
+// 丢弃的过滤，会看起来工作正常地返回全部分享。
+func TestShareHandler_List_ForwardsFilters(t *testing.T) {
+	mockSvc := new(svcmocks.MockShareService)
+
+	mockSvc.On("ListShares", mock.Anything, int64(1), "", "", "main", true, mock.AnythingOfType("*app.Pager")).
+		Return([]*dto.ShareListItem{}, 0, nil)
+
+	handler := newTestShareHandler(mockSvc, nil)
+	c, w := newShareTestContext("GET", "/api/shares?vault=main&include_revoked=1", "", 1)
+
+	handler.List(c)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	mockSvc.AssertExpectations(t)
+}
+
+// TestShareHandler_List_BlogURLIsAbsolute pins the one field the management client needs to offer
+// "open the article": a slug becomes an absolute address, and a share without one stays empty.
+//
+// TestShareHandler_List_BlogURLIsAbsolute 钉住管理端提供「打开文章」所需的那一个字段：
+// slug 变成绝对地址，而没有 slug 的分享保持为空。
+func TestShareHandler_List_BlogURLIsAbsolute(t *testing.T) {
+	mockSvc := new(svcmocks.MockShareService)
+
+	mockData := []*dto.ShareListItem{
+		{ID: 1, BlogSlug: "1.135-abcdef0123"},
+		{ID: 2, IsPassword: true},
+	}
+	mockSvc.On("ListShares", mock.Anything, int64(1), "", "", "", false, mock.AnythingOfType("*app.Pager")).
+		Return(mockData, 2, nil)
+
+	handler := newTestShareHandler(mockSvc, nil)
+	c, w := newShareTestContext("GET", "/api/shares", "", 1)
+
+	handler.List(c)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), "/blog/1.135-abcdef0123")
+	mockSvc.AssertExpectations(t)
+}
+
+// TestParseBoolQuery pins the accepted spellings. The direction of the default matters: a typo
+// must read as "false", because wrongly widening a management view is worse than wrongly
+// narrowing it.
+//
+// TestParseBoolQuery 钉住接受的写法。默认值的方向很重要：拼错必须读作「假」，因为错误地放宽
+// 管理视图比错误地收窄更糟。
+func TestParseBoolQuery(t *testing.T) {
+	for _, in := range []string{"1", "true", "TRUE", "yes", "on", " 1 "} {
+		assert.True(t, parseBoolQuery(in), "input %q", in)
+	}
+	for _, in := range []string{"", "0", "false", "no", "off", "2", "ture", "y"} {
+		assert.False(t, parseBoolQuery(in), "input %q", in)
+	}
+}
+
+// TestIsStableBlogFileToken pins the prefix test the caching policy rests on. It is deliberately
+// not a signature check: that happens in the service, against the deployment's secret.
+//
+// TestIsStableBlogFileToken 钉住缓存策略所依赖的前缀判断。它刻意不是验签：
+// 验签在服务层对着部署的密钥完成。
+func TestIsStableBlogFileToken(t *testing.T) {
+	assert.True(t, isStableBlogFileToken("bf1.42.7.3388.sig"))
+	assert.False(t, isStableBlogFileToken(""))
+	assert.False(t, isStableBlogFileToken("bf2.42.7.3388.sig"))
+	assert.False(t, isStableBlogFileToken("AAAAALAAAAAAAAAAAQAAAABrCSdop1vbgRtM14RAaPWRq7m5Cw"))
 }
