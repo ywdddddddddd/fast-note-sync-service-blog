@@ -2,6 +2,7 @@ package routers
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -416,5 +417,87 @@ func TestBlogLinkPreviewKeepsInternalLinksInThisTab(t *testing.T) {
 	}
 	if strings.Contains(js, "window.open(") {
 		t.Error("预览脚本出现了 window.open：站内双链必须同标签跳转")
+	}
+}
+
+// TestBlogLinkPreviewSheetCarriesEveryBlockItFills is the guard for a production TypeError the
+// browser found the moment the capture-phase fix let the sheet open: buildSheet()'s innerHTML
+// omitted .lpreview-path, fill() queried it, got null, and assigned to its textContent —
+// "Cannot set properties of null" — so the bottom sheet never appeared at all.
+//
+// The real invariant is not "the string contains lpreview-path", it is "the sheet carries every
+// block the card carries". The two fragments are separate string literals, so a class added to one
+// and forgotten in the other is invisible until a phone taps a link. That is what this compares.
+//
+// TestBlogLinkPreviewSheetCarriesEveryBlockItFills 是生产里那个 TypeError 的守卫——捕获阶段修好、
+// 预览卡终于有机会弹出时，浏览器当场就撞上了它：buildSheet() 的 innerHTML 漏了 .lpreview-path，
+// fill() 查到 null 再给它赋 textContent——"Cannot set properties of null"——底部预览卡于是
+// 根本弹不出来。
+//
+// 真正的不变量不是「字符串里有 lpreview-path」，而是「卡片有的每一块，预览卡都有」。两段 HTML 是
+// 各自独立的字符串字面量，一处加了、另一处忘了，在手机上轻点一条链接之前完全看不出来。
+// 这条测试比较的就是这个。
+func TestBlogLinkPreviewSheetCarriesEveryBlockItFills(t *testing.T) {
+	js := blogLinkPreviewJS
+
+	// Collect the lpreview-* blocks each builder writes into its innerHTML.
+	//
+	// 收集两个构建函数各自写进 innerHTML 的 lpreview-* 块。
+	blocks := func(fn string) map[string]bool {
+		at := strings.Index(js, "function "+fn+"(")
+		if at < 0 {
+			t.Fatalf("预览脚本里找不到 %s()", fn)
+		}
+		seg := js[at:]
+		if i := strings.Index(seg, "\n  }\n"); i >= 0 {
+			seg = seg[:i]
+		}
+		out := map[string]bool{}
+		for _, m := range regexp.MustCompile(`class="(lpreview-[a-z-]+)"`).FindAllStringSubmatch(seg, -1) {
+			out[m[1]] = true
+		}
+		return out
+	}
+
+	card := blocks("build")
+	sheet := blocks("buildSheet")
+	if len(card) == 0 {
+		t.Fatal("桌面卡片的 HTML 里没有 lpreview-* 块，测试已失去意义")
+	}
+	for name := range card {
+		if !sheet[name] {
+			t.Errorf("底部预览卡的 HTML 缺少 %q：fill() 会写入它，查询返回 null 就抛 TypeError，卡片弹不出来", name)
+		}
+	}
+	if !sheet["lpreview-path"] {
+		t.Error("底部预览卡缺少 .lpreview-path：fill() 的 metaEl 会是 null")
+	}
+
+	// Every lookup in fill() must be guarded. The divergence above is exactly how the unguarded
+	// version shipped; these assertions keep the next fragment change from becoming a second
+	// TypeError.
+	//
+	// fill() 里每次查询都必须带守卫。上面那处分歧正是无守卫版本上线的方式；这几条断言让下一次
+	// 片段改动不会变成第二个 TypeError。
+	for _, want := range []string{
+		"if (!el) { return; }",
+		"if (secEl) { secEl.textContent = sec; secEl.hidden = !sec; }",
+		"if (titleEl) { titleEl.textContent = title; }",
+		"if (exEl) { exEl.textContent = ex; exEl.hidden = !ex; }",
+		"if (metaEl) { metaEl.textContent = ex ? '' : meta; metaEl.hidden = !!ex; }",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("fill() 缺少空值守卫：找不到 %q", want)
+		}
+	}
+
+	// A target with no island entry still gets a label: the link's own text, then 站内文章.
+	//
+	// 数据岛里没有条目的目标仍然要有标题：先是链接自身的文字，再退到「站内文章」。
+	if !strings.Contains(js, "|| '站内文章'") {
+		t.Error("标题没有兜底：数据岛没有条目时预览卡会是一片空白")
+	}
+	if !strings.Contains(js, "anchor.textContent.trim()") {
+		t.Error("标题没有回退到链接自身的文字：无条目时卡片只剩「站内文章」")
 	}
 }

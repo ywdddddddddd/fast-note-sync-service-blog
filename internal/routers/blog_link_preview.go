@@ -277,25 +277,43 @@ const blogLinkPreviewJS string = `(function(){
     document.body.appendChild(card);
   }
 
-  function fill(el, item, t) {
+  // fill writes one preview into a card or a sheet. Every lookup is guarded: the desktop card and
+  // the bottom sheet are two different HTML fragments, and a class that exists in one but not the
+  // other used to throw right here — a null .lpreview-path in the sheet killed the whole click, so
+  // the sheet never opened. A missing node must cost one line of the preview, never the
+  // interaction.
+  //
+  // The title also has a last resort: when the island has no entry for the target (an unpublished
+  // note, a link the resolver skipped), the link's own text is a better label than an empty card,
+  // and 站内文章 is better than nothing at all.
+  //
+  // fill 把一条预览写进卡片或预览卡。每次查询都带守卫：桌面卡片与底部预览卡是两段不同的 HTML，
+  // 某个 class 只存在于其中一段时，这里曾经抛错——预览卡里 .lpreview-path 为 null 直接掐掉了
+  // 整次点击，卡片根本没弹出来。缺少一个节点只该让预览少一行，绝不该让交互失败。
+  //
+  // 标题还有最后一道兜底：数据岛里没有这条链接的条目时（未发布的笔记、解析器跳过的链接），
+  // 链接自身的文字也比一张空卡片好，而「站内文章」又比什么都没有好。
+  function fill(el, item, t, anchor) {
+    if (!el) { return; }
     var sec = (item && item.section) || '';
     var secEl = el.querySelector('.lpreview-sec');
-    secEl.textContent = sec;
-    secEl.hidden = !sec;
+    if (secEl) { secEl.textContent = sec; secEl.hidden = !sec; }
 
     var title = labelFor(item, t);
-    el.querySelector('.lpreview-title').textContent = title;
+    if (!title) {
+      title = (anchor && anchor.textContent ? anchor.textContent.trim() : '') || '站内文章';
+    }
+    var titleEl = el.querySelector('.lpreview-title');
+    if (titleEl) { titleEl.textContent = title; }
 
     var ex = (item && item.excerpt) || '';
     var exEl = el.querySelector('.lpreview-ex');
-    exEl.textContent = ex;
-    exEl.hidden = !ex;
+    if (exEl) { exEl.textContent = ex; exEl.hidden = !ex; }
 
     var meta = (item && item.path) || '';
     if (!ex && item && item.vault) { meta = item.vault + (meta ? ' · ' + meta : ''); }
     var metaEl = el.querySelector('.lpreview-path');
-    metaEl.textContent = ex ? '' : meta;
-    metaEl.hidden = !!ex;
+    if (metaEl) { metaEl.textContent = ex ? '' : meta; metaEl.hidden = !!ex; }
   }
 
   function position(anchor) {
@@ -330,7 +348,7 @@ const blogLinkPreviewJS string = `(function(){
     if (showTimer) { clearTimeout(showTimer); }
     if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
 
-    fill(card, item, t);
+    fill(card, item, t, anchor);
     current = anchor;
     // A short delay keeps a card from flashing as the pointer crosses a paragraph of links.
     // 短暂延迟避免指针扫过一整段链接时卡片不断闪出。
@@ -403,10 +421,17 @@ const blogLinkPreviewJS string = `(function(){
     sheet.setAttribute('role', 'dialog');
     sheet.setAttribute('aria-modal', 'true');
     sheet.hidden = true;
+    // The sheet carries the same four blocks as the desktop card. .lpreview-path is not optional:
+    // fill() writes the target's vault/path there, and when this fragment omitted it the lookup
+    // returned null and the assignment threw, so the sheet never opened at all.
+    //
+    // 预览卡与桌面卡片承载同样的四块内容。.lpreview-path 不是可选项：fill() 把目标的库/路径写进
+    // 那里，而这段 HTML 漏掉它时查询返回 null、赋值抛错，预览卡于是根本弹不出来。
     sheet.innerHTML =
       '<div class="lpreview-sec"></div>' +
       '<div class="lpreview-title"></div>' +
       '<div class="lpreview-ex"></div>' +
+      '<div class="lpreview-path"></div>' +
       '<div class="lpsheet-acts">' +
         '<a class="lpsheet-btn lpsheet-go" href="#"></a>' +
         '<button type="button" class="lpsheet-btn lpsheet-close">关闭</button>' +
@@ -433,7 +458,7 @@ const blogLinkPreviewJS string = `(function(){
   function openSheet(a, item, t) {
     buildSheet();
     sheetAnchor = a;
-    fill(sheet, item, t);
+    fill(sheet, item, t, a);
     var go = sheet.querySelector('.lpsheet-go');
     go.textContent = t && t.decoded ? '前往该小节 →' : '前往这篇文章 →';
     go.setAttribute('href', a.getAttribute('href') || '#');
