@@ -28,6 +28,13 @@ type Services struct {
 	SyncLogService     service.SyncLogService
 	OIDCService        service.OIDCService
 	FriendApplyService service.FriendApplyService
+	// QuizV2Service is the practice engine. It is a concrete type rather than an interface
+	// because the routers call a wide, flat surface on it and a mock of 25 methods would be
+	// noise; the service itself is constructed once and holds no per-request state.
+	//
+	// QuizV2Service 是刷题引擎。它是具体类型而不是接口：路由在它上面调用一大片扁平方法，
+	// 为 25 个方法写 mock 只会是噪音；服务本身只构造一次，也不持有按请求的状态。
+	QuizV2Service *service.QuizV2Service
 }
 
 // shortLinkSigKey returns the key that signs built-in short link slugs: short-link.sig-key when
@@ -128,6 +135,16 @@ func initServices(cfg *AppConfig, infra *Infra, repos *Repositories, logger *zap
 	s.FriendApplyService = service.NewFriendApplyService(repos.FriendApplyRepo, logger, &cfg.Blog)
 	s.NoteLinkService = service.NewNoteLinkService(repos.NoteLinkRepo, repos.NoteRepo, s.VaultService)
 	s.CloudflareService = service.NewCloudflareService(logger)
+
+	// The quiz engine signs its session cookie with the share token key, the same secret the
+	// blog already trusts. It is constructed last because nothing else depends on it, and it
+	// opens its own two SQLite files rather than going through Dao: the bank is read-only and
+	// the user database has a single writer, neither of which fits the tenant-routing pool.
+	//
+	// 刷题引擎用 share token key 给会话 Cookie 签名——博客本来就信任这个密钥。
+	// 它最后构造，因为没有别的东西依赖它；它自己打开两个 SQLite 文件而不走 Dao：
+	// 题库只读、用户库单写者，两者都不适合租户路由连接池。
+	s.QuizV2Service = service.NewQuizV2Service(&cfg.Blog, cfg.Security.ShareTokenKey, logger)
 
 	return s
 }

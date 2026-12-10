@@ -28,13 +28,24 @@ func registerBlogShelfRoutes(blog *gin.RouterGroup, appContainer *app.App) {
 		c.Data(http.StatusOK, "application/javascript; charset=utf-8", []byte(blogReaderJS))
 	})
 
-	blog.GET("/blog/shelf", func(c *gin.Context) {
+	shelfHandler := func(c *gin.Context) {
 		cfg, ok := blogEnabled(c, appContainer)
 		if !ok {
 			return
 		}
+		// The shelf is behind the same passphrase as the workbench, and the check comes before
+		// any book is read: an unauthenticated visitor must not be able to tell an empty shelf
+		// from a full one, and a 404 for a missing book would be exactly that oracle.
+		//
+		// 书架与工作台共用同一个口令，而检查发生在读任何书之前：未认证的访客不该能分辨空书架与满书架，
+		// 而「书不存在」的 404 正是那个预言机。
+		gated := studyGateActive(appContainer)
+		if studyGateBlocks(c, appContainer) {
+			renderStudyGatePage(c, appContainer, "/blog/shelf", "资料")
+			return
+		}
 		siteTitle := blogSiteTitle(cfg.Title)
-	icp, mps, mpCode := blogFiling(cfg)
+		icp, mps, mpCode := blogFiling(cfg)
 		base := strings.TrimRight(blogBaseURL(c, appContainer), "/")
 
 		books := shelfBooks()
@@ -92,7 +103,7 @@ func registerBlogShelfRoutes(blog *gin.RouterGroup, appContainer *app.App) {
 			ICP:         icp,
 			MPS:         mps,
 			MPSCode:     mpCode,
-			Indexable:   blogIndexable(cfg.Indexable),
+			Indexable:   blogIndexable(cfg.Indexable) && !gated,
 			CSS:         template.CSS(blogCSSServed()),
 			Cards:       cards,
 			Collections: cols,
@@ -105,19 +116,46 @@ func registerBlogShelfRoutes(blog *gin.RouterGroup, appContainer *app.App) {
 			blogFail(c, appContainer, err.Error())
 			return
 		}
-		writeBlogHTML(c, buf.Bytes())
-	})
+		if gated {
+			writeBlogHTMLPrivate(c, buf.Bytes())
+		} else {
+			writeBlogHTML(c, buf.Bytes())
+		}
+	}
+	// HEAD is registered explicitly: gin does not answer a HEAD request from a GET route, and a
+	// link checker asks the same address with the other method.
+	//
+	// HEAD 显式注册：gin 不会用 GET 路由回答 HEAD 请求，而链接检查器会用另一种方法问同一个地址。
+	blog.GET("/blog/shelf", shelfHandler)
+	blog.HEAD("/blog/shelf", shelfHandler)
 
-	blog.GET("/blog/shelf/:id", func(c *gin.Context) {
+	bookHandler := func(c *gin.Context) {
 		cfg, ok := blogEnabled(c, appContainer)
 		if !ok {
 			return
 		}
+		gated := studyGateActive(appContainer)
+		// Validate the id before it can become a redirect target, then gate. The unlock page's
+		// next value is "/blog/shelf/<id>", and an id that could never name a book must not be
+		// handed back to the reader as a destination.
+		//
+		// 在 id 成为跳转目标之前先校验它，然后再过门禁。解锁页的 next 是 "/blog/shelf/<id>"，
+		// 一个不可能指向任何书的 id 不该作为目的地回给读者。
+		id := c.Param("id")
+		if !shelfIDPattern.MatchString(id) {
+			blogErrorPage(c, appContainer, http.StatusNotFound, "无法访问",
+				"没有这份文档", "书架上找不到这本书。",
+				[]string{"回到 /blog/shelf 看看架上有什么。"})
+			return
+		}
+		if studyGateBlocks(c, appContainer) {
+			renderStudyGatePage(c, appContainer, "/blog/shelf/"+id, "资料")
+			return
+		}
 		siteTitle := blogSiteTitle(cfg.Title)
-	icp, mps, mpCode := blogFiling(cfg)
+		icp, mps, mpCode := blogFiling(cfg)
 		base := strings.TrimRight(blogBaseURL(c, appContainer), "/")
 
-		id := c.Param("id")
 		book, found := shelfBookByID(id)
 		if !found {
 			blogErrorPage(c, appContainer, http.StatusNotFound, "无法访问",
@@ -149,7 +187,7 @@ func registerBlogShelfRoutes(blog *gin.RouterGroup, appContainer *app.App) {
 			ICP:         icp,
 			MPS:         mps,
 			MPSCode:     mpCode,
-			Indexable:   blogIndexable(cfg.Indexable),
+			Indexable:   blogIndexable(cfg.Indexable) && !gated,
 			CSS:         template.CSS(blogCSSServed()),
 			ID:          book.ID,
 			BookTitle:   book.Title,
@@ -166,12 +204,30 @@ func registerBlogShelfRoutes(blog *gin.RouterGroup, appContainer *app.App) {
 			blogFail(c, appContainer, err.Error())
 			return
 		}
-		writeBlogHTML(c, buf.Bytes())
-	})
+		if gated {
+			writeBlogHTMLPrivate(c, buf.Bytes())
+		} else {
+			writeBlogHTML(c, buf.Bytes())
+		}
+	}
+	blog.GET("/blog/shelf/:id", bookHandler)
+	blog.HEAD("/blog/shelf/:id", bookHandler)
 
 	blog.GET("/blog/shelfimg/:id/:n", func(c *gin.Context) {
 		if !blogOn(appContainer) {
 			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+		// A page image is the book's content, so it is behind the same door. 401 rather than the
+		// unlock page: an <img> handed a page of markup shows as a broken image, and the reader
+		// has no way to act on it from there.
+		//
+		// 页图就是书的内容，因此它也在同一扇门后面。这里回 401 而不是解锁页：
+		// 一个 <img> 收到一页标记只会显示为裂图，读者在那里无从处理。
+		gated := studyGateActive(appContainer)
+		if studyGateBlocks(c, appContainer) {
+			c.Header("Cache-Control", "private, no-store")
+			c.AbortWithStatus(http.StatusUnauthorized)
 			return
 		}
 		book, found := shelfBookByID(c.Param("id"))
@@ -205,7 +261,7 @@ func registerBlogShelfRoutes(blog *gin.RouterGroup, appContainer *app.App) {
 				c.AbortWithStatus(http.StatusNotFound)
 				return
 			}
-			serveShelfImage(c, p)
+			serveShelfImage(c, p, gated)
 			return
 		}
 
@@ -220,12 +276,20 @@ func registerBlogShelfRoutes(blog *gin.RouterGroup, appContainer *app.App) {
 			c.AbortWithStatus(http.StatusServiceUnavailable)
 			return
 		}
-		serveShelfImage(c, path)
+		serveShelfImage(c, path, gated)
 	})
 
 	blog.GET("/blog/shelfcover/:id", func(c *gin.Context) {
 		if !blogOn(appContainer) {
 			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+		// The cover is drawn from the book itself, so it leaks the same thing a page does.
+		// 封面取自书本身，因此它与页图泄露的是同一件事。
+		gated := studyGateActive(appContainer)
+		if studyGateBlocks(c, appContainer) {
+			c.Header("Cache-Control", "private, no-store")
+			c.AbortWithStatus(http.StatusUnauthorized)
 			return
 		}
 		book, found := shelfBookByID(c.Param("id"))
@@ -241,14 +305,14 @@ func registerBlogShelfRoutes(blog *gin.RouterGroup, appContainer *app.App) {
 		if book.Cover != "" {
 			if p := filepath.Join(shelfRoot, "covers", book.Cover); shelfCoverNameOK(book.Cover) {
 				if st, err := os.Stat(p); err == nil && st.Size() > 0 {
-					serveShelfImage(c, p)
+					serveShelfImage(c, p, gated)
 					return
 				}
 			}
 		}
 		if shelfIsPages(book) {
 			if p := shelfPageFile(book, 1); p != "" {
-				serveShelfImage(c, p)
+				serveShelfImage(c, p, gated)
 				return
 			}
 			c.AbortWithStatus(http.StatusNotFound)
@@ -259,7 +323,7 @@ func registerBlogShelfRoutes(blog *gin.RouterGroup, appContainer *app.App) {
 			c.AbortWithStatus(http.StatusNotFound)
 			return
 		}
-		serveShelfImage(c, path)
+		serveShelfImage(c, path, gated)
 	})
 }
 
@@ -267,10 +331,21 @@ func registerBlogShelfRoutes(blog *gin.RouterGroup, appContainer *app.App) {
 // a rendered page is immutable for its URL and the response can be cached for a month without any
 // revalidation machinery.
 //
+// The one exception is a gated deployment. There the page belongs to one unlocked reader, so the
+// response is private and its lifetime is a day rather than a month: a shared cache must never
+// hold it, and a private one that does should not hold it for a year.
+//
 // serveShelfImage 交付一张可缓存的 JPEG。缓存文件名带着源 PDF 的时间戳，
 // 所以对给定的 URL 来说页图是不变的，响应可以缓存一个月而不需要任何校验机制。
-func serveShelfImage(c *gin.Context, path string) {
-	c.Header("Cache-Control", "public, max-age=2592000")
+//
+// 唯一的例外是启用了门禁的部署。那里页图属于某一位已解锁的读者，因此响应是私有的，
+// 寿命是一天而不是一个月：共享缓存绝不能持有它，而私有的那一层即使持有也不该持有一年。
+func serveShelfImage(c *gin.Context, path string, private bool) {
+	if private {
+		c.Header("Cache-Control", "private, max-age=86400")
+	} else {
+		c.Header("Cache-Control", "public, max-age=2592000")
+	}
 	c.Header("X-Content-Type-Options", "nosniff")
 	// image/avif is not in Go's built-in mime table on some toolchains; set it explicitly rather
 	// than relying on the browser to sniff.
@@ -309,6 +384,23 @@ func blogOn(appContainer *app.App) bool {
 func writeBlogHTML(c *gin.Context, body []byte) {
 	c.Header("Content-Type", "text/html; charset=utf-8")
 	c.Header("Cache-Control", "public, max-age=60, s-maxage=120")
+	c.Status(http.StatusOK)
+	_, _ = c.Writer.Write(body)
+}
+
+// writeBlogHTMLPrivate is the same response shape for a page behind the study gate.
+//
+// It is a second function rather than a flag on the first because writeBlogHTML is shared with
+// pages that have no gate at all: a boolean threaded through it would be a parameter every other
+// caller has to pass and none of them can get wrong.
+//
+// writeBlogHTMLPrivate 是学习门禁之后页面所用的同一响应形态。
+//
+// 它是第二个函数而不是第一个函数上的一个开关，因为 writeBlogHTML 与完全没有门禁的页面共用：
+// 给它加一个布尔参数，意味着每个其它调用方都得传一个自己不可能传错的值。
+func writeBlogHTMLPrivate(c *gin.Context, body []byte) {
+	c.Header("Content-Type", "text/html; charset=utf-8")
+	studyPrivateHeaders(c)
 	c.Status(http.StatusOK)
 	_, _ = c.Writer.Write(body)
 }

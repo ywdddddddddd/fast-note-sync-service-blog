@@ -134,6 +134,16 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 		c.JSON(http.StatusOK, gin.H{"ok": true, "visits": service.QueueBlogVisit(slug, ident.identity(c))})
 	})
 
+	// The exercise workbench's JSON API. Registered on the engine rather than on the blog group
+	// for the same reason as the beacon above: a workbench sends one request per answered
+	// question, and letting those into the visit log would bury the site's real page views and
+	// push the actual popular paths out of the report.
+	//
+	// 刷题工作台的 JSON 接口。与上面的信标同理注册在 engine 而不是博客分组上：
+	// 工作台每答一题就发一次请求，让它们进入访问日志会把站点真实的页面浏览埋掉，
+	// 并把真正的热门路径挤出报告。
+	registerBlogQuizV2APIRoutes(r, appContainer)
+
 	// The default share card, generated once at startup. Registered before "/blog/:slug" so the
 	// literal segment wins.
 	//
@@ -208,11 +218,14 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 	// lottie.js 是一个文件，不是一篇笔记。
 	blog.GET("/blog/lottie.js", serveLottiePlayer)
 
-	// Chapter-end exercise. Registered before the "/blog/:slug" catch-all for the same
-	// reason as lottie.js: these are endpoints, not notes.
+	// The exercise workbench: /blog/quiz, /blog/quiz/wrong-book and /blog/quiz.js. All three are
+	// literal segments, so they must be registered before "/blog/:slug" — otherwise "quiz" would
+	// be read as a note whose slug happens to be "quiz".
 	//
-	// 章末练习。与 lottie.js 同理注册在 "/blog/:slug" 之前：这些是接口，不是笔记。
-	registerBlogQuizRoutes(blog, shareSvc)
+	// 刷题工作台：/blog/quiz、/blog/quiz/wrong-book 与 /blog/quiz.js。三者都是字面段，
+	// 因此必须注册在 "/blog/:slug" 之前——否则 "quiz" 会被当成一篇 slug 恰好叫 quiz 的笔记。
+	registerBlogQuizV2PageRoutes(blog, appContainer)
+
 	// Site search (Worker 2A). Its page (/blog/search), its JSON endpoint and its script all live
 	// under literal segments, so they must be registered before the "/blog/:slug" catch-all —
 	// otherwise "search" would be read as a note whose slug happens to be "search".
@@ -220,12 +233,6 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 	// 站内搜索（Worker 2A）。它的页面（/blog/search）、JSON 端点与脚本全在字面段下，
 	// 因此必须注册在 "/blog/:slug" 通配之前——否则 "search" 会被当成一篇 slug 恰好叫 search 的笔记。
 	registerBlogSearchRoutes(blog, appContainer)
-	// Wrong-answer book (Worker 2B). Same literal-segment reason: /blog/quiz/wrong-book is a page
-	// rather than a note, and its handler owns the /blog/graph entry the top bar links to.
-	//
-	// 错题本（Worker 2B）。同样是字面段的理由：/blog/quiz/wrong-book 是一个页面而不是笔记，
-	// 而它的处理器拥有顶栏链接到的 /blog/graph 入口。
-	registerBlogWrongBookRoutes(blog, appContainer)
 	// Reading audio. Registered before "/blog/:slug" for the same literal-segment reason as
 	// the feed: /blog/audio.js and /blog/audio/<file> are endpoints, not notes.
 	//
@@ -809,9 +816,6 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 			AskEnabled:  blogAskEnabled(appContainer),
 			Prev:        prevPost,
 			Next:        nextPost,
-			Quiz:        shareSvc.BlogQuizPreview(post),
-			QuizJS:      template.JS(blogQuizJS()),
-			QuizCSS:     template.CSS(blogQuizCSS),
 			ShareData:   template.JS(blogShareData(post, postDesc, siteTitle, siteAvatar)),
 			ShareJS:     template.JS(blogShareJS()),
 

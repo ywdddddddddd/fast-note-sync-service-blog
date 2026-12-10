@@ -96,6 +96,18 @@ func NewApp(cfg *AppConfig, logger *zap.Logger, db *gorm.DB, efs embed.FS) (*App
 // Close releases resources held by application container
 // Close 释放应用容器持有的资源
 func (a *App) Close() error {
+	// The quiz engine owns two SQLite handles outside Dao, so nothing else will close them.
+	// It goes first: its handles are independent of the main database and closing them cannot
+	// affect anything below.
+	//
+	// 刷题引擎持有两个 Dao 之外的 SQLite 句柄，没有别的东西会关闭它们。它先关：
+	// 它的句柄与主库无关，关闭它们不会影响下面任何一步。
+	if a.Services != nil && a.Services.QuizV2Service != nil {
+		if err := a.Services.QuizV2Service.Close(); err != nil {
+			a.logger.Warn("failed to close quiz v2 databases", zap.Error(err))
+		}
+	}
+
 	if a.Dao != nil && a.Dao.BleveMgr != nil {
 		if err := a.Dao.BleveMgr.CloseAll(); err != nil {
 			a.logger.Error("failed to close all Bleve indexes", zap.Error(err))
@@ -331,6 +343,19 @@ func (a *App) PipelineWindows() (up int, down int) {
 // GetTokenService 获取 Token 服务
 func (a *App) GetTokenService() any {
 	return a.TokenService
+}
+
+// QuizV2Service returns the practice engine. It is an accessor rather than a bare field
+// because the routers receive the container, not the wiring struct; the method deliberately
+// shadows the promoted field of the same name so both spellings reach the same instance.
+//
+// QuizV2Service 返回刷题引擎。它是访问器而不是裸字段，因为路由拿到的是容器而不是接线结构体；
+// 这个方法刻意遮蔽了同名的提升字段，使两种写法都指向同一个实例。
+func (a *App) QuizV2Service() *service.QuizV2Service {
+	if a.Services == nil {
+		return nil
+	}
+	return a.Services.QuizV2Service
 }
 
 // IsPullFromGitHub returns whether current source is GitHub
@@ -647,8 +672,6 @@ func (a *App) Shutdown(ctx context.Context) error {
 			a.logger.Warn("Share service shutdown error", zap.Error(err))
 		}
 	}
-
-
 
 	// 0.2 Shutdown CloudflareService
 	if a.CloudflareService != nil {

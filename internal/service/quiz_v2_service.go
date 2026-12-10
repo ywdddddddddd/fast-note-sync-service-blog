@@ -1,0 +1,3567 @@
+package service
+
+// Quiz v2: a two-database practice engine.
+//
+//   quiz-bank.sqlite3  — the frozen, read-only question bank built offline by
+//                        scripts/build_quiz_bank.py. Never written here.
+//   quiz-user.sqlite3  — everything a reader produces: answers, memory cards, plans, exam
+//                        history. One row per profile, so two passphrases never see each
+//                        other's progress.
+//
+// The two files are deliberately not joined in SQL: they are separate connections, and the
+// user database is the only one that can be written. Cross-database work therefore happens in
+// Go, over qid sets small enough (the bank is ~13k rows) that it stays a few milliseconds.
+//
+// 刷题 v2：双数据库练习引擎。
+//
+//   quiz-bank.sqlite3  —— 由 scripts/build_quiz_bank.py 离线构建的冻结只读题库，这里从不写入。
+//   quiz-user.sqlite3  —— 读者产生的一切：作答、记忆卡片、计划、模考历史。按 profile 一行一档，
+//                          两个口令因此永远看不到彼此的进度。
+//
+// 两个文件刻意不在 SQL 里 join：它们是各自独立的连接，而只有用户库可写。跨库的工作因此在 Go
+// 里完成，涉及的 qid 集合足够小（题库约一万三千行），耗时仍是几毫秒。
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	gosqlite "github.com/glebarez/sqlite"
+	"github.com/google/uuid"
+	"github.com/haierkeys/fast-note-sync-service/internal/config"
+	"github.com/haierkeys/fast-note-sync-service/internal/dto"
+	"go.uber.org/zap"
+)
+
+// Question status values, frozen by the user-database schema.
+//
+// 题目状态值，由用户库表结构冻结。
+const (
+	QuizStatusUndone   = 0 // 未做
+	QuizStatusMastered = 1 // 已掌握 / 做对
+	QuizStatusFuzzy    = 2 // 模糊 / Hard
+	QuizStatusWrong    = 3 // 错题 / 不会
+)
+
+// Question modes, frozen by the bank's q_mode column and mirrored by the workbench UI. The four
+// values are the whole contract between the bank, the judge and the browser: 1 single choice,
+// 2 multiple choice, 3 true/false, 4 subjective. Whether a question is objective is decided from
+// q_mode, not from its type string, so a future bank cannot make the judge treat a case-analysis
+// question as a single choice — and a multiple-choice question can never be mistaken for a
+// subjective one, nor the other way round.
+//
+// 题目模式，由题库的 q_mode 列与工作台界面共同冻结。四个值就是题库、判分器与浏览器之间的全部
+// 契约：1 单选、2 多选、3 判断、4 主观。一道题是否客观题由 q_mode 决定，而不是由题型字符串决定，
+// 因此将来的题库无法让判分器把病例分析题当成单选——多选题也绝不会被误判为主观题，反之亦然。
+const (
+	QuizQModeSingle     = 1 // 单选：A1 / A2 / A3-A4 / B型 / 单选
+	QuizQModeMulti      = 2 // 多选：多选题 / X型题
+	QuizQModeJudge      = 3 // 判断：对 / 错
+	QuizQModeSubjective = 4 // 主观：名词解释 / 简答 / 填空 / 论述 / 病例分析 / 病史采集
+)
+
+// Session cookie lifetime. 180 days: long enough that a reader is not asked for the passphrase
+// every term, short enough that a leaked cookie eventually dies on its own.
+//
+// 会话 Cookie 有效期。180 天：读者不必每学期重新输入口令，而泄露的 Cookie 终会自行失效。
+const qv2SessionTTLSeconds int64 = 180 * 86400
+
+const (
+	qv2DayLayout      = "2006-01-02"
+	qv2CandidateLimit = 50000
+	qv2DefaultLimit   = 20
+	qv2MaxLimit       = 200
+	qv2ChunkSize      = 400
+)
+
+// QuizV2Service is the practice engine. It is safe for concurrent use: the user database is
+// limited to one connection (SQLite allows a single writer anyway), and the bank connection is
+// guarded by bankMu because it is opened lazily and may be reopened when a deployment drops a
+// new bank file in place.
+//
+// QuizV2Service 是练习引擎。它可并发使用：用户库限制为单连接（SQLite 本就只允许一个写者），
+// 题库连接由 bankMu 保护，因为它是懒加载的，且部署替换题库文件后可能重新打开。
+type QuizV2Service struct {
+	cfg        *config.BlogConfig
+	signSecret string
+	logger     *zap.Logger
+
+	bankMu  sync.Mutex
+	bankDB  *sql.DB
+	qidBank map[string]string // qid -> bank_key, built once per bank connection
+
+	userMu  sync.Mutex
+	userDB  *sql.DB
+	userErr error
+}
+
+// NewQuizV2Service builds the engine. The user database is opened (and created) eagerly so a
+// misconfigured path is reported at startup rather than on the first answer; the bank is opened
+// lazily so a deployment can start the service first and copy the bank file in afterwards.
+//
+// NewQuizV2Service 构建引擎。用户库在构造时就打开（并创建），使配置错误的路径在启动时而非
+// 第一次作答时暴露；题库懒加载，使部署可以先启服务、后传题库文件。
+func NewQuizV2Service(cfg *config.BlogConfig, signSecret string, logger *zap.Logger) *QuizV2Service {
+	if cfg == nil {
+		cfg = &config.BlogConfig{}
+	}
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	s := &QuizV2Service{cfg: cfg, signSecret: signSecret, logger: logger}
+	db, err := s.openUserDB()
+	if err != nil {
+		s.userErr = err
+		logger.Warn("quiz v2: user database unavailable",
+			zap.String("path", cfg.QuizUserDBFile()), zap.Error(err))
+		return s
+	}
+	s.userDB = db
+	return s
+}
+
+// Close releases both database handles. It is safe to call twice: App.Close and Shutdown both
+// reach it, and the second call must not panic on an already-closed handle.
+//
+// Close 释放两个数据库句柄。可以重复调用：App.Close 与 Shutdown 都会走到这里，
+// 第二次调用不能因为句柄已关闭而 panic。
+func (s *QuizV2Service) Close() error {
+	var firstErr error
+	s.bankMu.Lock()
+	if s.bankDB != nil {
+		if err := s.bankDB.Close(); err != nil {
+			firstErr = err
+		}
+		s.bankDB = nil
+		s.qidBank = nil
+	}
+	s.bankMu.Unlock()
+
+	s.userMu.Lock()
+	if s.userDB != nil {
+		if err := s.userDB.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		s.userDB = nil
+	}
+	s.userMu.Unlock()
+	return firstErr
+}
+
+// ── User database ──────────────────────────────────────────────────────────────────────────
+
+// qv2UserSchema is the complete user-database schema. Every statement is idempotent, so
+// opening an existing file is a no-op and adding a table later needs no migration step.
+//
+// qv2UserSchema 是完整的用户库表结构。每条语句都幂等，因此打开既有文件是空操作，
+// 以后新增表也不需要迁移步骤。
+var qv2UserSchema = []string{
+	`CREATE TABLE IF NOT EXISTS quiz_user_state (
+		profile_id     TEXT    NOT NULL,
+		qid            TEXT    NOT NULL,
+		status         INTEGER NOT NULL DEFAULT 0,
+		last_choice    TEXT    NOT NULL DEFAULT '',
+		last_correct   INTEGER NOT NULL DEFAULT 0,
+		attempt_count  INTEGER NOT NULL DEFAULT 0,
+		wrong_count    INTEGER NOT NULL DEFAULT 0,
+		streak_correct INTEGER NOT NULL DEFAULT 0,
+		is_wrong_book  INTEGER NOT NULL DEFAULT 0,
+		is_favorite    INTEGER NOT NULL DEFAULT 0,
+		note_text      TEXT    NOT NULL DEFAULT '',
+		updated_at     INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (profile_id, qid)
+	)`,
+	`CREATE TABLE IF NOT EXISTS quiz_srs_cards (
+		profile_id     TEXT    NOT NULL,
+		qid            TEXT    NOT NULL,
+		state          INTEGER NOT NULL DEFAULT 0,
+		stability      REAL    NOT NULL DEFAULT 0,
+		difficulty     REAL    NOT NULL DEFAULT 0,
+		reps           INTEGER NOT NULL DEFAULT 0,
+		lapses         INTEGER NOT NULL DEFAULT 0,
+		due_at         INTEGER NOT NULL DEFAULT 0,
+		last_review_at INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (profile_id, qid)
+	)`,
+	`CREATE TABLE IF NOT EXISTS quiz_plans (
+		plan_id         TEXT    PRIMARY KEY,
+		profile_id      TEXT    NOT NULL,
+		name            TEXT    NOT NULL DEFAULT '',
+		scope_json      TEXT    NOT NULL DEFAULT '{}',
+		q_modes_json    TEXT    NOT NULL DEFAULT '[]',
+		type_strs_json  TEXT    NOT NULL DEFAULT '[]',
+		daily_new       INTEGER NOT NULL DEFAULT 0,
+		daily_review    INTEGER NOT NULL DEFAULT 0,
+		is_active       INTEGER NOT NULL DEFAULT 0,
+		created_at      INTEGER NOT NULL DEFAULT 0,
+		updated_at      INTEGER NOT NULL DEFAULT 0
+	)`,
+	`CREATE TABLE IF NOT EXISTS quiz_plan_daily_logs (
+		profile_id   TEXT    NOT NULL,
+		plan_id      TEXT    NOT NULL,
+		day_ymd      TEXT    NOT NULL,
+		new_done     INTEGER NOT NULL DEFAULT 0,
+		review_done  INTEGER NOT NULL DEFAULT 0,
+		correct_done INTEGER NOT NULL DEFAULT 0,
+		wrong_done   INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (profile_id, plan_id, day_ymd)
+	)`,
+	`CREATE TABLE IF NOT EXISTS quiz_checkpoints (
+		profile_id TEXT    NOT NULL,
+		scope_key  TEXT    NOT NULL,
+		last_qid   TEXT    NOT NULL DEFAULT '',
+		last_index INTEGER NOT NULL DEFAULT 0,
+		updated_at INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (profile_id, scope_key)
+	)`,
+	`CREATE TABLE IF NOT EXISTS quiz_exam_sessions (
+		session_id     TEXT    PRIMARY KEY,
+		profile_id     TEXT    NOT NULL,
+		title          TEXT    NOT NULL DEFAULT '',
+		mode           TEXT    NOT NULL DEFAULT '',
+		total_count    INTEGER NOT NULL DEFAULT 0,
+		correct_count  INTEGER NOT NULL DEFAULT 0,
+		answered_count INTEGER NOT NULL DEFAULT 0,
+		duration_sec   INTEGER NOT NULL DEFAULT 0,
+		payload_json   TEXT    NOT NULL DEFAULT '',
+		created_at     INTEGER NOT NULL DEFAULT 0
+	)`,
+	`CREATE TABLE IF NOT EXISTS quiz_user_prefs (
+		profile_id TEXT PRIMARY KEY,
+		prefs_json TEXT    NOT NULL DEFAULT '{}',
+		updated_at INTEGER NOT NULL DEFAULT 0
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_quiz_user_state_wrong ON quiz_user_state (profile_id, is_wrong_book, updated_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_quiz_user_state_fav ON quiz_user_state (profile_id, is_favorite, updated_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_quiz_user_state_status ON quiz_user_state (profile_id, status)`,
+	`CREATE INDEX IF NOT EXISTS idx_quiz_srs_due ON quiz_srs_cards (profile_id, due_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_quiz_plans_active ON quiz_plans (profile_id, is_active)`,
+	`CREATE INDEX IF NOT EXISTS idx_quiz_plan_logs_day ON quiz_plan_daily_logs (profile_id, day_ymd)`,
+	`CREATE INDEX IF NOT EXISTS idx_quiz_exam_created ON quiz_exam_sessions (profile_id, created_at)`,
+}
+
+// qv2DSN builds a file: URI with pragmas. The path is made absolute because the service may be
+// started from any working directory, and a relative SQLite path would then point somewhere
+// different than the operator expects.
+//
+// qv2DSN 构造带 pragma 的 file: URI。路径被转成绝对路径，因为服务可能从任意工作目录启动，
+// 相对路径的 SQLite 文件会指向与运维预期不同的位置。
+func qv2DSN(path string, pragmas ...string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	slash := "/" + strings.TrimPrefix(filepath.ToSlash(abs), "/")
+	var b strings.Builder
+	b.WriteString("file://")
+	b.WriteString(slash)
+	sep := "?"
+	for _, p := range pragmas {
+		b.WriteString(sep)
+		sep = "&"
+		b.WriteString("_pragma=")
+		b.WriteString(url.QueryEscape(p))
+	}
+	return b.String()
+}
+
+// openUserDB creates the parent directory, opens the file and installs the schema. WAL plus a
+// single connection is the combination that keeps SQLite from returning SQLITE_BUSY under a
+// burst of answers: one writer, no lock contention, and readers never block a write.
+//
+// openUserDB 创建父目录、打开文件并安装表结构。WAL 加单连接是让 SQLite 在一串作答请求下
+// 不返回 SQLITE_BUSY 的组合：只有一个写者、没有锁竞争，读也不会阻塞写。
+func (s *QuizV2Service) openUserDB() (*sql.DB, error) {
+	path := s.cfg.QuizUserDBFile()
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("quiz v2: create user db directory: %w", err)
+		}
+	}
+	db, err := sql.Open(gosqlite.DriverName, qv2DSN(path,
+		"journal_mode(WAL)", "busy_timeout(5000)", "synchronous(NORMAL)", "foreign_keys(1)"))
+	if err != nil {
+		return nil, fmt.Errorf("quiz v2: open user db: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("quiz v2: ping user db: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	for _, stmt := range qv2UserSchema {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("quiz v2: install user schema: %w", err)
+		}
+	}
+	return db, nil
+}
+
+// user returns the user database handle.
+//
+// user 返回用户库句柄。
+func (s *QuizV2Service) user() (*sql.DB, error) {
+	s.userMu.Lock()
+	defer s.userMu.Unlock()
+	if s.userDB != nil {
+		return s.userDB, nil
+	}
+	if s.userErr != nil {
+		return nil, s.userErr
+	}
+	return nil, errors.New("quiz v2: user database is not initialized")
+}
+
+// ── Question bank ──────────────────────────────────────────────────────────────────────────
+
+// bank returns the read-only bank handle, opening it on first use. A missing file is not an
+// error condition the caller must handle differently from a closed bank: both mean
+// Available() == false, and both are retried on the next call so dropping the file in place
+// starts working without a restart.
+//
+// bank 返回只读题库句柄，首次使用时打开。文件缺失与题库关闭对调用者是同一种情况：
+// 都意味着 Available() == false，且都会在下一次调用时重试，因此把文件放进去无需重启即可生效。
+func (s *QuizV2Service) bank() (*sql.DB, error) {
+	s.bankMu.Lock()
+	defer s.bankMu.Unlock()
+	return s.bankLocked()
+}
+
+func (s *QuizV2Service) bankLocked() (*sql.DB, error) {
+	if s.bankDB != nil {
+		return s.bankDB, nil
+	}
+	path := s.cfg.QuizBankFile()
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("quiz v2: bank file unavailable: %w", err)
+	}
+	if st.IsDir() {
+		return nil, fmt.Errorf("quiz v2: bank path is a directory: %s", path)
+	}
+	db, err := sql.Open(gosqlite.DriverName, qv2DSN(path, "query_only(1)", "busy_timeout(5000)"))
+	if err != nil {
+		return nil, fmt.Errorf("quiz v2: open bank: %w", err)
+	}
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(2)
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("quiz v2: ping bank: %w", err)
+	}
+	s.bankDB = db
+	s.qidBank = nil
+	return db, nil
+}
+
+// Available reports whether a readable bank is present. It does not touch the user database:
+// a reader with no bank still gets a page that says "题库未就绪" rather than an error.
+//
+// Available 报告是否存在可读的题库。它不碰用户库：没有题库时读者看到的仍是一句
+// 「题库未就绪」的页面，而不是一个错误。
+func (s *QuizV2Service) Available() bool {
+	_, err := s.bank()
+	return err == nil
+}
+
+// ── Passphrase gate and session cookie ────────────────────────────────────────────────────
+
+// GateEnabled reports whether any passphrase is configured.
+//
+// GateEnabled 报告是否配置了任何口令。
+func (s *QuizV2Service) GateEnabled() bool {
+	return len(s.cfg.AllQuizPassphrases()) > 0
+}
+
+// qv2ProfileID derives a stable, non-reversible profile id from a passphrase. The plaintext
+// never leaves this function: the id is a truncated SHA-256 of a domain-separated string, so
+// even a leaked database cannot be turned back into the passphrase that produced it.
+//
+// qv2ProfileID 从口令派生稳定且不可逆的 profile id。明文不会离开这个函数：
+// id 是带域分隔前缀的 SHA-256 截断值，因此即使数据库泄露也无法反推出产生它的口令。
+func qv2ProfileID(passphrase string) string {
+	sum := sha256.Sum256([]byte("fns-quiz-profile:" + passphrase))
+	return hex.EncodeToString(sum[:])[:32]
+}
+
+// VerifyPassphrase checks a submitted passphrase against every configured one in constant time
+// and returns the profile it belongs to.
+//
+// VerifyPassphrase 以恒定时间把提交的口令与全部已配置口令逐一比对，返回它所属的档案。
+func (s *QuizV2Service) VerifyPassphrase(pass string) (string, bool) {
+	pass = strings.TrimSpace(pass)
+	if pass == "" {
+		return "", false
+	}
+	submitted := []byte(pass)
+	hit := ""
+	matched := false
+	for _, p := range s.cfg.AllQuizPassphrases() {
+		// ConstantTimeCompare returns 0 for different lengths without looking at the bytes,
+		// which is the best this primitive can do; the loop still walks every entry so the
+		// number of comparisons does not depend on which passphrase matched.
+		//
+		// ConstantTimeCompare 对长度不同的输入不看字节就返回 0，这是该原语能做到的上限；
+		// 循环仍然走完全部条目，使比较次数不取决于命中的是第几条口令。
+		if subtle.ConstantTimeCompare([]byte(p), submitted) == 1 && !matched {
+			hit = qv2ProfileID(p)
+			matched = true
+		}
+	}
+	return hit, matched
+}
+
+// qv2SigningKey returns the HMAC key: the configured share-token key when present, otherwise
+// the first passphrase, otherwise the empty string. It never panics — an unsigned deployment
+// still gets a deterministic (if weak) signature instead of a crash on the first login.
+//
+// qv2SigningKey 返回 HMAC 密钥：优先使用配置的 share-token key，其次第一条口令，最后是空串。
+// 它永不 panic——未配置密钥的部署仍得到确定的（虽然弱的）签名，而不是在第一次登录时崩溃。
+func (s *QuizV2Service) qv2SigningKey() string {
+	if k := strings.TrimSpace(s.signSecret); k != "" {
+		return k
+	}
+	if ps := s.cfg.AllQuizPassphrases(); len(ps) > 0 {
+		return ps[0]
+	}
+	return ""
+}
+
+func (s *QuizV2Service) qv2Sign(payload string) string {
+	mac := hmac.New(sha256.New, []byte(s.qv2SigningKey()))
+	mac.Write([]byte(payload))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// IssueSessionCookieValue signs profileID with its issue time. The format is
+// "profileID.issuedUnix.hmacHex"; the profile id is inside the signed payload, so a client
+// cannot swap it for another profile's id.
+//
+// IssueSessionCookieValue 把 profileID 与签发时间一起签名。格式为
+// "profileID.issuedUnix.hmacHex"；profile id 在被签名的载荷里，客户端无法把它换成别人的 id。
+func (s *QuizV2Service) IssueSessionCookieValue(profileID string) string {
+	issued := time.Now().Unix()
+	payload := profileID + "." + strconv.FormatInt(issued, 10)
+	return payload + "." + s.qv2Sign(payload)
+}
+
+// VerifySessionCookieValue checks shape, age, signature and — crucially — that the profile is
+// still backed by a configured passphrase. Removing a passphrase therefore revokes every
+// cookie issued for it on the very next request, without a restart and without a revocation
+// list.
+//
+// VerifySessionCookieValue 校验格式、时效、签名，以及最关键的一点：该档案仍对应一条已配置的
+// 口令。因此删掉一条口令会在下一次请求时立刻吊销为它签发的所有 Cookie，无需重启、也无需
+// 一张吊销名单。
+func (s *QuizV2Service) VerifySessionCookieValue(val string) (string, bool) {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return "", false
+	}
+	parts := strings.Split(val, ".")
+	if len(parts) != 3 {
+		return "", false
+	}
+	profileID, issuedStr, sig := parts[0], parts[1], parts[2]
+	if profileID == "" || issuedStr == "" || sig == "" {
+		return "", false
+	}
+	issued, err := strconv.ParseInt(issuedStr, 10, 64)
+	if err != nil {
+		return "", false
+	}
+	now := time.Now().Unix()
+	if issued > now+300 {
+		// A cookie from the future is a clock jump or a forgery; either way it is not valid
+		// yet, and accepting it would make the TTL meaningless.
+		//
+		// 来自未来的 Cookie 是时钟跳变或伪造；两种情况下它都还不该有效，
+		// 接受它会让有效期失去意义。
+		return "", false
+	}
+	if now-issued > qv2SessionTTLSeconds {
+		return "", false
+	}
+	payload := profileID + "." + issuedStr
+	if subtle.ConstantTimeCompare([]byte(sig), []byte(s.qv2Sign(payload))) != 1 {
+		return "", false
+	}
+	for _, p := range s.cfg.AllQuizPassphrases() {
+		if subtle.ConstantTimeCompare([]byte(qv2ProfileID(p)), []byte(profileID)) == 1 {
+			return profileID, true
+		}
+	}
+	return "", false
+}
+
+// EffectiveProfileID resolves the profile a request belongs to. With no passphrase configured
+// everybody shares "default"; otherwise the cookie must verify.
+//
+// EffectiveProfileID 解析请求所属的档案。未配置口令时所有人共用 default；否则 Cookie 必须通过校验。
+func (s *QuizV2Service) EffectiveProfileID(cookieVal string) (string, bool) {
+	if !s.GateEnabled() {
+		return "default", true
+	}
+	return s.VerifySessionCookieValue(cookieVal)
+}
+
+// ── Small helpers ─────────────────────────────────────────────────────────────────────────
+
+// qv2Where accumulates ANDed conditions with their arguments.
+//
+// qv2Where 累积以 AND 连接的查询条件及其参数。
+type qv2Where struct {
+	conds []string
+	args  []any
+}
+
+func (w *qv2Where) add(cond string, args ...any) {
+	if strings.TrimSpace(cond) == "" {
+		return
+	}
+	w.conds = append(w.conds, cond)
+	w.args = append(w.args, args...)
+}
+
+func (w *qv2Where) clause() string {
+	if len(w.conds) == 0 {
+		return ""
+	}
+	return " WHERE " + strings.Join(w.conds, " AND ")
+}
+
+// qv2In renders n placeholders.
+//
+// qv2In 渲染 n 个占位符。
+func qv2In(n int) string {
+	if n <= 0 {
+		return "(NULL)"
+	}
+	return "(" + strings.TrimSuffix(strings.Repeat("?,", n), ",") + ")"
+}
+
+func qv2AnyStrings(in []string) []any {
+	out := make([]any, 0, len(in))
+	for _, s := range in {
+		out = append(out, s)
+	}
+	return out
+}
+
+func qv2AnyInts(in []int) []any {
+	out := make([]any, 0, len(in))
+	for _, v := range in {
+		out = append(out, v)
+	}
+	return out
+}
+
+// qv2TrimList trims, drops empties and de-duplicates while keeping order.
+//
+// qv2TrimList 去空白、丢空串、保序去重。
+func qv2TrimList(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+// qv2ApplyScope adds the union filter of a plan scope. The three lists are ORed, so selecting a
+// subject covers all of its chapters and selecting a chapter narrows to it; an empty scope
+// means the whole bank.
+//
+// qv2ApplyScope 添加计划范围的并集筛选。三个列表之间是 OR，因此选中某学科即覆盖其下全部章节，
+// 选中某章节则收窄到它；全空表示整个题库。
+func qv2ApplyScope(w *qv2Where, bank string, scope dto.QuizPlanScope) {
+	if b := strings.TrimSpace(bank); b != "" {
+		w.add("bank_key = ?", b)
+	}
+	banks := qv2TrimList(scope.Banks)
+	subjects := qv2TrimList(scope.Subjects)
+	chapters := qv2TrimList(scope.Chapters)
+
+	var parts []string
+	var args []any
+	if len(banks) > 0 {
+		parts = append(parts, "bank_key IN "+qv2In(len(banks)))
+		args = append(args, qv2AnyStrings(banks)...)
+	}
+	if len(subjects) > 0 {
+		parts = append(parts, "(subject_id IN "+qv2In(len(subjects))+" OR subject_name IN "+qv2In(len(subjects))+")")
+		args = append(args, qv2AnyStrings(subjects)...)
+		args = append(args, qv2AnyStrings(subjects)...)
+	}
+	if len(chapters) > 0 {
+		parts = append(parts, "(chapter_id IN "+qv2In(len(chapters))+" OR chapter_name IN "+qv2In(len(chapters))+")")
+		args = append(args, qv2AnyStrings(chapters)...)
+		args = append(args, qv2AnyStrings(chapters)...)
+	}
+	if len(parts) > 0 {
+		w.add("("+strings.Join(parts, " OR ")+")", args...)
+	}
+}
+
+// qv2ApplyModes adds the mode and type filters.
+//
+// qv2ApplyModes 添加模式与题型筛选。
+func qv2ApplyModes(w *qv2Where, qModes []int, typeStrs []string) {
+	if len(qModes) > 0 {
+		w.add("q_mode IN "+qv2In(len(qModes)), qv2AnyInts(qModes)...)
+	}
+	if types := qv2TrimList(typeStrs); len(types) > 0 {
+		w.add("type_str IN "+qv2In(len(types)), qv2AnyStrings(types)...)
+	}
+}
+
+// qv2OptionKey maps an option index to its letter.
+//
+// qv2OptionKey 把选项下标映射为字母。
+func qv2OptionKey(i int) string {
+	if i < 0 || i > 25 {
+		return strconv.Itoa(i + 1)
+	}
+	return string(rune('A' + i))
+}
+
+// qv2ParseOptions reads the bank's options JSON. Three shapes are accepted because the bank is
+// generated outside this package and the exact encoding is a build detail: a list of
+// {key,text} objects, a list of plain strings, or a letter-keyed map. Anything else yields no
+// options rather than an error — a question without options is still a usable question.
+//
+// qv2ParseOptions 读取题库的选项 JSON。接受三种形态，因为题库在本包之外生成、确切编码属于
+// 构建细节：{key,text} 对象数组、纯字符串数组、或以字母为键的映射。其他形态返回空选项而不是
+// 错误——没有选项的题目仍然是一道可用的题目。
+func qv2ParseOptions(raw string) []dto.QuizOptionDTO {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "null" {
+		return nil
+	}
+	var objs []dto.QuizOptionDTO
+	if err := json.Unmarshal([]byte(raw), &objs); err == nil && len(objs) > 0 {
+		out := make([]dto.QuizOptionDTO, 0, len(objs))
+		for i, o := range objs {
+			key := strings.TrimSpace(o.Key)
+			if key == "" {
+				key = qv2OptionKey(i)
+			}
+			out = append(out, dto.QuizOptionDTO{Key: key, Text: o.Text})
+		}
+		return out
+	}
+	var strs []string
+	if err := json.Unmarshal([]byte(raw), &strs); err == nil && len(strs) > 0 {
+		out := make([]dto.QuizOptionDTO, 0, len(strs))
+		for i, s := range strs {
+			out = append(out, dto.QuizOptionDTO{Key: qv2OptionKey(i), Text: s})
+		}
+		return out
+	}
+	var m map[string]string
+	if err := json.Unmarshal([]byte(raw), &m); err == nil && len(m) > 0 {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		out := make([]dto.QuizOptionDTO, 0, len(keys))
+		for _, k := range keys {
+			out = append(out, dto.QuizOptionDTO{Key: k, Text: m[k]})
+		}
+		return out
+	}
+	return nil
+}
+
+// qv2ParseStringList reads a JSON array of strings, tolerating objects that carry a "school"
+// or "name" field, which is how a duplicate-school list may be encoded.
+//
+// qv2ParseStringList 读取字符串 JSON 数组，并容忍携带 school 或 name 字段的对象——
+// 重复院校列表可能是那样编码的。
+func qv2ParseStringList(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "null" {
+		return nil
+	}
+	var strs []string
+	if err := json.Unmarshal([]byte(raw), &strs); err == nil {
+		return strs
+	}
+	var objs []map[string]any
+	if err := json.Unmarshal([]byte(raw), &objs); err == nil {
+		out := make([]string, 0, len(objs))
+		for _, o := range objs {
+			for _, k := range []string{"school", "name", "title", "label"} {
+				if v, ok := o[k].(string); ok && strings.TrimSpace(v) != "" {
+					out = append(out, v)
+					break
+				}
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// qv2OptionsOrEmpty makes a nil option list serialize as [] rather than null. The browser
+// reads .length on it without a guard.
+//
+// qv2OptionsOrEmpty 让 nil 选项列表序列化成 [] 而不是 null。浏览器不加判断就读取它的 .length。
+func qv2OptionsOrEmpty(in []dto.QuizOptionDTO) []dto.QuizOptionDTO {
+	if in == nil {
+		return []dto.QuizOptionDTO{}
+	}
+	return in
+}
+
+// qv2StringsOrEmpty is the same for string lists.
+//
+// qv2StringsOrEmpty 对字符串列表做同样的事。
+func qv2StringsOrEmpty(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}
+
+// qv2IsSubjective decides whether a question is graded by the reader rather than by comparing
+// letters. q_mode is authoritative; the type string is only a fallback for a bank that predates
+// the four-value contract, and an unrecognised type there falls on the subjective side, which is
+// the safe direction: a subjective question is self-assessed and can never be silently marked
+// wrong by a letter comparison.
+//
+// qv2IsSubjective 判断一道题是否由读者自评而不是按字母比对判分。q_mode 是权威；题型字符串只用于
+// 早于四值契约的题库兜底，且那里认不出的题型落在主观一侧——这是安全的方向：主观题由读者自评，
+// 绝不会被字母比对悄悄判错。
+func qv2IsSubjective(qMode int, typeStr string) bool {
+	switch qMode {
+	case QuizQModeSingle, QuizQModeMulti, QuizQModeJudge:
+		return false
+	case QuizQModeSubjective:
+		return true
+	}
+	return !qv2IsObjectiveType(typeStr)
+}
+
+// qv2IsObjectiveType is the type-string fallback used when a bank carries no usable q_mode. It
+// is not the primary rule any more: qv2IsSubjective decides from q_mode first.
+//
+// qv2IsObjectiveType 是题库没有可用 q_mode 时的题型字符串兜底。它不再是主规则：
+// qv2IsSubjective 先按 q_mode 判定。
+func qv2IsObjectiveType(typeStr string) bool {
+	t := strings.TrimSpace(typeStr)
+	if t == "" {
+		return false
+	}
+	switch {
+	case strings.Contains(t, "单选"), strings.Contains(t, "多选"), strings.Contains(t, "判断"), strings.Contains(t, "填空"):
+		return true
+	case strings.Contains(t, "名词解释"), strings.Contains(t, "简答"), strings.Contains(t, "论述"),
+		strings.Contains(t, "病例"), strings.Contains(t, "问答"), strings.Contains(t, "分析"):
+		return false
+	}
+	return false
+}
+
+// qv2NormalizeText folds a typed answer to its comparable core: lower case, no whitespace, no
+// punctuation. Two people who remember the same sentence rarely type the same spaces.
+//
+// qv2NormalizeText 把输入答案折叠成可比较的核心：小写、去空白、去标点。
+// 记住同一句话的两个人，很少打出同样的空格。
+func qv2NormalizeText(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		if strings.ContainsRune("，。、；：？！“”‘’（）《》【】〈〉—…·,.;:?!\"'()[]{}<>~`", r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// qv2Letters extracts the distinct option letters of an answer, sorted. Sorting is what makes
+// "BA" and "AB" the same multiple-choice answer.
+//
+// qv2Letters 提取答案中的不重复选项字母并排序。排序正是让 "BA" 与 "AB" 成为同一个多选题答案的原因。
+func qv2Letters(s string) string {
+	seen := [26]bool{}
+	for _, r := range strings.ToUpper(s) {
+		if r >= 'A' && r <= 'Z' {
+			seen[r-'A'] = true
+		}
+	}
+	var b strings.Builder
+	for i, ok := range seen {
+		if ok {
+			b.WriteRune(rune('A' + i))
+		}
+	}
+	return b.String()
+}
+
+// qv2Similarity is the longest-common-subsequence ratio of two strings, measured against the
+// longer side. Insertions and deletions therefore cost proportionally, which is what a typed
+// recollection of a sentence needs: 软腭与硬腭交界处 still matches 软腭与硬腭交界的部位, while
+// 骨上袋 does not match 骨下袋.
+//
+// qv2Similarity 是两个字符串的最长公共子序列比值，以较长一边为分母。因此增删字符按比例扣分，
+// 这正是手打回忆一句话所需要的：软腭与硬腭交界处 仍能匹配 软腭与硬腭交界的部位，
+// 而 骨上袋 不会匹配 骨下袋。
+func qv2Similarity(a, b string) float64 {
+	ar, br := []rune(a), []rune(b)
+	if len(ar) == 0 || len(br) == 0 {
+		return 0
+	}
+	prev := make([]int, len(br)+1)
+	cur := make([]int, len(br)+1)
+	for i := 1; i <= len(ar); i++ {
+		for j := 1; j <= len(br); j++ {
+			switch {
+			case ar[i-1] == br[j-1]:
+				cur[j] = prev[j-1] + 1
+			case prev[j] >= cur[j-1]:
+				cur[j] = prev[j]
+			default:
+				cur[j] = cur[j-1]
+			}
+		}
+		prev, cur = cur, prev
+		for j := range cur {
+			cur[j] = 0
+		}
+	}
+	lcs := prev[len(br)]
+	longest := len(ar)
+	if len(br) > longest {
+		longest = len(br)
+	}
+	return float64(lcs) / float64(longest)
+}
+
+// qv2JudgeChoice compares a submission with the stored answer.
+//
+// qv2JudgeChoice 把提交与保存的答案比较。
+func qv2JudgeChoice(typeStr, answer, choice string) bool {
+	if strings.Contains(typeStr, "填空") {
+		want := qv2NormalizeText(answer)
+		got := qv2NormalizeText(choice)
+		if want == "" || got == "" {
+			return false
+		}
+		if want == got {
+			return true
+		}
+		return qv2Similarity(got, want) >= 0.75
+	}
+	want := qv2Letters(answer)
+	got := qv2Letters(choice)
+	if want == "" || got == "" {
+		return false
+	}
+	return want == got
+}
+
+// qv2RuneLen is the rune count used to decide between FTS and LIKE.
+//
+// qv2RuneLen 是用于在 FTS 与 LIKE 之间做决定的字符数。
+func qv2RuneLen(s string) int {
+	return utf8.RuneCountInString(s)
+}
+
+// qv2Today is the local calendar day used by the daily plan logs. It is local rather than UTC
+// because "today's quota" is a wall-clock notion for the reader.
+//
+// qv2Today 是每日计划日志使用的本地日历日。用本地时间而不是 UTC，因为「今天的配额」对读者
+// 是墙上时钟的概念。
+func qv2Today(now int64) string {
+	return time.Unix(now, 0).Format(qv2DayLayout)
+}
+
+// qv2ClampInt bounds v to [lo, hi].
+//
+// qv2ClampInt 把 v 夹到 [lo, hi]。
+func qv2ClampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// qv2FirstNonEmpty returns the first trimmed non-empty value.
+//
+// qv2FirstNonEmpty 返回第一个去空白后非空的值。
+func qv2FirstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// qv2BoolToInt converts a bool to the 0/1 the schema stores.
+//
+// qv2BoolToInt 把布尔值转成表结构存储的 0/1。
+func qv2BoolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// qv2Round2 rounds to two decimals so a float that travelled through JSON and SQLite compares
+// equal to the value a test computed.
+//
+// qv2Round2 保留两位小数，使经过 JSON 与 SQLite 往返的浮点数与测试算出的值相等。
+func qv2Round2(v float64) float64 {
+	return math.Round(v*100) / 100
+}
+
+// ── Bank rows ─────────────────────────────────────────────────────────────────────────────
+
+// qv2QuestionRow is one row of quiz_questions with the nullable columns already folded to
+// zero values by COALESCE. The bank is generated outside this package, so every text column is
+// read defensively: a NULL must not turn a whole page request into an error.
+//
+// qv2QuestionRow 是 quiz_questions 的一行，可空列已由 COALESCE 折叠为零值。题库在本包之外
+// 生成，因此每个文本列都防御性读取：一个 NULL 不该让整页请求变成错误。
+type qv2QuestionRow struct {
+	QID            string
+	RawID          string
+	BankKey        string
+	SubjectID      string
+	SubjectName    string
+	ChapterID      string
+	ChapterName    string
+	TypeStr        string
+	GroupKey       string
+	Stem           string
+	OptionsJSON    string
+	Answer         string
+	Explanation    string
+	RestoreText    string
+	OutlineText    string
+	ExamYear       string
+	SchoolName     string
+	DupFingerprint string
+	DupSchoolsJSON string
+	SortOrder      int
+	QMode          int
+	GroupSeq       int
+	Difficulty     int
+	DupSchoolCount int
+}
+
+// qv2QuestionCols is the shared select list. Column order matches qv2ScanQuestion exactly; the
+// two must be edited together.
+//
+// qv2QuestionCols 是共用的选择列表。列顺序与 qv2ScanQuestion 严格一致，两者必须一起修改。
+const qv2QuestionCols = `qid, COALESCE(raw_id, ''), COALESCE(bank_key, ''), COALESCE(subject_id, ''), ` +
+	`COALESCE(subject_name, ''), COALESCE(chapter_id, ''), COALESCE(chapter_name, ''), ` +
+	`COALESCE(type_str, ''), COALESCE(group_key, ''), COALESCE(stem, ''), COALESCE(options_json, ''), ` +
+	`COALESCE(answer, ''), COALESCE(explanation, ''), COALESCE(restore_text, ''), COALESCE(outline_text, ''), ` +
+	`COALESCE(exam_year, ''), COALESCE(school_name, ''), COALESCE(dup_fingerprint, ''), ` +
+	`COALESCE(dup_schools_json, ''), COALESCE(sort_order, 0), COALESCE(q_mode, 0), ` +
+	`COALESCE(group_seq, 0), COALESCE(difficulty, 0), COALESCE(dup_school_count, 0)`
+
+// qv2Scanner is the slice of *sql.Row / *sql.Rows that scanning needs.
+//
+// qv2Scanner 是扫描所需的 *sql.Row / *sql.Rows 交集。
+type qv2Scanner interface {
+	Scan(dest ...any) error
+}
+
+func qv2ScanQuestion(sc qv2Scanner) (qv2QuestionRow, error) {
+	var r qv2QuestionRow
+	err := sc.Scan(&r.QID, &r.RawID, &r.BankKey, &r.SubjectID, &r.SubjectName, &r.ChapterID,
+		&r.ChapterName, &r.TypeStr, &r.GroupKey, &r.Stem, &r.OptionsJSON, &r.Answer,
+		&r.Explanation, &r.RestoreText, &r.OutlineText, &r.ExamYear, &r.SchoolName,
+		&r.DupFingerprint, &r.DupSchoolsJSON, &r.SortOrder, &r.QMode, &r.GroupSeq,
+		&r.Difficulty, &r.DupSchoolCount)
+	return r, err
+}
+
+// qv2Chunks splits a slice into fixed-size windows for IN (...) queries. SQLite's variable
+// limit is 999 by default, so 400 leaves room for the extra profile_id argument.
+//
+// qv2Chunks 把切片切成固定大小的窗口，用于 IN (...) 查询。SQLite 默认变量上限是 999，
+// 取 400 给额外的 profile_id 参数留出余量。
+func qv2Chunks(in []string, size int) [][]string {
+	if size <= 0 {
+		size = qv2ChunkSize
+	}
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([][]string, 0, (len(in)+size-1)/size)
+	for start := 0; start < len(in); start += size {
+		end := start + size
+		if end > len(in) {
+			end = len(in)
+		}
+		out = append(out, in[start:end])
+	}
+	return out
+}
+
+// qv2CandidateQIDs returns the ordered qid list matching the filter. Only the key column is
+// read: the page's rows are fetched afterwards, so a 13k-question scan costs one narrow read
+// rather than 13k full question bodies.
+//
+// qv2CandidateQIDs 返回匹配筛选的有序 qid 列表。只读取键列：页面的行随后才取，
+// 因此一万三千道题的扫描只是一次窄读，而不是一万三千个完整题体。
+func qv2CandidateQIDs(ctx context.Context, db *sql.DB, w *qv2Where) ([]string, error) {
+	return qv2CandidateQIDsOrdered(ctx, db, w, qv2DefaultOrder)
+}
+
+// qv2DefaultOrder is the reading order of a chapter: bank, subject, chapter, then the bank's own
+// sort_order. It is what makes "resume where I stopped" mean something.
+//
+// qv2DefaultOrder 是一个章节的阅读顺序：库、学科、章节，然后是题库自己的 sort_order。
+// 它正是「从上次停下的地方继续」有意义的原因。
+const qv2DefaultOrder = `COALESCE(bank_key, ''), COALESCE(subject_id, ''), COALESCE(chapter_id, ''), ` +
+	`COALESCE(sort_order, 0), qid`
+
+// qv2CandidateQIDsOrdered is the same read with a caller-chosen ORDER BY. The high-frequency
+// filter uses it to lead with the questions the most schools have asked.
+//
+// qv2CandidateQIDsOrdered 是同一次读取，只是排序由调用方给。高频筛选用它把最多院校考过的题排在前面。
+func qv2CandidateQIDsOrdered(ctx context.Context, db *sql.DB, w *qv2Where, order string) ([]string, error) {
+	if strings.TrimSpace(order) == "" {
+		order = qv2DefaultOrder
+	}
+	q := `SELECT qid FROM quiz_questions` + w.clause() + ` ORDER BY ` + order + ` LIMIT ?`
+	args := append(append([]any{}, w.args...), qv2CandidateLimit)
+	rows, err := db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0, 256)
+	for rows.Next() {
+		var qid string
+		if err := rows.Scan(&qid); err != nil {
+			return nil, err
+		}
+		out = append(out, qid)
+	}
+	return out, rows.Err()
+}
+
+// qv2LoadQuestionsByQIDs loads full rows for a qid list and returns them in that exact order.
+// The order matters: it is the interleaved queue the plan algorithm just built.
+//
+// qv2LoadQuestionsByQIDs 为 qid 列表加载完整行，并按该顺序返回。顺序很重要：
+// 它正是计划算法刚刚排好的穿插队列。
+func qv2LoadQuestionsByQIDs(ctx context.Context, db *sql.DB, qids []string) ([]qv2QuestionRow, error) {
+	if len(qids) == 0 {
+		return nil, nil
+	}
+	found := make(map[string]qv2QuestionRow, len(qids))
+	for _, chunk := range qv2Chunks(qids, qv2ChunkSize) {
+		q := `SELECT ` + qv2QuestionCols + ` FROM quiz_questions WHERE qid IN ` + qv2In(len(chunk))
+		rows, err := db.QueryContext(ctx, q, qv2AnyStrings(chunk)...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			r, err := qv2ScanQuestion(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			found[r.QID] = r
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	out := make([]qv2QuestionRow, 0, len(qids))
+	for _, qid := range qids {
+		if r, ok := found[qid]; ok {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+// qv2BankQuestion loads exactly one question.
+//
+// qv2BankQuestion 加载恰好一道题。
+func (s *QuizV2Service) qv2BankQuestion(ctx context.Context, qid string) (*qv2QuestionRow, error) {
+	db, err := s.bank()
+	if err != nil {
+		return nil, err
+	}
+	row := db.QueryRowContext(ctx, `SELECT `+qv2QuestionCols+` FROM quiz_questions WHERE qid = ?`, qid)
+	r, err := qv2ScanQuestion(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("quiz v2: question %q not found", qid)
+		}
+		return nil, err
+	}
+	return &r, nil
+}
+
+// qv2FTSQuery turns free text into an FTS5 phrase. Quoting the whole input means the user
+// cannot inject FTS operators, and a phrase is what a search box means anyway.
+//
+// qv2FTSQuery 把自由文本变成一个 FTS5 短语。整体加引号意味着用户无法注入 FTS 操作符，
+// 而搜索框本来就该按短语理解。
+func qv2FTSQuery(s string) string {
+	return `"` + strings.ReplaceAll(strings.TrimSpace(s), `"`, `""`) + `"`
+}
+
+// qv2SearchCond builds the search predicate. FTS is used when the term is at least three runes
+// (shorter terms are below the trigram window and would match nothing); LIKE is the fallback
+// and also the path for short terms.
+//
+// qv2SearchCond 构造搜索谓词。词长至少三个字符时用 FTS（更短的词落在 trigram 窗口之外，
+// 什么也匹配不到）；LIKE 是兜底，也是短词走的路径。
+func qv2SearchCond(search string, useFTS bool) (string, []any) {
+	if useFTS {
+		return "qid IN (SELECT qid FROM quiz_questions_fts WHERE quiz_questions_fts MATCH ?)",
+			[]any{qv2FTSQuery(search)}
+	}
+	like := "%" + search + "%"
+	return "(stem LIKE ? OR explanation LIKE ? OR restore_text LIKE ?)", []any{like, like, like}
+}
+
+// ── User state and memory cards ───────────────────────────────────────────────────────────
+
+// qv2UserStat is the narrow projection used by counts and queue building. Reading note_text
+// for thirteen thousand rows to compute a badge count would be wasteful, so the heavy columns
+// are only loaded for the page that actually shows them.
+//
+// qv2UserStat 是计数与队列构建使用的窄投影。为了算一个角标而读取一万三千行的 note_text 是浪费，
+// 因此重列只在真正展示它们的页面里加载。
+type qv2UserStat struct {
+	Status     int
+	Attempts   int
+	IsWrong    bool
+	IsFavorite bool
+	UpdatedAt  int64
+}
+
+// qv2UserSnapshot is one read of everything the counts need: per-question state, the cards
+// that are due now, and the set of questions that have a card at all.
+//
+// qv2UserSnapshot 是一次读全计数所需的一切：每题状态、当前到期的卡片、以及有卡片的所有题目集合。
+type qv2UserSnapshot struct {
+	states map[string]qv2UserStat
+	due    map[string]int64
+	cards  map[string]struct{}
+}
+
+func (s *QuizV2Service) qv2LoadSnapshot(ctx context.Context, profileID string) (*qv2UserSnapshot, error) {
+	db, err := s.user()
+	if err != nil {
+		return nil, err
+	}
+	snap := &qv2UserSnapshot{
+		states: make(map[string]qv2UserStat),
+		due:    make(map[string]int64),
+		cards:  make(map[string]struct{}),
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT qid, status, attempt_count, is_wrong_book, is_favorite, updated_at
+		   FROM quiz_user_state WHERE profile_id = ?`, profileID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var qid string
+		var st qv2UserStat
+		var wrong, fav int
+		if err := rows.Scan(&qid, &st.Status, &st.Attempts, &wrong, &fav, &st.UpdatedAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		st.IsWrong = wrong != 0
+		st.IsFavorite = fav != 0
+		snap.states[qid] = st
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	now := time.Now().Unix()
+	rows, err = db.QueryContext(ctx,
+		`SELECT qid, due_at FROM quiz_srs_cards WHERE profile_id = ?`, profileID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var qid string
+		var due int64
+		if err := rows.Scan(&qid, &due); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		snap.cards[qid] = struct{}{}
+		if due <= now {
+			snap.due[qid] = due
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	return snap, nil
+}
+
+// qv2LoadStates loads the full state rows for one page of questions.
+//
+// qv2LoadStates 为一页题目加载完整状态行。
+func (s *QuizV2Service) qv2LoadStates(ctx context.Context, profileID string, qids []string) (map[string]dto.QuizUserStateDTO, error) {
+	out := make(map[string]dto.QuizUserStateDTO, len(qids))
+	if len(qids) == 0 {
+		return out, nil
+	}
+	db, err := s.user()
+	if err != nil {
+		return nil, err
+	}
+	for _, chunk := range qv2Chunks(qids, qv2ChunkSize) {
+		q := `SELECT qid, status, last_choice, last_correct, attempt_count, wrong_count,
+		             streak_correct, is_wrong_book, is_favorite, note_text, updated_at
+		        FROM quiz_user_state WHERE profile_id = ? AND qid IN ` + qv2In(len(chunk))
+		args := append([]any{profileID}, qv2AnyStrings(chunk)...)
+		rows, err := db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var st dto.QuizUserStateDTO
+			var lastCorrect, wrong, fav int
+			if err := rows.Scan(&st.QID, &st.Status, &st.LastChoice, &lastCorrect, &st.AttemptCount,
+				&st.WrongCount, &st.StreakCorrect, &wrong, &fav, &st.NoteText, &st.UpdatedAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			st.LastCorrect = lastCorrect != 0
+			st.IsWrongBook = wrong != 0
+			st.IsFavorite = fav != 0
+			out[st.QID] = st
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+// qv2LoadState loads one state row, returning nil when the question was never touched.
+//
+// qv2LoadState 加载一条状态行，题目从未被触碰时返回 nil。
+func (s *QuizV2Service) qv2LoadState(ctx context.Context, profileID, qid string) (*dto.QuizUserStateDTO, error) {
+	m, err := s.qv2LoadStates(ctx, profileID, []string{qid})
+	if err != nil {
+		return nil, err
+	}
+	if st, ok := m[qid]; ok {
+		return &st, nil
+	}
+	return nil, nil
+}
+
+// qv2SaveState upserts one state row.
+//
+// qv2SaveState 写入一条状态行（存在则更新）。
+func (s *QuizV2Service) qv2SaveState(ctx context.Context, profileID string, st dto.QuizUserStateDTO) error {
+	db, err := s.user()
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO quiz_user_state
+		   (profile_id, qid, status, last_choice, last_correct, attempt_count, wrong_count,
+		    streak_correct, is_wrong_book, is_favorite, note_text, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(profile_id, qid) DO UPDATE SET
+		   status = excluded.status,
+		   last_choice = excluded.last_choice,
+		   last_correct = excluded.last_correct,
+		   attempt_count = excluded.attempt_count,
+		   wrong_count = excluded.wrong_count,
+		   streak_correct = excluded.streak_correct,
+		   is_wrong_book = excluded.is_wrong_book,
+		   is_favorite = excluded.is_favorite,
+		   note_text = excluded.note_text,
+		   updated_at = excluded.updated_at`,
+		profileID, st.QID, st.Status, st.LastChoice, qv2BoolToInt(st.LastCorrect),
+		st.AttemptCount, st.WrongCount, st.StreakCorrect, qv2BoolToInt(st.IsWrongBook),
+		qv2BoolToInt(st.IsFavorite), st.NoteText, st.UpdatedAt)
+	return err
+}
+
+// qv2LoadCards loads the memory cards for one page of questions.
+//
+// qv2LoadCards 为一页题目加载记忆卡片。
+func (s *QuizV2Service) qv2LoadCards(ctx context.Context, profileID string, qids []string) (map[string]FSRSCard, error) {
+	out := make(map[string]FSRSCard, len(qids))
+	if len(qids) == 0 {
+		return out, nil
+	}
+	db, err := s.user()
+	if err != nil {
+		return nil, err
+	}
+	for _, chunk := range qv2Chunks(qids, qv2ChunkSize) {
+		q := `SELECT qid, state, stability, difficulty, reps, lapses, due_at, last_review_at
+		        FROM quiz_srs_cards WHERE profile_id = ? AND qid IN ` + qv2In(len(chunk))
+		args := append([]any{profileID}, qv2AnyStrings(chunk)...)
+		rows, err := db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var qid string
+			var c FSRSCard
+			if err := rows.Scan(&qid, &c.State, &c.Stability, &c.Difficulty, &c.Reps,
+				&c.Lapses, &c.DueAt, &c.LastReviewAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[qid] = c
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+// qv2LoadCard loads one memory card, returning the zero card when it does not exist. A zero
+// card is exactly what FSRSSchedule treats as "first learn".
+//
+// qv2LoadCard 加载一张记忆卡片，不存在时返回零值卡片。零值卡片正是 FSRSSchedule 视为
+// 「首次学习」的输入。
+func (s *QuizV2Service) qv2LoadCard(ctx context.Context, profileID, qid string) (FSRSCard, error) {
+	m, err := s.qv2LoadCards(ctx, profileID, []string{qid})
+	if err != nil {
+		return FSRSCard{}, err
+	}
+	return m[qid], nil
+}
+
+// qv2SaveCard upserts one memory card.
+//
+// qv2SaveCard 写入一张记忆卡片（存在则更新）。
+func (s *QuizV2Service) qv2SaveCard(ctx context.Context, profileID, qid string, c FSRSCard) error {
+	db, err := s.user()
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO quiz_srs_cards
+		   (profile_id, qid, state, stability, difficulty, reps, lapses, due_at, last_review_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(profile_id, qid) DO UPDATE SET
+		   state = excluded.state,
+		   stability = excluded.stability,
+		   difficulty = excluded.difficulty,
+		   reps = excluded.reps,
+		   lapses = excluded.lapses,
+		   due_at = excluded.due_at,
+		   last_review_at = excluded.last_review_at`,
+		profileID, qid, c.State, c.Stability, c.Difficulty, c.Reps, c.Lapses, c.DueAt, c.LastReviewAt)
+	return err
+}
+
+// qv2CardDTO converts a card to its wire form with the human interval label.
+//
+// qv2CardDTO 把卡片转成传输形态，并附上人话间隔标签。
+func qv2CardDTO(qid string, c FSRSCard, now int64) *dto.QuizSRSCardDTO {
+	return &dto.QuizSRSCardDTO{
+		QID:          qid,
+		State:        c.State,
+		Stability:    qv2Round2(c.Stability),
+		Difficulty:   qv2Round2(c.Difficulty),
+		Reps:         c.Reps,
+		Lapses:       c.Lapses,
+		DueAt:        c.DueAt,
+		LastReviewAt: c.LastReviewAt,
+		NextLabel:    FormatNextInterval(now, c.DueAt),
+	}
+}
+
+// ── Question decoration ───────────────────────────────────────────────────────────────────
+
+// qv2LoadGroups loads the shared-stem groups for a page, including how many questions each
+// group holds so the UI can say "3/5" while walking a case cluster.
+//
+// qv2LoadGroups 为一页题目加载共用题干题组，并带上每组题数，使界面在走病例串题时能显示「3/5」。
+func (s *QuizV2Service) qv2LoadGroups(ctx context.Context, db *sql.DB, keys []string) (map[string]dto.QuizGroupDTO, error) {
+	out := make(map[string]dto.QuizGroupDTO, len(keys))
+	keys = qv2TrimList(keys)
+	if len(keys) == 0 {
+		return out, nil
+	}
+	for _, chunk := range qv2Chunks(keys, qv2ChunkSize) {
+		q := `SELECT group_key, COALESCE(group_type, ''), COALESCE(shared_stem, ''),
+		             COALESCE(shared_options_json, '')
+		        FROM quiz_groups WHERE group_key IN ` + qv2In(len(chunk))
+		rows, err := db.QueryContext(ctx, q, qv2AnyStrings(chunk)...)
+		if err != nil {
+			// A bank without the groups table is still a usable bank; the questions simply
+			// carry their own stems.
+			//
+			// 没有题组表的题库仍然可用；题目只是各自带着自己的题干。
+			return out, nil
+		}
+		for rows.Next() {
+			var key, groupType, stem, opts string
+			if err := rows.Scan(&key, &groupType, &stem, &opts); err != nil {
+				rows.Close()
+				return out, nil
+			}
+			out[key] = dto.QuizGroupDTO{
+				GroupKey:      key,
+				GroupType:     groupType,
+				SharedStem:    stem,
+				SharedOptions: qv2OptionsOrEmpty(qv2ParseOptions(opts)),
+			}
+		}
+		rows.Close()
+
+		cq := `SELECT group_key, COUNT(*) FROM quiz_questions WHERE group_key IN ` + qv2In(len(chunk)) +
+			` GROUP BY group_key`
+		crows, err := db.QueryContext(ctx, cq, qv2AnyStrings(chunk)...)
+		if err != nil {
+			continue
+		}
+		for crows.Next() {
+			var key string
+			var n int
+			if err := crows.Scan(&key, &n); err != nil {
+				break
+			}
+			g := out[key]
+			g.GroupKey = key
+			g.TotalInGroup = n
+			out[key] = g
+		}
+		crows.Close()
+	}
+	return out, nil
+}
+
+// qv2Decorate turns bank rows into the wire form: options parsed, group attached, this
+// profile's state and card attached. It is the single place that decides what a question looks
+// like on the wire, so the practice page, the plan queue and the exam paper can never drift.
+//
+// qv2Decorate 把题库行转成传输形态：解析选项、附上题组、附上本档案的状态与卡片。
+// 它是决定一道题在线上长什么样的唯一位置，因此练习页、计划队列与试卷永远不会漂移。
+func (s *QuizV2Service) qv2Decorate(ctx context.Context, profileID string, rows []qv2QuestionRow) ([]dto.QuizQuestionDTO, error) {
+	if len(rows) == 0 {
+		return []dto.QuizQuestionDTO{}, nil
+	}
+	bankDB, err := s.bank()
+	if err != nil {
+		return nil, err
+	}
+	qids := make([]string, 0, len(rows))
+	groupKeys := make([]string, 0, len(rows))
+	for _, r := range rows {
+		qids = append(qids, r.QID)
+		if strings.TrimSpace(r.GroupKey) != "" {
+			groupKeys = append(groupKeys, r.GroupKey)
+		}
+	}
+	groups, err := s.qv2LoadGroups(ctx, bankDB, groupKeys)
+	if err != nil {
+		return nil, err
+	}
+	states, err := s.qv2LoadStates(ctx, profileID, qids)
+	if err != nil {
+		return nil, err
+	}
+	cards, err := s.qv2LoadCards(ctx, profileID, qids)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	out := make([]dto.QuizQuestionDTO, 0, len(rows))
+	for _, r := range rows {
+		q := dto.QuizQuestionDTO{
+			QID:            r.QID,
+			RawID:          r.RawID,
+			BankKey:        r.BankKey,
+			SubjectID:      r.SubjectID,
+			SubjectName:    r.SubjectName,
+			ChapterID:      r.ChapterID,
+			ChapterName:    r.ChapterName,
+			TypeStr:        r.TypeStr,
+			GroupKey:       r.GroupKey,
+			Stem:           r.Stem,
+			Answer:         r.Answer,
+			Explanation:    r.Explanation,
+			RestoreText:    r.RestoreText,
+			OutlineText:    r.OutlineText,
+			ExamYear:       r.ExamYear,
+			SchoolName:     r.SchoolName,
+			SortOrder:      r.SortOrder,
+			QMode:          r.QMode,
+			GroupSeq:       r.GroupSeq,
+			Difficulty:     r.Difficulty,
+			DupSchoolCount: r.DupSchoolCount,
+			Options:        qv2OptionsOrEmpty(qv2ParseOptions(r.OptionsJSON)),
+			DupSchools:     qv2StringsOrEmpty(qv2ParseStringList(r.DupSchoolsJSON)),
+		}
+		if g, ok := groups[r.GroupKey]; ok {
+			gg := g
+			q.Group = &gg
+		}
+		if st, ok := states[r.QID]; ok {
+			stCopy := st
+			q.UserState = &stCopy
+		}
+		if c, ok := cards[r.QID]; ok {
+			q.SRS = qv2CardDTO(r.QID, c, now)
+		}
+		out = append(out, q)
+	}
+	return out, nil
+}
+
+// ── Question queries ─────────────────────────────────────────────────────────────────────
+
+// qv2StatusToken folds the many spellings a client may send into one bucket name.
+//
+// qv2StatusToken 把客户端可能发送的多种写法折叠成一个桶名。
+func qv2StatusToken(status, mode string) string {
+	token := strings.ToLower(strings.TrimSpace(status))
+	if token == "" {
+		token = strings.ToLower(strings.TrimSpace(mode))
+	}
+	switch token {
+	case "new", "undone", "todo", "unlearned", "notstarted":
+		return "new"
+	case "mastered", "done", "correct", "known":
+		return "mastered"
+	case "fuzzy", "hard", "vague":
+		return "fuzzy"
+	case "wrong", "error", "mistake":
+		return "wrong"
+	case "wrongbook", "wrong-book", "book":
+		return "wrongbook"
+	case "favorite", "favourite", "fav", "star":
+		return "favorite"
+	case "due", "review":
+		return "due"
+	case "learned", "srs", "card":
+		return "learned"
+	// Cross-school high-frequency questions are a bank column, not a per-profile bucket: the
+	// same 5,014 rows are "high frequency" for every reader, so the filter belongs in SQL and
+	// can page across the whole bank instead of being applied to one hand-pulled page.
+	//
+	// 跨校高频题是题库的一列，不是按档案的状态桶：同一批 5,014 行对每个读者都是「高频」，
+	// 因此这个筛选属于 SQL，可以跨全库分页，而不是只作用于手动拉下的一页。
+	case "high_freq", "highfreq", "high-frequency", "dup", "dupschool", "dupschools", "crossschool":
+		return "highfreq"
+	}
+	return ""
+}
+
+// qv2QIDSet runs a single-column qid query into a set.
+//
+// qv2QIDSet 把单列 qid 查询读成集合。
+func (s *QuizV2Service) qv2QIDSet(ctx context.Context, query string, args ...any) (map[string]struct{}, error) {
+	db, err := s.user()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]struct{}, 256)
+	for rows.Next() {
+		var qid string
+		if err := rows.Scan(&qid); err != nil {
+			return nil, err
+		}
+		out[qid] = struct{}{}
+	}
+	return out, rows.Err()
+}
+
+// qv2FilterByStatus narrows an ordered qid list to one bucket, preserving order.
+//
+// qv2FilterByStatus 把有序 qid 列表收窄到一个桶，保持顺序。
+func (s *QuizV2Service) qv2FilterByStatus(ctx context.Context, profileID, token string, qids []string) ([]string, error) {
+	if token == "" || len(qids) == 0 {
+		return qids, nil
+	}
+	var set map[string]struct{}
+	var err error
+	switch token {
+	case "new":
+		set, err = s.qv2QIDSet(ctx,
+			`SELECT qid FROM quiz_user_state WHERE profile_id = ? AND attempt_count > 0`, profileID)
+	case "mastered":
+		set, err = s.qv2QIDSet(ctx,
+			`SELECT qid FROM quiz_user_state WHERE profile_id = ? AND status = ?`, profileID, QuizStatusMastered)
+	case "fuzzy":
+		set, err = s.qv2QIDSet(ctx,
+			`SELECT qid FROM quiz_user_state WHERE profile_id = ? AND status = ?`, profileID, QuizStatusFuzzy)
+	case "wrong":
+		set, err = s.qv2QIDSet(ctx,
+			`SELECT qid FROM quiz_user_state WHERE profile_id = ? AND status = ?`, profileID, QuizStatusWrong)
+	case "wrongbook":
+		set, err = s.qv2QIDSet(ctx,
+			`SELECT qid FROM quiz_user_state WHERE profile_id = ? AND is_wrong_book = 1`, profileID)
+	case "favorite":
+		set, err = s.qv2QIDSet(ctx,
+			`SELECT qid FROM quiz_user_state WHERE profile_id = ? AND is_favorite = 1`, profileID)
+	case "due":
+		set, err = s.qv2QIDSet(ctx,
+			`SELECT qid FROM quiz_srs_cards WHERE profile_id = ? AND due_at <= ?`, profileID, time.Now().Unix())
+	case "learned":
+		set, err = s.qv2QIDSet(ctx,
+			`SELECT qid FROM quiz_srs_cards WHERE profile_id = ?`, profileID)
+	default:
+		return qids, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(qids))
+	for _, qid := range qids {
+		if _, ok := set[qid]; ok {
+			if token == "new" {
+				// "new" is the complement: a question is new when it has no attempts.
+				//
+				// 「新题」是补集：没有作答记录才算新。
+				continue
+			}
+			out = append(out, qid)
+			continue
+		}
+		if token == "new" {
+			out = append(out, qid)
+		}
+	}
+	return out, nil
+}
+
+// QueryQuestions returns one page of questions for a filter, plus the resume checkpoint of its
+// scope. The candidate list is read as qids first so the status bucket can be applied in Go —
+// the user database is a different connection and cannot be joined.
+//
+// QueryQuestions 按筛选返回一页题目，以及该范围的续做断点。候选先以 qid 列表读出，
+// 使状态桶可以在 Go 里套用——用户库是另一个连接，无法 join。
+func (s *QuizV2Service) QueryQuestions(ctx context.Context, profileID string, req dto.QuizQueryReq) (*dto.QuizQuestionsResp, error) {
+	bankDB, err := s.bank()
+	if err != nil {
+		return nil, err
+	}
+	limit := req.Limit
+	if limit <= 0 {
+		limit = qv2DefaultLimit
+	}
+	limit = qv2ClampInt(limit, 1, qv2MaxLimit)
+	offset := req.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	// The status token is resolved before the candidate read because one of them — high
+	// frequency — is a bank column and changes the ORDER BY, while every other one is a
+	// per-profile bucket applied afterwards in Go.
+	//
+	// 状态词在读取候选之前解析，因为其中一个——高频——是题库的列并会改变 ORDER BY，
+	// 而其余每一个都是按档案的状态桶，随后在 Go 里套用。
+	token := qv2StatusToken(req.Status, req.Mode)
+	highFreq := token == "highfreq"
+	order := qv2DefaultOrder
+	if highFreq {
+		order = `COALESCE(dup_school_count, 1) DESC, COALESCE(sort_order, 0), qid`
+	}
+
+	build := func(useFTS bool) *qv2Where {
+		w := &qv2Where{}
+		if bank := strings.TrimSpace(req.Bank); bank != "" {
+			w.add("bank_key = ?", bank)
+		}
+		if sid := strings.TrimSpace(req.SubjectID); sid != "" {
+			w.add("(subject_id = ? OR subject_name = ?)", sid, sid)
+		}
+		if cid := strings.TrimSpace(req.ChapterID); cid != "" {
+			w.add("(chapter_id = ? OR chapter_name = ?)", cid, cid)
+		}
+		qv2ApplyModes(w, req.QModes, req.TypeStrs)
+		if req.Difficulty > 0 {
+			w.add("difficulty = ?", req.Difficulty)
+		}
+		if highFreq {
+			w.add("dup_school_count > 1")
+		}
+		if search := strings.TrimSpace(req.Query); search != "" {
+			cond, args := qv2SearchCond(search, useFTS)
+			w.add(cond, args...)
+		}
+		return w
+	}
+
+	search := strings.TrimSpace(req.Query)
+	useFTS := search != "" && qv2RuneLen(search) >= 3
+	qids, err := qv2CandidateQIDsOrdered(ctx, bankDB, build(useFTS), order)
+	if err != nil && useFTS {
+		// The FTS table may be missing or tokenised differently than expected; LIKE always
+		// works, so a broken index degrades the search instead of failing the page.
+		//
+		// FTS 表可能缺失、分词方式也可能与预期不同；LIKE 总是可用，因此索引坏了只是让搜索退化，
+		// 而不是让整页失败。
+		qids, err = qv2CandidateQIDsOrdered(ctx, bankDB, build(false), order)
+		useFTS = false
+	}
+	if err != nil {
+		return nil, err
+	}
+	if useFTS && len(qids) == 0 {
+		// An empty FTS result is indistinguishable from an index that does not tokenise
+		// Chinese the way we hope; one LIKE retry makes search work either way.
+		//
+		// 空的 FTS 结果与「索引没有按我们期望的方式切分中文」无法区分；
+		// 重试一次 LIKE 让搜索在两种情况下都能用。
+		if alt, altErr := qv2CandidateQIDsOrdered(ctx, bankDB, build(false), order); altErr == nil {
+			qids = alt
+		}
+	}
+
+	if !highFreq {
+		qids, err = s.qv2FilterByStatus(ctx, profileID, token, qids)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	resp := &dto.QuizQuestionsResp{
+		Total:     len(qids),
+		Offset:    offset,
+		Limit:     limit,
+		Questions: []dto.QuizQuestionDTO{},
+	}
+	if scopeKey := strings.TrimSpace(req.ScopeKey); scopeKey != "" {
+		cp, err := s.qv2LoadCheckpoint(ctx, profileID, scopeKey)
+		if err == nil && cp != nil {
+			resp.CheckpointQID = cp.LastQID
+			resp.CheckpointIndex = cp.LastIndex
+		}
+	}
+	if offset >= len(qids) {
+		return resp, nil
+	}
+	end := offset + limit
+	if end > len(qids) {
+		end = len(qids)
+	}
+	rows, err := qv2LoadQuestionsByQIDs(ctx, bankDB, qids[offset:end])
+	if err != nil {
+		return nil, err
+	}
+	questions, err := s.qv2Decorate(ctx, profileID, rows)
+	if err != nil {
+		return nil, err
+	}
+	resp.Questions = questions
+	return resp, nil
+}
+
+// ── Checkpoints ──────────────────────────────────────────────────────────────────────────
+
+// qv2Checkpoint is one resume point.
+//
+// qv2Checkpoint 是一个续做断点。
+type qv2Checkpoint struct {
+	LastQID   string
+	LastIndex int
+}
+
+func (s *QuizV2Service) qv2LoadCheckpoint(ctx context.Context, profileID, scopeKey string) (*qv2Checkpoint, error) {
+	db, err := s.user()
+	if err != nil {
+		return nil, err
+	}
+	var cp qv2Checkpoint
+	err = db.QueryRowContext(ctx,
+		`SELECT last_qid, last_index FROM quiz_checkpoints WHERE profile_id = ? AND scope_key = ?`,
+		profileID, scopeKey).Scan(&cp.LastQID, &cp.LastIndex)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &cp, nil
+}
+
+func (s *QuizV2Service) qv2SaveCheckpoint(ctx context.Context, profileID, scopeKey, qid string, index int) error {
+	if strings.TrimSpace(scopeKey) == "" {
+		return nil
+	}
+	db, err := s.user()
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO quiz_checkpoints (profile_id, scope_key, last_qid, last_index, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(profile_id, scope_key) DO UPDATE SET
+		   last_qid = excluded.last_qid,
+		   last_index = excluded.last_index,
+		   updated_at = excluded.updated_at`,
+		profileID, scopeKey, qid, index, time.Now().Unix())
+	return err
+}
+
+// ── Answering ────────────────────────────────────────────────────────────────────────────
+
+// qv2AnswerOutcome is what one graded answer produced.
+//
+// qv2AnswerOutcome 是一次判分产生的全部结果。
+type qv2AnswerOutcome struct {
+	State        dto.QuizUserStateDTO
+	Card         FSRSCard
+	HasCard      bool
+	FirstAttempt bool
+}
+
+// qv2ApplyAnswer folds one verdict into the profile's state (and, when withSRS is set, into the
+// memory card). Keeping this in one function is what makes a practice answer and an exam answer
+// agree on what "wrong" means.
+//
+// qv2ApplyAnswer 把一个判定折进档案状态（withSRS 为真时也折进记忆卡片）。
+// 把它集中在一个函数里，正是让练习作答与模考作答对「答错」的理解保持一致的原因。
+func (s *QuizV2Service) qv2ApplyAnswer(ctx context.Context, profileID, qid, choice string, correct bool,
+	rating int, now int64, withSRS bool) (*qv2AnswerOutcome, error) {
+
+	prev, err := s.qv2LoadState(ctx, profileID, qid)
+	if err != nil {
+		return nil, err
+	}
+	st := dto.QuizUserStateDTO{QID: qid}
+	if prev != nil {
+		st = *prev
+	}
+	out := &qv2AnswerOutcome{FirstAttempt: st.AttemptCount == 0}
+
+	st.AttemptCount++
+	st.LastChoice = choice
+	st.LastCorrect = correct
+	switch {
+	case correct:
+		st.Status = QuizStatusMastered
+		st.StreakCorrect++
+		// A question answered correctly leaves the wrong book: the book is a to-do list, not
+		// an archive. UpdateMeta can put it back by hand.
+		//
+		// 答对的题目离开错题本：错题本是一张待办清单，不是档案馆。需要归档时可用 UpdateMeta 手动放回。
+		st.IsWrongBook = false
+	case rating == FSRSRatingHard:
+		st.Status = QuizStatusFuzzy
+		st.StreakCorrect = 0
+		st.WrongCount++
+		st.IsWrongBook = true
+	default:
+		st.Status = QuizStatusWrong
+		st.StreakCorrect = 0
+		st.WrongCount++
+		st.IsWrongBook = true
+	}
+	st.UpdatedAt = now
+	if err := s.qv2SaveState(ctx, profileID, st); err != nil {
+		return nil, err
+	}
+	out.State = st
+
+	if withSRS {
+		card, err := s.qv2LoadCard(ctx, profileID, qid)
+		if err != nil {
+			return nil, err
+		}
+		next := FSRSSchedule(card, rating, now)
+		if err := s.qv2SaveCard(ctx, profileID, qid, next); err != nil {
+			return nil, err
+		}
+		out.Card = next
+		out.HasCard = true
+	}
+	return out, nil
+}
+
+// SubmitAnswer grades one practice answer. The verdict is computed here, never taken from the
+// client: the browser may say what it picked, it may not say whether it was right.
+//
+// SubmitAnswer 判一道练习作答。判定在这里算出，从不采信客户端：浏览器可以说它选了什么，
+// 但不能说它是否答对。
+func (s *QuizV2Service) SubmitAnswer(ctx context.Context, profileID string, req dto.QuizAnswerReq) (*dto.QuizAnswerResp, error) {
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" {
+		return nil, errors.New("quiz v2: profile id required")
+	}
+	qid := strings.TrimSpace(req.QID)
+	if qid == "" {
+		return nil, errors.New("quiz v2: qid required")
+	}
+	q, err := s.qv2BankQuestion(ctx, qid)
+	if err != nil {
+		return nil, err
+	}
+
+	rating := req.Rating
+	if rating < FSRSRatingAgain || rating > FSRSRatingEasy {
+		rating = 0
+	}
+	// Recite mode shows the answer first and asks the reader to grade themselves, so even an
+	// objective question is judged by the rating there rather than by a selection.
+	//
+	// 背诵模式先给答案、由读者自评，因此在那个模式下连客观题也按评分判定，而不是按选择判定。
+	recite := strings.EqualFold(strings.TrimSpace(req.Mode), "recite")
+	objective := !recite && !qv2IsSubjective(q.QMode, q.TypeStr)
+
+	var correct bool
+	if objective {
+		correct = qv2JudgeChoice(q.TypeStr, q.Answer, req.Choice)
+		if rating == 0 {
+			if correct {
+				rating = FSRSRatingGood
+			} else {
+				rating = FSRSRatingAgain
+			}
+		}
+	} else {
+		// A subjective question cannot be judged by a machine; the reader's own grade is the
+		// verdict, and an ungraded submission is treated as "good" rather than "wrong" so a
+		// client that forgets the rating does not silently fill the wrong book.
+		//
+		// 主观题机器判不了；读者自己的评分就是判定，而未评分提交按「良好」处理而不是「错」，
+		// 以免忘记传评分的客户端悄悄把错题本塞满。
+		if rating == 0 {
+			rating = FSRSRatingGood
+		}
+		correct = rating >= FSRSRatingGood
+	}
+
+	now := time.Now().Unix()
+	outcome, err := s.qv2ApplyAnswer(ctx, profileID, qid, req.Choice, correct, rating, now, true)
+	if err != nil {
+		return nil, err
+	}
+
+	if planID := strings.TrimSpace(req.PlanID); planID != "" {
+		newInc, reviewInc := 0, 0
+		// A scheduled review counts as a review even on the first attempt: the queue handed it
+		// out as one, and the daily quota must reflect what the reader actually did.
+		//
+		// 计划内的复习即使发生在第一次作答也计为复习：队列就是这样把它发出来的，
+		// 每日配额必须反映读者真正做了什么。
+		if outcome.FirstAttempt && !req.IsSRS {
+			newInc = 1
+		} else {
+			reviewInc = 1
+		}
+		correctInc, wrongInc := 0, 0
+		if correct {
+			correctInc = 1
+		} else {
+			wrongInc = 1
+		}
+		if err := s.qv2BumpDailyLog(ctx, profileID, planID, now, newInc, reviewInc, correctInc, wrongInc); err != nil {
+			s.logger.Warn("quiz v2: daily log update failed",
+				zap.String("profile", profileID), zap.String("plan", planID), zap.Error(err))
+		}
+	}
+	if err := s.qv2SaveCheckpoint(ctx, profileID, req.ScopeKey, qid, req.Index); err != nil {
+		s.logger.Warn("quiz v2: checkpoint update failed", zap.String("profile", profileID), zap.Error(err))
+	}
+
+	resp := &dto.QuizAnswerResp{
+		QID:           qid,
+		Correct:       correct,
+		CorrectAnswer: q.Answer,
+		UserState:     outcome.State,
+	}
+	if outcome.HasCard {
+		resp.SRS = qv2CardDTO(qid, outcome.Card, now)
+	}
+	return resp, nil
+}
+
+// qv2BumpDailyLog adds today's counts to a plan's log. The upsert adds rather than overwrites,
+// so concurrent answers cannot lose one another's increments.
+//
+// qv2BumpDailyLog 把今日计数累加到计划的日志里。upsert 是相加而不是覆盖，
+// 因此并发的作答不会互相吞掉对方的增量。
+func (s *QuizV2Service) qv2BumpDailyLog(ctx context.Context, profileID, planID string, now int64,
+	newInc, reviewInc, correctInc, wrongInc int) error {
+	db, err := s.user()
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO quiz_plan_daily_logs
+		   (profile_id, plan_id, day_ymd, new_done, review_done, correct_done, wrong_done)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(profile_id, plan_id, day_ymd) DO UPDATE SET
+		   new_done = new_done + excluded.new_done,
+		   review_done = review_done + excluded.review_done,
+		   correct_done = correct_done + excluded.correct_done,
+		   wrong_done = wrong_done + excluded.wrong_done`,
+		profileID, planID, qv2Today(now), newInc, reviewInc, correctInc, wrongInc)
+	return err
+}
+
+// AdjustSRS re-grades a card without answering the question again.
+//
+// AdjustSRS 在不重新作答的情况下重判一张卡片。
+func (s *QuizV2Service) AdjustSRS(ctx context.Context, profileID string, req dto.QuizSRSAdjustReq) (*dto.QuizSRSCardDTO, error) {
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" {
+		return nil, errors.New("quiz v2: profile id required")
+	}
+	qid := strings.TrimSpace(req.QID)
+	if qid == "" {
+		return nil, errors.New("quiz v2: qid required")
+	}
+	if req.Rating < FSRSRatingAgain || req.Rating > FSRSRatingEasy {
+		return nil, fmt.Errorf("quiz v2: rating must be 1..4, got %d", req.Rating)
+	}
+	card, err := s.qv2LoadCard(ctx, profileID, qid)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	next := FSRSSchedule(card, req.Rating, now)
+	if err := s.qv2SaveCard(ctx, profileID, qid, next); err != nil {
+		return nil, err
+	}
+
+	// Keep the status badge honest: re-grading a question as "again" must show up as wrong,
+	// and re-grading it as "easy" must clear the wrong book. The row is only touched when it
+	// already exists — an adjust is not an attempt, so it must not invent one.
+	//
+	// 让状态角标保持诚实：把题重判为「重来」必须显示为错题，重判为「太简单」必须清掉错题本。
+	// 只在状态行已存在时更新——重判不是一次作答，不该凭空造出一次。
+	if st, err := s.qv2LoadState(ctx, profileID, qid); err == nil && st != nil {
+		switch {
+		case req.Rating >= FSRSRatingGood:
+			st.Status = QuizStatusMastered
+			st.IsWrongBook = false
+		case req.Rating == FSRSRatingHard:
+			st.Status = QuizStatusFuzzy
+			st.IsWrongBook = true
+		default:
+			st.Status = QuizStatusWrong
+			st.IsWrongBook = true
+		}
+		st.UpdatedAt = now
+		if err := s.qv2SaveState(ctx, profileID, *st); err != nil {
+			return nil, err
+		}
+	}
+	return qv2CardDTO(qid, next, now), nil
+}
+
+// UpdateMeta edits the flags and the note of one question. Pointers mean "leave it alone" when
+// nil, which is what lets the favourite button and the note box save independently.
+//
+// UpdateMeta 编辑一道题的标记与笔记。指针为 nil 表示「不要动」，
+// 这正是收藏按钮与笔记框能各自独立保存的原因。
+func (s *QuizV2Service) UpdateMeta(ctx context.Context, profileID string, req dto.QuizMetaReq) (*dto.QuizUserStateDTO, error) {
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" {
+		return nil, errors.New("quiz v2: profile id required")
+	}
+	qid := strings.TrimSpace(req.QID)
+	if qid == "" {
+		return nil, errors.New("quiz v2: qid required")
+	}
+	st, err := s.qv2LoadState(ctx, profileID, qid)
+	if err != nil {
+		return nil, err
+	}
+	if st == nil {
+		st = &dto.QuizUserStateDTO{QID: qid, Status: QuizStatusUndone}
+	}
+	if req.IsFavorite != nil {
+		st.IsFavorite = *req.IsFavorite
+	}
+	if req.IsWrongBook != nil {
+		st.IsWrongBook = *req.IsWrongBook
+	}
+	if req.NoteText != nil {
+		st.NoteText = *req.NoteText
+	}
+	st.UpdatedAt = time.Now().Unix()
+	if err := s.qv2SaveState(ctx, profileID, *st); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+// qv2DefaultPrefs is what a reader gets before touching any setting.
+//
+// qv2DefaultPrefs 是读者在动过任何设置之前得到的偏好。
+func qv2DefaultPrefs() dto.QuizUserPrefs {
+	return dto.QuizUserPrefs{
+		AutoNext:       true,
+		ShuffleOptions: false,
+		FontSize:       "md",
+		ReciteDefault:  false,
+	}
+}
+
+// SavePrefs stores the preference blob. Unknown fields are preserved because the whole JSON is
+// replaced with what the client sent, which is what a settings panel expects.
+//
+// SavePrefs 保存偏好块。未知字段会随客户端发来的整份 JSON 一起替换，这正是设置面板的预期行为。
+func (s *QuizV2Service) SavePrefs(ctx context.Context, profileID string, prefs dto.QuizUserPrefs) error {
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" {
+		return errors.New("quiz v2: profile id required")
+	}
+	if strings.TrimSpace(prefs.FontSize) == "" {
+		prefs.FontSize = "md"
+	}
+	raw, err := json.Marshal(prefs)
+	if err != nil {
+		return err
+	}
+	db, err := s.user()
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO quiz_user_prefs (profile_id, prefs_json, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(profile_id) DO UPDATE SET
+		   prefs_json = excluded.prefs_json,
+		   updated_at = excluded.updated_at`,
+		profileID, string(raw), time.Now().Unix())
+	return err
+}
+
+// qv2LoadPrefs reads the preference blob, filling missing fields with the defaults so a blob
+// written by an older build still yields a complete struct.
+//
+// qv2LoadPrefs 读取偏好块，缺失字段用默认值补齐，使旧版本写下的块仍得到完整结构体。
+func (s *QuizV2Service) qv2LoadPrefs(ctx context.Context, profileID string) (dto.QuizUserPrefs, error) {
+	prefs := qv2DefaultPrefs()
+	db, err := s.user()
+	if err != nil {
+		return prefs, err
+	}
+	var raw string
+	err = db.QueryRowContext(ctx, `SELECT prefs_json FROM quiz_user_prefs WHERE profile_id = ?`, profileID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return prefs, nil
+	}
+	if err != nil {
+		return prefs, err
+	}
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &prefs)
+	}
+	if strings.TrimSpace(prefs.FontSize) == "" {
+		prefs.FontSize = "md"
+	}
+	return prefs, nil
+}
+
+// ── Plans ────────────────────────────────────────────────────────────────────────────────
+
+// qv2PlanRow is the stored form of a plan.
+//
+// qv2PlanRow 是计划的存储形态。
+type qv2PlanRow struct {
+	PlanID       string
+	Name         string
+	ScopeJSON    string
+	QModesJSON   string
+	TypeStrsJSON string
+	DailyNew     int
+	DailyReview  int
+	IsActive     int
+	CreatedAt    int64
+	UpdatedAt    int64
+}
+
+// qv2PlanDTO converts the stored row to the wire form, parsing the three JSON columns
+// defensively: a hand-edited database must not break the plan list.
+//
+// qv2PlanDTO 把存储行转成传输形态，防御性解析三个 JSON 列：手工改过的数据库不该让计划列表崩掉。
+func (r qv2PlanRow) qv2PlanDTO() dto.QuizPlanDTO {
+	out := dto.QuizPlanDTO{
+		PlanID:      r.PlanID,
+		Name:        r.Name,
+		Scope:       dto.QuizPlanScope{Banks: []string{}, Subjects: []string{}, Chapters: []string{}},
+		QModes:      []int{},
+		TypeStrs:    []string{},
+		DailyNew:    r.DailyNew,
+		DailyReview: r.DailyReview,
+		IsActive:    r.IsActive != 0,
+		CreatedAt:   r.CreatedAt,
+		UpdatedAt:   r.UpdatedAt,
+	}
+	if strings.TrimSpace(r.ScopeJSON) != "" {
+		_ = json.Unmarshal([]byte(r.ScopeJSON), &out.Scope)
+	}
+	if out.Scope.Banks == nil {
+		out.Scope.Banks = []string{}
+	}
+	if out.Scope.Subjects == nil {
+		out.Scope.Subjects = []string{}
+	}
+	if out.Scope.Chapters == nil {
+		out.Scope.Chapters = []string{}
+	}
+	if strings.TrimSpace(r.QModesJSON) != "" {
+		_ = json.Unmarshal([]byte(r.QModesJSON), &out.QModes)
+	}
+	if out.QModes == nil {
+		out.QModes = []int{}
+	}
+	if strings.TrimSpace(r.TypeStrsJSON) != "" {
+		_ = json.Unmarshal([]byte(r.TypeStrsJSON), &out.TypeStrs)
+	}
+	if out.TypeStrs == nil {
+		out.TypeStrs = []string{}
+	}
+	return out
+}
+
+// qv2LoadPlanRows reads every plan of a profile, active first and then newest, which is the
+// order the plan switcher shows.
+//
+// qv2LoadPlanRows 读取一个档案的全部计划，当前计划在前、其余按新到旧，正是计划切换器的展示顺序。
+func (s *QuizV2Service) qv2LoadPlanRows(ctx context.Context, profileID string) ([]qv2PlanRow, error) {
+	db, err := s.user()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT plan_id, name, scope_json, q_modes_json, type_strs_json, daily_new, daily_review,
+		        is_active, created_at, updated_at
+		   FROM quiz_plans WHERE profile_id = ?
+		  ORDER BY is_active DESC, updated_at DESC, plan_id`, profileID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]qv2PlanRow, 0, 8)
+	for rows.Next() {
+		var r qv2PlanRow
+		if err := rows.Scan(&r.PlanID, &r.Name, &r.ScopeJSON, &r.QModesJSON, &r.TypeStrsJSON,
+			&r.DailyNew, &r.DailyReview, &r.IsActive, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// qv2LoadPlanRow reads one plan, returning nil when it does not exist for this profile. The
+// profile is part of the WHERE clause, so a plan id from another profile simply does not exist.
+//
+// qv2LoadPlanRow 读取一个计划，不属于本档案时返回 nil。profile 在 WHERE 里，
+// 因此别的档案的计划 id 在这里就是不存在。
+func (s *QuizV2Service) qv2LoadPlanRow(ctx context.Context, profileID, planID string) (*qv2PlanRow, error) {
+	planID = strings.TrimSpace(planID)
+	if planID == "" {
+		return nil, nil
+	}
+	db, err := s.user()
+	if err != nil {
+		return nil, err
+	}
+	var r qv2PlanRow
+	err = db.QueryRowContext(ctx,
+		`SELECT plan_id, name, scope_json, q_modes_json, type_strs_json, daily_new, daily_review,
+		        is_active, created_at, updated_at
+		   FROM quiz_plans WHERE profile_id = ? AND plan_id = ?`, profileID, planID).
+		Scan(&r.PlanID, &r.Name, &r.ScopeJSON, &r.QModesJSON, &r.TypeStrsJSON, &r.DailyNew,
+			&r.DailyReview, &r.IsActive, &r.CreatedAt, &r.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// qv2PlanScopeQIDs returns the ordered qids a plan covers.
+//
+// qv2PlanScopeQIDs 返回一个计划覆盖的有序 qid。
+func (s *QuizV2Service) qv2PlanScopeQIDs(ctx context.Context, plan dto.QuizPlanDTO) ([]string, error) {
+	bankDB, err := s.bank()
+	if err != nil {
+		return nil, err
+	}
+	w := &qv2Where{}
+	qv2ApplyScope(w, "", plan.Scope)
+	qv2ApplyModes(w, plan.QModes, plan.TypeStrs)
+	return qv2CandidateQIDs(ctx, bankDB, w)
+}
+
+// qv2TodayLog reads today's counters for one plan.
+//
+// qv2TodayLog 读取一个计划今日的计数。
+func (s *QuizV2Service) qv2TodayLog(ctx context.Context, profileID, planID string, now int64) (newDone, reviewDone, correctDone, wrongDone int, err error) {
+	db, err := s.user()
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	err = db.QueryRowContext(ctx,
+		`SELECT COALESCE(new_done, 0), COALESCE(review_done, 0), COALESCE(correct_done, 0),
+		        COALESCE(wrong_done, 0)
+		   FROM quiz_plan_daily_logs WHERE profile_id = ? AND plan_id = ? AND day_ymd = ?`,
+		profileID, planID, qv2Today(now)).
+		Scan(&newDone, &reviewDone, &correctDone, &wrongDone)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, 0, 0, nil
+	}
+	return newDone, reviewDone, correctDone, wrongDone, err
+}
+
+// qv2PlanStats fills in a plan's live progress against a snapshot taken once per request.
+//
+// qv2PlanStats 用每请求取一次的快照填充计划的实时进度。
+func (s *QuizV2Service) qv2PlanStats(ctx context.Context, profileID string, row qv2PlanRow,
+	snap *qv2UserSnapshot) (dto.QuizPlanDTO, error) {
+
+	out := row.qv2PlanDTO()
+	scopeQIDs, err := s.qv2PlanScopeQIDs(ctx, out)
+	if err != nil {
+		return out, err
+	}
+	out.TotalInScope = len(scopeQIDs)
+	for _, qid := range scopeQIDs {
+		if st, ok := snap.states[qid]; ok && st.Attempts > 0 {
+			out.LearnedCount++
+		}
+		if _, ok := snap.due[qid]; ok {
+			out.DueCount++
+		}
+	}
+	now := time.Now().Unix()
+	newDone, reviewDone, correctDone, wrongDone, err := s.qv2TodayLog(ctx, profileID, row.PlanID, now)
+	if err != nil {
+		return out, err
+	}
+	out.TodayNewDone = newDone
+	out.TodayReviewDone = reviewDone
+	out.TodayCorrect = correctDone
+	out.TodayWrong = wrongDone
+	return out, nil
+}
+
+// ListPlans returns every plan with its progress.
+//
+// ListPlans 返回全部计划及其进度。
+func (s *QuizV2Service) ListPlans(ctx context.Context, profileID string) ([]dto.QuizPlanDTO, error) {
+	rows, err := s.qv2LoadPlanRows(ctx, profileID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]dto.QuizPlanDTO, 0, len(rows))
+	if len(rows) == 0 {
+		return out, nil
+	}
+	snap, err := s.qv2LoadSnapshot(ctx, profileID)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		d, err := s.qv2PlanStats(ctx, profileID, row, snap)
+		if err != nil {
+			// A plan whose scope cannot be counted (bank replaced, table missing) is still a
+			// plan the reader can edit; report it with zero progress rather than failing the list.
+			//
+			// 范围数不出来的计划（题库被替换、表缺失）仍是读者可以编辑的计划；
+			// 以零进度报告它，而不是让整个列表失败。
+			s.logger.Warn("quiz v2: plan stats failed", zap.String("plan", row.PlanID), zap.Error(err))
+			d = row.qv2PlanDTO()
+		}
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+// UpsertPlan creates or updates a plan and optionally makes it active.
+//
+// UpsertPlan 新建或更新一个计划，并可把它设为当前计划。
+func (s *QuizV2Service) UpsertPlan(ctx context.Context, profileID string, req dto.QuizPlanUpsertReq) (*dto.QuizPlanDTO, error) {
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" {
+		return nil, errors.New("quiz v2: profile id required")
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = "未命名计划"
+	}
+	scope := dto.QuizPlanScope{
+		Banks:    qv2TrimList(req.Scope.Banks),
+		Subjects: qv2TrimList(req.Scope.Subjects),
+		Chapters: qv2TrimList(req.Scope.Chapters),
+	}
+	qModes := req.QModes
+	if qModes == nil {
+		qModes = []int{}
+	}
+	typeStrs := qv2TrimList(req.TypeStrs)
+	if typeStrs == nil {
+		typeStrs = []string{}
+	}
+	dailyNew := req.DailyNew
+	dailyReview := req.DailyReview
+	if dailyNew <= 0 && dailyReview <= 0 {
+		dailyNew, dailyReview = 20, 60
+	}
+	dailyNew = qv2ClampInt(dailyNew, 0, 500)
+	dailyReview = qv2ClampInt(dailyReview, 0, 1000)
+
+	scopeJSON, _ := json.Marshal(scope)
+	modesJSON, _ := json.Marshal(qModes)
+	typesJSON, _ := json.Marshal(typeStrs)
+
+	now := time.Now().Unix()
+	planID := strings.TrimSpace(req.PlanID)
+	db, err := s.user()
+	if err != nil {
+		return nil, err
+	}
+	createdAt := now
+	if planID == "" {
+		planID = uuid.NewString()
+	} else if existing, err := s.qv2LoadPlanRow(ctx, profileID, planID); err != nil {
+		return nil, err
+	} else if existing != nil {
+		createdAt = existing.CreatedAt
+	}
+
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO quiz_plans
+		   (plan_id, profile_id, name, scope_json, q_modes_json, type_strs_json, daily_new,
+		    daily_review, is_active, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+		 ON CONFLICT(plan_id) DO UPDATE SET
+		   name = excluded.name,
+		   scope_json = excluded.scope_json,
+		   q_modes_json = excluded.q_modes_json,
+		   type_strs_json = excluded.type_strs_json,
+		   daily_new = excluded.daily_new,
+		   daily_review = excluded.daily_review,
+		   updated_at = excluded.updated_at
+		 WHERE quiz_plans.profile_id = excluded.profile_id`,
+		planID, profileID, name, string(scopeJSON), string(modesJSON), string(typesJSON),
+		dailyNew, dailyReview, createdAt, now); err != nil {
+		return nil, err
+	}
+
+	if req.SetActive {
+		if err := s.SetActivePlan(ctx, profileID, planID); err != nil {
+			return nil, err
+		}
+	}
+	row, err := s.qv2LoadPlanRow(ctx, profileID, planID)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil {
+		return nil, fmt.Errorf("quiz v2: plan %q could not be stored", planID)
+	}
+	snap, err := s.qv2LoadSnapshot(ctx, profileID)
+	if err != nil {
+		return nil, err
+	}
+	d, err := s.qv2PlanStats(ctx, profileID, *row, snap)
+	if err != nil {
+		d = row.qv2PlanDTO()
+	}
+	return &d, nil
+}
+
+// DeletePlan removes a plan and its daily logs. The logs go with it because they are keyed by
+// plan id and would otherwise accumulate as orphans.
+//
+// DeletePlan 删除一个计划及其每日日志。日志随之删除，因为它们以计划 id 为键，
+// 否则会作为孤儿不断堆积。
+func (s *QuizV2Service) DeletePlan(ctx context.Context, profileID, planID string) error {
+	profileID = strings.TrimSpace(profileID)
+	planID = strings.TrimSpace(planID)
+	if profileID == "" || planID == "" {
+		return errors.New("quiz v2: profile id and plan id required")
+	}
+	db, err := s.user()
+	if err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx,
+		`DELETE FROM quiz_plan_daily_logs WHERE profile_id = ? AND plan_id = ?`, profileID, planID); err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx,
+		`DELETE FROM quiz_plans WHERE profile_id = ? AND plan_id = ?`, profileID, planID)
+	return err
+}
+
+// SetActivePlan makes one plan active and clears the flag on the rest. Two statements rather
+// than a transaction: the user database has a single connection, and a transaction that then
+// ran another helper would deadlock on itself.
+//
+// SetActivePlan 把一个计划设为当前并清掉其余的标记。用两条语句而不是事务：
+// 用户库只有一个连接，事务里再调用别的辅助函数会把自己锁死。
+func (s *QuizV2Service) SetActivePlan(ctx context.Context, profileID, planID string) error {
+	profileID = strings.TrimSpace(profileID)
+	planID = strings.TrimSpace(planID)
+	if profileID == "" || planID == "" {
+		return errors.New("quiz v2: profile id and plan id required")
+	}
+	row, err := s.qv2LoadPlanRow(ctx, profileID, planID)
+	if err != nil {
+		return err
+	}
+	if row == nil {
+		return fmt.Errorf("quiz v2: plan %q not found", planID)
+	}
+	db, err := s.user()
+	if err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx,
+		`UPDATE quiz_plans SET is_active = 0 WHERE profile_id = ? AND is_active = 1`, profileID); err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx,
+		`UPDATE quiz_plans SET is_active = 1, updated_at = ? WHERE profile_id = ? AND plan_id = ?`,
+		time.Now().Unix(), profileID, planID)
+	return err
+}
+
+// EstimatePlanScope counts the questions a scope would cover, so the plan editor can say
+// "这个范围有 1234 题" before the reader commits to it.
+//
+// EstimatePlanScope 统计一个范围会覆盖多少题，使计划编辑器在读者确认之前就能说「这个范围有 1234 题」。
+func (s *QuizV2Service) EstimatePlanScope(ctx context.Context, scope dto.QuizPlanScope, qModes []int, typeStrs []string) (int, error) {
+	bankDB, err := s.bank()
+	if err != nil {
+		return 0, err
+	}
+	w := &qv2Where{}
+	qv2ApplyScope(w, "", scope)
+	qv2ApplyModes(w, qModes, typeStrs)
+	var n int
+	err = bankDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM quiz_questions`+w.clause(), w.args...).Scan(&n)
+	return n, err
+}
+
+// qv2Interleave weaves reviews and new questions the way a vocabulary app does: the most
+// urgent few reviews first, then a proportional mix so neither pile is exhausted before the
+// other.
+//
+// qv2Interleave 像背单词软件那样把复习题与新题编织起来：最紧迫的几道复习题先出，
+// 然后按比例混合，使两堆都不会在另一堆之前被耗尽。
+func qv2Interleave(review, fresh []string) []string {
+	out := make([]string, 0, len(review)+len(fresh))
+	ri, ni := 0, 0
+	for i := 0; i < 3 && ri < len(review); i++ {
+		out = append(out, review[ri])
+		ri++
+	}
+	ratio := 0.0
+	if total := len(review) + len(fresh); total > 0 {
+		ratio = float64(len(review)) / float64(total)
+	}
+	for ri < len(review) || ni < len(fresh) {
+		switch {
+		case ri >= len(review):
+			out = append(out, fresh[ni])
+			ni++
+		case ni >= len(fresh):
+			out = append(out, review[ri])
+			ri++
+		default:
+			// Compare how many reviews should have appeared by now with how many have.
+			//
+			// 比较「到目前为止应该出现多少复习题」与「实际出现了多少」。
+			want := float64(ri+ni+1) * ratio
+			if float64(ri) < want {
+				out = append(out, review[ri])
+				ri++
+			} else {
+				out = append(out, fresh[ni])
+				ni++
+			}
+		}
+	}
+	return out
+}
+
+// qv2GroupAdjacent pulls the members of a shared-stem group together without disturbing the
+// rest of the order. A case cluster split across ten other questions is unreadable, so
+// adjacency wins over the exact interleaving.
+//
+// qv2GroupAdjacent 把同一共用题干题组的成员拉到一起，同时不打乱其余顺序。
+// 被十道其他题隔开的病例串题无法阅读，因此相邻优先于精确穿插。
+func qv2GroupAdjacent(order []string, groupOf map[string]string) []string {
+	used := make(map[string]bool, len(order))
+	out := make([]string, 0, len(order))
+	for _, qid := range order {
+		if used[qid] {
+			continue
+		}
+		used[qid] = true
+		out = append(out, qid)
+		g := groupOf[qid]
+		if g == "" {
+			continue
+		}
+		for _, other := range order {
+			if used[other] || groupOf[other] != g {
+				continue
+			}
+			used[other] = true
+			out = append(out, other)
+		}
+	}
+	return out
+}
+
+// GetPlanQueue builds today's queue for one plan.
+//
+// GetPlanQueue 为一个计划构建今日队列。
+func (s *QuizV2Service) GetPlanQueue(ctx context.Context, profileID, planID string) (*dto.QuizPlanQueueResp, error) {
+	profileID = strings.TrimSpace(profileID)
+	row, err := s.qv2LoadPlanRow(ctx, profileID, planID)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil {
+		return nil, fmt.Errorf("quiz v2: plan %q not found", planID)
+	}
+	bankDB, err := s.bank()
+	if err != nil {
+		return nil, err
+	}
+	snap, err := s.qv2LoadSnapshot(ctx, profileID)
+	if err != nil {
+		return nil, err
+	}
+	planDTO, err := s.qv2PlanStats(ctx, profileID, *row, snap)
+	if err != nil {
+		return nil, err
+	}
+	scopeQIDs, err := s.qv2PlanScopeQIDs(ctx, planDTO)
+	if err != nil {
+		return nil, err
+	}
+
+	remReview := row.DailyReview - planDTO.TodayReviewDone
+	if remReview < 0 {
+		remReview = 0
+	}
+	remNew := row.DailyNew - planDTO.TodayNewDone
+	if remNew < 0 {
+		remNew = 0
+	}
+
+	due := make([]string, 0, len(snap.due))
+	for _, qid := range scopeQIDs {
+		if _, ok := snap.due[qid]; ok {
+			due = append(due, qid)
+		}
+	}
+	sort.SliceStable(due, func(i, j int) bool { return snap.due[due[i]] < snap.due[due[j]] })
+	if len(due) > remReview {
+		due = due[:remReview]
+	}
+
+	fresh := make([]string, 0, remNew)
+	for _, qid := range scopeQIDs {
+		if _, ok := snap.cards[qid]; ok {
+			continue
+		}
+		fresh = append(fresh, qid)
+		if len(fresh) >= remNew {
+			break
+		}
+	}
+
+	order := qv2Interleave(due, fresh)
+	if len(order) > 0 {
+		rows, err := qv2LoadQuestionsByQIDs(ctx, bankDB, order)
+		if err != nil {
+			return nil, err
+		}
+		groupOf := make(map[string]string, len(rows))
+		for _, r := range rows {
+			if strings.TrimSpace(r.GroupKey) != "" {
+				groupOf[r.QID] = r.GroupKey
+			}
+		}
+		order = qv2GroupAdjacent(order, groupOf)
+	}
+	rows, err := qv2LoadQuestionsByQIDs(ctx, bankDB, order)
+	if err != nil {
+		return nil, err
+	}
+	questions, err := s.qv2Decorate(ctx, profileID, rows)
+	if err != nil {
+		return nil, err
+	}
+	return &dto.QuizPlanQueueResp{
+		Plan:        planDTO,
+		ReviewCount: len(due),
+		NewCount:    len(fresh),
+		Questions:   questions,
+	}, nil
+}
+
+// ── Mock exams ───────────────────────────────────────────────────────────────────────────
+
+// StartExam assembles a paper. The paper is not stored yet: an abandoned exam must not appear
+// in history, and the submit request carries everything needed to grade it.
+//
+// StartExam 组装一份试卷。此时还不落库：中途放弃的模考不该出现在历史里，
+// 而提交请求本身携带了判分所需的一切。
+func (s *QuizV2Service) StartExam(ctx context.Context, profileID string, req dto.QuizExamStartReq) (*dto.QuizExamStartResp, error) {
+	bankDB, err := s.bank()
+	if err != nil {
+		return nil, err
+	}
+	w := &qv2Where{}
+	if bank := strings.TrimSpace(req.Bank); bank != "" {
+		w.add("bank_key = ?", bank)
+	}
+	if sid := strings.TrimSpace(req.SubjectID); sid != "" {
+		w.add("(subject_id = ? OR subject_name = ?)", sid, sid)
+	}
+	if cid := strings.TrimSpace(req.ChapterID); cid != "" {
+		w.add("(chapter_id = ? OR chapter_name = ?)", cid, cid)
+	}
+	qv2ApplyModes(w, req.QModes, nil)
+
+	qids, err := qv2CandidateQIDs(ctx, bankDB, w)
+	if err != nil {
+		return nil, err
+	}
+	count := req.Count
+	if count <= 0 {
+		count = 100
+	}
+	count = qv2ClampInt(count, 1, 300)
+	rand.Shuffle(len(qids), func(i, j int) { qids[i], qids[j] = qids[j], qids[i] })
+	if len(qids) > count {
+		qids = qids[:count]
+	}
+	rows, err := qv2LoadQuestionsByQIDs(ctx, bankDB, qids)
+	if err != nil {
+		return nil, err
+	}
+	questions, err := s.qv2Decorate(ctx, profileID, rows)
+	if err != nil {
+		return nil, err
+	}
+	durationMin := req.DurationMin
+	if durationMin <= 0 {
+		durationMin = 60
+	}
+	durationMin = qv2ClampInt(durationMin, 1, 600)
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = "模拟考试"
+	}
+	return &dto.QuizExamStartResp{
+		SessionSeed: uuid.NewString(),
+		Title:       title,
+		Mode:        strings.TrimSpace(req.Mode),
+		DurationSec: durationMin * 60,
+		TotalCount:  len(questions),
+		Questions:   questions,
+	}, nil
+}
+
+// SubmitExam grades a paper, folds every question into the profile's state and records the
+// session. Objective questions are judged from the bank's answer; subjective ones use the
+// reader's own grade. No memory card is touched: an exam is a measurement, not a rehearsal.
+//
+// SubmitExam 判一份试卷，把每道题折进档案状态并记录本次模考。客观题按题库答案判定，
+// 主观题用读者自己的评分。不触碰记忆卡片：模考是一次测量，不是一次排练。
+func (s *QuizV2Service) SubmitExam(ctx context.Context, profileID string, req dto.QuizExamSubmitReq) (*dto.QuizExamResultResp, error) {
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" {
+		return nil, errors.New("quiz v2: profile id required")
+	}
+	bankDB, err := s.bank()
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(req.Answers)+len(req.SelfRatings))
+	for qid := range req.Answers {
+		if q := strings.TrimSpace(qid); q != "" {
+			seen[q] = struct{}{}
+		}
+	}
+	for qid := range req.SelfRatings {
+		if q := strings.TrimSpace(qid); q != "" {
+			seen[q] = struct{}{}
+		}
+	}
+	// The paper itself, not just the answers: a question the reader never touched is still
+	// part of the exam and must be graded wrong. Without this the paper silently shrinks to
+	// what was answered, and the accuracy becomes "accuracy of the questions I answered".
+	//
+	// 整张卷子，而不只是答案：读者完全没碰过的题仍是这场考试的一部分，必须计为错。
+	// 没有这一段，卷子会悄悄缩成「我答过的题」，正确率也就变成「已答题的正确率」。
+	for _, qid := range req.QIDs {
+		if q := strings.TrimSpace(qid); q != "" {
+			seen[q] = struct{}{}
+		}
+	}
+	qids := make([]string, 0, len(seen))
+	for qid := range seen {
+		qids = append(qids, qid)
+	}
+	sort.Strings(qids)
+
+	rows, err := qv2LoadQuestionsByQIDs(ctx, bankDB, qids)
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now().Unix()
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = "模拟考试"
+	}
+	result := &dto.QuizExamResultResp{
+		Title:       title,
+		Mode:        strings.TrimSpace(req.Mode),
+		DurationSec: req.DurationSec,
+		WrongQIDs:   []string{},
+		TypeStats:   []dto.QuizExamTypeStatDTO{},
+		CreatedAt:   now,
+	}
+	typeIndex := make(map[string]int, 8)
+	for _, row := range rows {
+		objective := !qv2IsSubjective(row.QMode, row.TypeStr)
+		choice := req.Answers[row.QID]
+		rating := req.SelfRatings[row.QID]
+		correct := false
+		if objective {
+			result.ObjectiveCount++
+			if strings.TrimSpace(choice) != "" {
+				result.AnsweredCount++
+				if qv2JudgeChoice(row.TypeStr, row.Answer, choice) {
+					correct = true
+				}
+			}
+			if rating < FSRSRatingAgain || rating > FSRSRatingEasy {
+				if correct {
+					rating = FSRSRatingGood
+				} else {
+					rating = FSRSRatingAgain
+				}
+			}
+		} else {
+			result.SubjectiveCount++
+			if rating >= FSRSRatingAgain && rating <= FSRSRatingEasy {
+				result.AnsweredCount++
+				correct = rating >= FSRSRatingGood
+			} else if strings.TrimSpace(choice) != "" {
+				// A subjective question answered with text cannot be machine-judged; it counts
+				// as answered but not correct, which is the honest reading of "unrated".
+				//
+				// 用文字作答的主观题机器判不了；它算已作答但不计正确，这是对「未评分」诚实的读法。
+				result.AnsweredCount++
+			}
+		}
+		if correct {
+			result.CorrectCount++
+			if objective {
+				result.ObjectiveCorrect++
+			}
+		} else {
+			result.WrongQIDs = append(result.WrongQIDs, row.QID)
+		}
+
+		key := strings.TrimSpace(row.TypeStr)
+		if key == "" {
+			key = "未分类"
+		}
+		idx, ok := typeIndex[key]
+		if !ok {
+			idx = len(result.TypeStats)
+			typeIndex[key] = idx
+			result.TypeStats = append(result.TypeStats, dto.QuizExamTypeStatDTO{TypeStr: key})
+		}
+		result.TypeStats[idx].Total++
+		if correct {
+			result.TypeStats[idx].Correct++
+		}
+
+		if _, err := s.qv2ApplyAnswer(ctx, profileID, row.QID, choice, correct, rating, now, false); err != nil {
+			return nil, err
+		}
+	}
+
+	result.TotalCount = len(rows)
+	result.WrongCount = len(result.WrongQIDs)
+	if result.TotalCount > 0 {
+		result.Accuracy = qv2Round2(float64(result.CorrectCount) / float64(result.TotalCount))
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"qids":        qids,
+		"answers":     req.Answers,
+		"selfRatings": req.SelfRatings,
+	})
+	sessionID := uuid.NewString()
+	db, err := s.user()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO quiz_exam_sessions
+		   (session_id, profile_id, title, mode, total_count, correct_count, answered_count,
+		    duration_sec, payload_json, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sessionID, profileID, result.Title, result.Mode, result.TotalCount, result.CorrectCount,
+		result.AnsweredCount, result.DurationSec, string(payload), now); err != nil {
+		return nil, err
+	}
+	result.SessionID = sessionID
+	return result, nil
+}
+
+// ListExamHistory returns the most recent sessions.
+//
+// ListExamHistory 返回最近的模考记录。
+func (s *QuizV2Service) ListExamHistory(ctx context.Context, profileID string, limit int) ([]dto.QuizExamSessionDTO, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	limit = qv2ClampInt(limit, 1, 200)
+	db, err := s.user()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT session_id, title, mode, total_count, answered_count, correct_count, duration_sec,
+		        created_at
+		   FROM quiz_exam_sessions WHERE profile_id = ?
+		  ORDER BY created_at DESC, session_id DESC LIMIT ?`, profileID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]dto.QuizExamSessionDTO, 0, limit)
+	for rows.Next() {
+		var d dto.QuizExamSessionDTO
+		if err := rows.Scan(&d.SessionID, &d.Title, &d.Mode, &d.TotalCount, &d.AnsweredCount,
+			&d.CorrectCount, &d.DurationSec, &d.CreatedAt); err != nil {
+			return nil, err
+		}
+		if d.TotalCount > 0 {
+			d.Accuracy = qv2Round2(float64(d.CorrectCount) / float64(d.TotalCount))
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// ── Local wrong-book migration ───────────────────────────────────────────────────────────
+
+// qv2MatchLocalItem resolves a locally stored item to a bank qid: by qid, then by raw id, then
+// by exact stem. The stem fallback is what rescues an item stored before qids existed.
+//
+// qv2MatchLocalItem 把本地存储的条目解析成题库 qid：先按 qid，再按 raw id，最后按题干精确匹配。
+// 题干兜底正是挽救 qid 出现之前存下的条目的方式。
+func (s *QuizV2Service) qv2MatchLocalItem(ctx context.Context, db *sql.DB, item dto.QuizLocalMigrateItem) string {
+	if id := strings.TrimSpace(item.ID); id != "" {
+		var qid string
+		if err := db.QueryRowContext(ctx, `SELECT qid FROM quiz_questions WHERE qid = ? LIMIT 1`, id).Scan(&qid); err == nil {
+			return qid
+		}
+		if err := db.QueryRowContext(ctx, `SELECT qid FROM quiz_questions WHERE raw_id = ? LIMIT 1`, id).Scan(&qid); err == nil {
+			return qid
+		}
+	}
+	if stem := strings.TrimSpace(item.Stem); stem != "" {
+		var qid string
+		if err := db.QueryRowContext(ctx, `SELECT qid FROM quiz_questions WHERE stem = ? LIMIT 1`, stem).Scan(&qid); err == nil {
+			return qid
+		}
+	}
+	return ""
+}
+
+// MigrateLocalWrongBook merges a browser-side wrong book into the account. Unmatched items are
+// counted, not invented: a question that is not in the bank has no answer to practise against,
+// and fabricating one would put a phantom row in the wrong book forever.
+//
+// MigrateLocalWrongBook 把浏览器端的错题本并入账号。未匹配的条目只计数、不凭空创建：
+// 不在题库里的题目没有可练习的答案，伪造一条只会在错题本里永久留下一行幽灵。
+func (s *QuizV2Service) MigrateLocalWrongBook(ctx context.Context, profileID string, items []dto.QuizLocalMigrateItem) (*dto.QuizMigrateResp, error) {
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" {
+		return nil, errors.New("quiz v2: profile id required")
+	}
+	bankDB, err := s.bank()
+	if err != nil {
+		return nil, err
+	}
+	resp := &dto.QuizMigrateResp{Received: len(items)}
+	now := time.Now().Unix()
+	for _, item := range items {
+		qid := s.qv2MatchLocalItem(ctx, bankDB, item)
+		if qid == "" {
+			resp.Unmatched++
+			continue
+		}
+		st, err := s.qv2LoadState(ctx, profileID, qid)
+		if err != nil {
+			return nil, err
+		}
+		if st == nil {
+			st = &dto.QuizUserStateDTO{QID: qid, Status: QuizStatusUndone}
+		}
+		wrong := item.WrongCount
+		if wrong <= 0 {
+			wrong = 1
+		}
+		st.WrongCount += wrong
+		st.Status = QuizStatusWrong
+		st.IsWrongBook = true
+		if strings.TrimSpace(item.UserChoice) != "" {
+			st.LastChoice = item.UserChoice
+		}
+		if item.IsFavorite {
+			st.IsFavorite = true
+		}
+		st.UpdatedAt = now
+		if err := s.qv2SaveState(ctx, profileID, *st); err != nil {
+			return nil, err
+		}
+		resp.Matched++
+	}
+	return resp, nil
+}
+
+// ── Markdown export ──────────────────────────────────────────────────────────────────────
+
+// ExportMarkdown renders one tab of the reader's data as a Markdown document. It returns the
+// file name and the body; the router decides how to ship it.
+//
+// ExportMarkdown 把读者某一页数据渲染成 Markdown 文档，返回文件名与正文；由路由决定如何下发。
+func (s *QuizV2Service) ExportMarkdown(ctx context.Context, profileID, tab string) (string, string, error) {
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" {
+		return "", "", errors.New("quiz v2: profile id required")
+	}
+	tab = strings.ToLower(strings.TrimSpace(tab))
+	query := `SELECT qid FROM quiz_user_state WHERE profile_id = ? AND attempt_count > 0`
+	label := "练习记录"
+	switch tab {
+	case "wrong", "wrongbook":
+		query = `SELECT qid FROM quiz_user_state WHERE profile_id = ? AND is_wrong_book = 1`
+		label = "错题本"
+		tab = "wrong"
+	case "favorite", "favourite":
+		query = `SELECT qid FROM quiz_user_state WHERE profile_id = ? AND is_favorite = 1`
+		label = "收藏"
+		tab = "favorite"
+	case "notes", "note":
+		query = `SELECT qid FROM quiz_user_state WHERE profile_id = ? AND note_text <> ''`
+		label = "笔记"
+		tab = "notes"
+	default:
+		tab = "all"
+	}
+	query += ` ORDER BY updated_at DESC LIMIT 5000`
+
+	qids, err := s.qv2QIDSet(ctx, query, profileID)
+	if err != nil {
+		return "", "", err
+	}
+	ordered := make([]string, 0, len(qids))
+	for qid := range qids {
+		ordered = append(ordered, qid)
+	}
+	sort.Strings(ordered)
+
+	states, err := s.qv2LoadStates(ctx, profileID, ordered)
+	if err != nil {
+		return "", "", err
+	}
+	var rows []qv2QuestionRow
+	if len(ordered) > 0 {
+		bankDB, err := s.bank()
+		if err != nil {
+			return "", "", err
+		}
+		rows, err = qv2LoadQuestionsByQIDs(ctx, bankDB, ordered)
+		if err != nil {
+			return "", "", err
+		}
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "# 刷题导出 · %s\n\n", label)
+	fmt.Fprintf(&b, "导出时间：%s\n\n", time.Now().Format("2006-01-02 15:04"))
+	fmt.Fprintf(&b, "共 %d 题\n\n", len(rows))
+	for i, row := range rows {
+		st := states[row.QID]
+		fmt.Fprintf(&b, "## %d. %s\n\n", i+1, qv2FirstNonEmpty(row.Stem, row.QID))
+		if typeStr := strings.TrimSpace(row.TypeStr); typeStr != "" {
+			fmt.Fprintf(&b, "- 题型：%s\n", typeStr)
+		}
+		for _, opt := range qv2ParseOptions(row.OptionsJSON) {
+			fmt.Fprintf(&b, "- %s. %s\n", opt.Key, opt.Text)
+		}
+		if ans := strings.TrimSpace(row.Answer); ans != "" {
+			fmt.Fprintf(&b, "- 答案：%s\n", ans)
+		}
+		if choice := strings.TrimSpace(st.LastChoice); choice != "" {
+			fmt.Fprintf(&b, "- 我的选择：%s\n", choice)
+		}
+		if st.WrongCount > 0 {
+			fmt.Fprintf(&b, "- 错误次数：%d\n", st.WrongCount)
+		}
+		if expl := strings.TrimSpace(row.Explanation); expl != "" {
+			fmt.Fprintf(&b, "- 解析：%s\n", expl)
+		}
+		if note := strings.TrimSpace(st.NoteText); note != "" {
+			fmt.Fprintf(&b, "- 笔记：%s\n", note)
+		}
+		source := qv2FirstNonEmpty(
+			strings.TrimSpace(row.SubjectName+" / "+row.ChapterName),
+			row.SubjectName, row.ChapterName, row.BankKey)
+		if source != "" {
+			fmt.Fprintf(&b, "- 来源：%s\n", source)
+		}
+		if prov := qv2FirstNonEmpty(strings.TrimSpace(row.SchoolName+" "+row.ExamYear),
+			row.SchoolName, row.ExamYear); prov != "" {
+			fmt.Fprintf(&b, "- 出处：%s\n", prov)
+		}
+		b.WriteString("\n")
+	}
+	filename := fmt.Sprintf("quiz-%s-%s.md", tab, time.Now().Format("20060102"))
+	return filename, b.String(), nil
+}
+
+// ── Bootstrap ────────────────────────────────────────────────────────────────────────────
+
+// qv2ProfileHint is the short, non-reversible label shown next to "已登录". It is a prefix of
+// the already-hashed profile id, so it identifies the profile to its owner without exposing
+// anything that could be used to derive the passphrase.
+//
+// qv2ProfileHint 是「已登录」旁边显示的短标签。它是已哈希 profile id 的前缀，
+// 因此对主人可辨认，却不暴露任何能反推口令的东西。
+func qv2ProfileHint(profileID string) string {
+	if profileID == "" {
+		return ""
+	}
+	if len(profileID) <= 8 {
+		return profileID
+	}
+	return profileID[:8]
+}
+
+// qv2BankSummaries lists the banks with this profile's progress.
+//
+// qv2BankSummaries 列出题库及本档案的进度。
+func (s *QuizV2Service) qv2BankSummaries(ctx context.Context, snap *qv2UserSnapshot) ([]dto.QuizBankSummaryDTO, error) {
+	bankDB, err := s.bank()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]dto.QuizBankSummaryDTO, 0, 4)
+	rows, err := bankDB.QueryContext(ctx,
+		`SELECT bank_key, COALESCE(name, ''), COALESCE(subject_label, ''), COALESCE(chapter_label, ''),
+		        COALESCE(question_count, 0)
+		   FROM quiz_banks ORDER BY COALESCE(sort_order, 0), bank_key`)
+	if err != nil {
+		// A bank built without the summary table still has questions; derive the list from
+		// them rather than showing an empty picker.
+		//
+		// 没有摘要表的题库仍然有题目；从题目推导列表，而不是显示一个空选择器。
+		derived, derr := bankDB.QueryContext(ctx,
+			`SELECT COALESCE(bank_key, ''), COUNT(*) FROM quiz_questions GROUP BY bank_key ORDER BY bank_key`)
+		if derr != nil {
+			return out, nil
+		}
+		defer derived.Close()
+		for derived.Next() {
+			var key string
+			var n int
+			if err := derived.Scan(&key, &n); err != nil {
+				return out, nil
+			}
+			out = append(out, dto.QuizBankSummaryDTO{BankKey: key, Name: key, QuestionCount: n})
+		}
+	} else {
+		defer rows.Close()
+		for rows.Next() {
+			var d dto.QuizBankSummaryDTO
+			if err := rows.Scan(&d.BankKey, &d.Name, &d.SubjectLabel, &d.ChapterLabel, &d.QuestionCount); err != nil {
+				return nil, err
+			}
+			out = append(out, d)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	qidBank, err := s.qv2QIDBankMap(ctx)
+	if err != nil {
+		return out, nil
+	}
+	byKey := make(map[string]int, len(out))
+	for i, d := range out {
+		byKey[d.BankKey] = i
+	}
+	for qid, key := range qidBank {
+		idx, ok := byKey[key]
+		if !ok {
+			continue
+		}
+		st, ok := snap.states[qid]
+		if !ok {
+			continue
+		}
+		if st.Attempts > 0 {
+			out[idx].DoneCount++
+		}
+		if st.Status == QuizStatusMastered {
+			out[idx].CorrectCount++
+		}
+		if st.IsWrong {
+			out[idx].WrongCount++
+		}
+	}
+	return out, nil
+}
+
+// qv2QIDBankMap builds and caches the qid -> bank_key index. It is the join that cannot happen
+// in SQL, materialised once per bank connection.
+//
+// qv2QIDBankMap 构建并缓存 qid → bank_key 索引。它是 SQL 里做不了的那个 join，
+// 每个题库连接只物化一次。
+func (s *QuizV2Service) qv2QIDBankMap(ctx context.Context) (map[string]string, error) {
+	s.bankMu.Lock()
+	if s.qidBank != nil {
+		m := s.qidBank
+		s.bankMu.Unlock()
+		return m, nil
+	}
+	db, err := s.bankLocked()
+	s.bankMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT qid, COALESCE(bank_key, '') FROM quiz_questions`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	m := make(map[string]string, 4096)
+	for rows.Next() {
+		var qid, key string
+		if err := rows.Scan(&qid, &key); err != nil {
+			return nil, err
+		}
+		m[qid] = key
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.bankMu.Lock()
+	s.qidBank = m
+	s.bankMu.Unlock()
+	return m, nil
+}
+
+// Bootstrap returns everything the quiz page needs on first paint.
+//
+// Bootstrap 返回刷题页首屏需要的全部内容。
+func (s *QuizV2Service) Bootstrap(ctx context.Context, profileID string) (*dto.QuizBootstrapDTO, error) {
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" {
+		return nil, errors.New("quiz v2: profile id required")
+	}
+	out := &dto.QuizBootstrapDTO{
+		Available:   s.Available(),
+		GateEnabled: s.GateEnabled(),
+		ProfileHint: qv2ProfileHint(profileID),
+		Banks:       []dto.QuizBankSummaryDTO{},
+		Prefs:       qv2DefaultPrefs(),
+		Plans:       []dto.QuizPlanDTO{},
+	}
+	if !out.Available {
+		return out, nil
+	}
+
+	snap, err := s.qv2LoadSnapshot(ctx, profileID)
+	if err != nil {
+		return nil, err
+	}
+	banks, err := s.qv2BankSummaries(ctx, snap)
+	if err != nil {
+		return nil, err
+	}
+	out.Banks = banks
+
+	if prefs, err := s.qv2LoadPrefs(ctx, profileID); err == nil {
+		out.Prefs = prefs
+	}
+	if plans, err := s.ListPlans(ctx, profileID); err == nil {
+		out.Plans = plans
+	}
+
+	for _, st := range snap.states {
+		if st.IsWrong {
+			out.WrongBookCount++
+		}
+		if st.IsFavorite {
+			out.FavoriteCount++
+		}
+		if st.Attempts > 0 {
+			out.TotalDone++
+		}
+		if st.Status == QuizStatusMastered {
+			out.TotalCorrect++
+		}
+	}
+
+	db, err := s.user()
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	if err := db.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(new_done + review_done), 0), COALESCE(SUM(correct_done), 0)
+		   FROM quiz_plan_daily_logs WHERE profile_id = ? AND day_ymd = ?`,
+		profileID, qv2Today(now)).Scan(&out.TodayDone, &out.TodayCorrect); err != nil {
+		s.logger.Warn("quiz v2: today counters unavailable", zap.String("profile", profileID), zap.Error(err))
+	}
+	return out, nil
+}
+
+// ── Chapter tree ─────────────────────────────────────────────────────────────────────────
+
+// GetTree returns one bank and its chapter tree, with this profile's progress folded into
+// every node. A node's questions are the ones whose subject or chapter identity equals the
+// node's identity_id; progress rolls up to the ancestors so a collapsed chapter still shows
+// how much of it is done.
+//
+// GetTree 返回一个题库及其章节目录树，并把本档案的进度折进每个节点。
+// 一个节点的题目是 subject 或 chapter 身份等于该节点 identity_id 的题目；
+// 进度向上汇总到祖先，因此折叠的章节仍能看到完成了多少。
+func (s *QuizV2Service) GetTree(ctx context.Context, profileID, bankKey string) (*dto.QuizTreeDTO, error) {
+	bankDB, err := s.bank()
+	if err != nil {
+		return nil, err
+	}
+	bankKey = strings.TrimSpace(bankKey)
+	var summary dto.QuizBankSummaryDTO
+	if bankKey == "" {
+		err = bankDB.QueryRowContext(ctx,
+			`SELECT bank_key, COALESCE(name, ''), COALESCE(subject_label, ''), COALESCE(chapter_label, ''),
+			        COALESCE(question_count, 0)
+			   FROM quiz_banks ORDER BY COALESCE(sort_order, 0), bank_key LIMIT 1`).
+			Scan(&summary.BankKey, &summary.Name, &summary.SubjectLabel, &summary.ChapterLabel, &summary.QuestionCount)
+	} else {
+		err = bankDB.QueryRowContext(ctx,
+			`SELECT bank_key, COALESCE(name, ''), COALESCE(subject_label, ''), COALESCE(chapter_label, ''),
+			        COALESCE(question_count, 0)
+			   FROM quiz_banks WHERE bank_key = ? LIMIT 1`, bankKey).
+			Scan(&summary.BankKey, &summary.Name, &summary.SubjectLabel, &summary.ChapterLabel, &summary.QuestionCount)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		if bankKey == "" {
+			return &dto.QuizTreeDTO{Bank: summary, Nodes: []dto.QuizNodeDTO{}}, nil
+		}
+		return nil, fmt.Errorf("quiz v2: bank %q not found", bankKey)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var nodes []dto.QuizNodeDTO
+	rows, err := bankDB.QueryContext(ctx,
+		`SELECT node_id, COALESCE(bank_key, ''), COALESCE(parent_id, ''), COALESCE(level, 0),
+		        COALESCE(title, ''), COALESCE(sort_order, 0), COALESCE(question_count, 0),
+		        COALESCE(identity_id, '')
+		   FROM quiz_nodes WHERE bank_key = ?
+		  ORDER BY COALESCE(level, 0), COALESCE(sort_order, 0), node_id`, summary.BankKey)
+	if err == nil {
+		for rows.Next() {
+			var n dto.QuizNodeDTO
+			if err := rows.Scan(&n.NodeID, &n.BankKey, &n.ParentID, &n.Level, &n.Title,
+				&n.SortOrder, &n.QuestionCount, &n.IdentityID); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			nodes = append(nodes, n)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+
+	index := make(map[string]int, len(nodes))
+	for i, n := range nodes {
+		index[n.NodeID] = i
+	}
+	parentOf := make([]int, len(nodes))
+	childOf := make([][]int, len(nodes))
+	roots := make([]int, 0, len(nodes))
+	for i := range nodes {
+		parentOf[i] = -1
+		pid := nodes[i].ParentID
+		if pid == "" {
+			roots = append(roots, i)
+			continue
+		}
+		if pi, ok := index[pid]; ok {
+			parentOf[i] = pi
+			childOf[pi] = append(childOf[pi], i)
+			continue
+		}
+		roots = append(roots, i)
+	}
+
+	// identity -> node indexes, then one pass over the bank's questions to roll counts up.
+	//
+	// identity → 节点下标，然后对题库的题目走一遍，把计数向上汇总。
+	byIdentity := make(map[string][]int, len(nodes))
+	for i, n := range nodes {
+		if id := strings.TrimSpace(n.IdentityID); id != "" {
+			byIdentity[id] = append(byIdentity[id], i)
+		}
+	}
+	snap, err := s.qv2LoadSnapshot(ctx, profileID)
+	if err != nil {
+		return nil, err
+	}
+	qrows, qerr := bankDB.QueryContext(ctx,
+		`SELECT qid, COALESCE(subject_id, ''), COALESCE(chapter_id, '')
+		   FROM quiz_questions WHERE bank_key = ?`, summary.BankKey)
+	if qerr == nil {
+		for qrows.Next() {
+			var qid, subjectID, chapterID string
+			if err := qrows.Scan(&qid, &subjectID, &chapterID); err != nil {
+				break
+			}
+			st, hasState := snap.states[qid]
+			touched := make(map[int]struct{}, 4)
+			for _, identity := range []string{subjectID, chapterID} {
+				if identity == "" {
+					continue
+				}
+				for _, ni := range byIdentity[identity] {
+					for cur := ni; cur >= 0; cur = parentOf[cur] {
+						touched[cur] = struct{}{}
+					}
+				}
+			}
+			for ni := range touched {
+				if hasState && st.Attempts > 0 {
+					nodes[ni].DoneCount++
+				}
+				if hasState && st.Status == QuizStatusMastered {
+					nodes[ni].CorrectCount++
+				}
+				if hasState && st.IsWrong {
+					nodes[ni].WrongCount++
+				}
+			}
+			if hasState && st.Attempts > 0 {
+				summary.DoneCount++
+			}
+			if hasState && st.Status == QuizStatusMastered {
+				summary.CorrectCount++
+			}
+			if hasState && st.IsWrong {
+				summary.WrongCount++
+			}
+		}
+		qrows.Close()
+	}
+
+	var build func(i int) dto.QuizNodeDTO
+	build = func(i int) dto.QuizNodeDTO {
+		n := nodes[i]
+		if len(childOf[i]) > 0 {
+			n.Children = make([]dto.QuizNodeDTO, 0, len(childOf[i]))
+			for _, ci := range childOf[i] {
+				n.Children = append(n.Children, build(ci))
+			}
+		}
+		return n
+	}
+	tree := &dto.QuizTreeDTO{Bank: summary, Nodes: make([]dto.QuizNodeDTO, 0, len(roots))}
+	for _, ri := range roots {
+		tree.Nodes = append(tree.Nodes, build(ri))
+	}
+	return tree, nil
+}

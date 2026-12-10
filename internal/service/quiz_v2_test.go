@@ -1,0 +1,1435 @@
+package service
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	gosqlite "github.com/glebarez/sqlite"
+	"github.com/haierkeys/fast-note-sync-service/internal/config"
+	"github.com/haierkeys/fast-note-sync-service/internal/dto"
+	"go.uber.org/zap"
+)
+
+// ── Fixture ──────────────────────────────────────────────────────────────────────────────
+//
+// The bank is built here with the frozen schema rather than shipped as a binary fixture: the
+// test then states the contract it depends on, and a schema change breaks the test at the
+// place that must be updated instead of inside an opaque .sqlite3 file.
+//
+// 题库在这里按冻结的表结构现建，而不是以二进制夹具形式提供：测试因此显式声明它依赖的契约，
+// 表结构一变就在必须修改的地方失败，而不是在一个不透明的 .sqlite3 文件里失败。
+
+var qv2TestBankSchema = []string{
+	`CREATE TABLE quiz_banks (
+		bank_key       TEXT PRIMARY KEY,
+		name           TEXT,
+		sort_order     INTEGER,
+		question_count INTEGER,
+		subject_label  TEXT,
+		chapter_label  TEXT)`,
+	`CREATE TABLE quiz_nodes (
+		node_id        TEXT PRIMARY KEY,
+		bank_key       TEXT,
+		parent_id      TEXT,
+		level          INTEGER,
+		title          TEXT,
+		sort_order     INTEGER,
+		question_count INTEGER,
+		identity_id    TEXT)`,
+	`CREATE TABLE quiz_groups (
+		group_key           TEXT PRIMARY KEY,
+		bank_key            TEXT,
+		chapter_id          TEXT,
+		group_type          TEXT,
+		shared_stem         TEXT,
+		shared_options_json TEXT,
+		sort_order          INTEGER)`,
+	`CREATE TABLE quiz_questions (
+		qid               TEXT PRIMARY KEY,
+		raw_id            TEXT,
+		bank_key          TEXT,
+		subject_id        TEXT,
+		subject_name      TEXT,
+		chapter_id        TEXT,
+		chapter_name      TEXT,
+		sort_order        INTEGER,
+		q_mode            INTEGER,
+		type_str          TEXT,
+		group_key         TEXT,
+		group_seq         INTEGER,
+		stem              TEXT,
+		options_json      TEXT,
+		answer            TEXT,
+		explanation       TEXT,
+		restore_text      TEXT,
+		outline_text      TEXT,
+		difficulty        INTEGER,
+		exam_year         TEXT,
+		school_name       TEXT,
+		dup_fingerprint   TEXT,
+		dup_school_count  INTEGER,
+		dup_schools_json  TEXT)`,
+}
+
+type qv2TestQuestion struct {
+	QID, RawID, SubjectID, SubjectName, ChapterID, ChapterName string
+	TypeStr, GroupKey                                          string
+	SortOrder, QMode, GroupSeq, Difficulty                     int
+	Stem, OptionsJSON, Answer, Explanation, RestoreText        string
+	OutlineText, ExamYear, SchoolName, DupSchoolsJSON          string
+	DupSchoolCount                                             int
+}
+
+func qv2TestQuestions() []qv2TestQuestion {
+	return []qv2TestQuestion{
+		{
+			QID: "q1", RawID: "raw-1", SubjectID: "S1", SubjectName: "口腔修复学",
+			ChapterID: "C1", ChapterName: "第一章 牙体解剖", TypeStr: "单选题",
+			SortOrder: 1, QMode: 1, Difficulty: 2,
+			Stem:        "牙冠最外层的组织是？",
+			OptionsJSON: `[{"key":"A","text":"牙釉质"},{"key":"B","text":"牙本质"}]`,
+			Answer:      "A", Explanation: "牙釉质覆盖牙冠表面。",
+			ExamYear: "2019", SchoolName: "四川大学", DupSchoolCount: 2,
+			DupSchoolsJSON: `["四川大学","北京大学"]`,
+		},
+		{
+			QID: "q2", RawID: "raw-2", SubjectID: "S1", SubjectName: "口腔修复学",
+			ChapterID: "C1", ChapterName: "第一章 牙体解剖", TypeStr: "多选题",
+			SortOrder: 2, QMode: QuizQModeMulti, Difficulty: 3,
+			Stem:        "下列属于牙体硬组织的有？",
+			OptionsJSON: `[{"key":"A","text":"牙釉质"},{"key":"B","text":"牙本质"},{"key":"C","text":"牙髓"}]`,
+			Answer:      "AB", Explanation: "牙髓是软组织。",
+		},
+		{
+			QID: "q3", RawID: "raw-3", SubjectID: "S1", SubjectName: "口腔修复学",
+			ChapterID: "C2", ChapterName: "第二章 牙周", TypeStr: "判断题",
+			SortOrder: 3, QMode: QuizQModeJudge, Difficulty: 1,
+			Stem:        "牙龈炎一定进展为牙周炎。",
+			OptionsJSON: `[{"key":"A","text":"正确"},{"key":"B","text":"错误"}]`,
+			Answer:      "B", Explanation: "并非必然进展。",
+		},
+		{
+			QID: "q4", RawID: "raw-4", SubjectID: "S1", SubjectName: "口腔修复学",
+			ChapterID: "C2", ChapterName: "第二章 牙周", TypeStr: "名词解释",
+			SortOrder: 4, QMode: QuizQModeSubjective, Difficulty: 4,
+			Stem:        "牙周袋",
+			Answer:      "牙周袋是龈沟深度超过3mm的病理状态。",
+			RestoreText: "牙周袋是龈沟深度超过3mm的病理状态。",
+		},
+		{
+			QID: "q5", RawID: "raw-5", SubjectID: "S2", SubjectName: "口腔颌面外科学",
+			ChapterID: "C3", ChapterName: "第三章 病例串题", TypeStr: "单选题",
+			GroupKey: "g-a34", GroupSeq: 1, SortOrder: 5, QMode: 1, Difficulty: 3,
+			Stem:        "该患者最可能的诊断是？",
+			OptionsJSON: `[{"key":"A","text":"牙髓炎"},{"key":"B","text":"根尖周炎"},{"key":"C","text":"牙周炎"}]`,
+			Answer:      "B", Explanation: "结合影像学表现。",
+		},
+		{
+			QID: "q6", RawID: "raw-6", SubjectID: "S2", SubjectName: "口腔颌面外科学",
+			ChapterID: "C3", ChapterName: "第三章 病例串题", TypeStr: "单选题",
+			GroupKey: "g-a34", GroupSeq: 2, SortOrder: 6, QMode: 1, Difficulty: 3,
+			Stem:        "首选的处理是？",
+			OptionsJSON: `[{"key":"A","text":"观察"},{"key":"B","text":"开髓引流"},{"key":"C","text":"拔除"}]`,
+			Answer:      "C", Explanation: "无保留价值。",
+		},
+		{
+			QID: "q7", RawID: "raw-7", SubjectID: "S2", SubjectName: "口腔颌面外科学",
+			ChapterID: "C3", ChapterName: "第三章 病例串题", TypeStr: "单选题",
+			GroupKey: "g-b1", GroupSeq: 1, SortOrder: 7, QMode: 1, Difficulty: 2,
+			Stem:        "共用选项题：以下情况选用哪种麻醉？",
+			OptionsJSON: `["甲","乙"]`,
+			Answer:      "A", Explanation: "见共用选项。",
+		},
+	}
+}
+
+func qv2BuildTestBank(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open(gosqlite.DriverName, qv2DSN(path, "journal_mode(WAL)", "busy_timeout(5000)"))
+	if err != nil {
+		t.Fatalf("open bank: %v", err)
+	}
+	defer db.Close()
+	for _, stmt := range qv2TestBankSchema {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("create bank schema: %v", err)
+		}
+	}
+	// Trigram is what makes a Chinese substring searchable; if this build lacks it, the plain
+	// tokenizer is used and the service's LIKE fallback still has to make search work.
+	//
+	// trigram 是让中文子串可搜的关键；若该构建没有它，就用普通分词器，
+	// 而服务的 LIKE 兜底仍必须让搜索可用。
+	if _, err := db.Exec(`CREATE VIRTUAL TABLE quiz_questions_fts USING fts5(qid, stem, explanation, restore_text, tokenize='trigram')`); err != nil {
+		if _, err := db.Exec(`CREATE VIRTUAL TABLE quiz_questions_fts USING fts5(qid, stem, explanation, restore_text)`); err != nil {
+			t.Fatalf("create fts: %v", err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO quiz_banks (bank_key, name, sort_order, question_count, subject_label, chapter_label)
+		VALUES ('oral', '口腔题库', 1, 7, '学科', '章节')`); err != nil {
+		t.Fatalf("insert bank: %v", err)
+	}
+	nodes := [][]any{
+		{"n-s1", "oral", "", 1, "口腔修复学", 1, 4, "S1"},
+		{"n-c1", "oral", "n-s1", 2, "第一章 牙体解剖", 1, 2, "C1"},
+		{"n-c2", "oral", "n-s1", 2, "第二章 牙周", 2, 2, "C2"},
+		{"n-s2", "oral", "", 1, "口腔颌面外科学", 2, 3, "S2"},
+	}
+	for _, n := range nodes {
+		if _, err := db.Exec(`INSERT INTO quiz_nodes
+			(node_id, bank_key, parent_id, level, title, sort_order, question_count, identity_id)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, n...); err != nil {
+			t.Fatalf("insert node: %v", err)
+		}
+	}
+	groups := [][]any{
+		{"g-a34", "oral", "C3", "A3A4", "患者男，35岁，要求修复缺失牙。", `[{"key":"A","text":"甲"},{"key":"B","text":"乙"}]`, 1},
+		{"g-b1", "oral", "C3", "B1", "共用选项", `["甲","乙"]`, 2},
+	}
+	for _, g := range groups {
+		if _, err := db.Exec(`INSERT INTO quiz_groups
+			(group_key, bank_key, chapter_id, group_type, shared_stem, shared_options_json, sort_order)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`, g...); err != nil {
+			t.Fatalf("insert group: %v", err)
+		}
+	}
+	for _, q := range qv2TestQuestions() {
+		if _, err := db.Exec(`INSERT INTO quiz_questions
+			(qid, raw_id, bank_key, subject_id, subject_name, chapter_id, chapter_name, sort_order,
+			 q_mode, type_str, group_key, group_seq, stem, options_json, answer, explanation,
+			 restore_text, outline_text, difficulty, exam_year, school_name, dup_fingerprint,
+			 dup_school_count, dup_schools_json)
+			VALUES (?, ?, 'oral', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			q.QID, q.RawID, q.SubjectID, q.SubjectName, q.ChapterID, q.ChapterName, q.SortOrder,
+			q.QMode, q.TypeStr, q.GroupKey, q.GroupSeq, q.Stem, q.OptionsJSON, q.Answer,
+			q.Explanation, q.RestoreText, q.OutlineText, q.Difficulty, q.ExamYear, q.SchoolName,
+			"fp-"+q.QID, q.DupSchoolCount, q.DupSchoolsJSON); err != nil {
+			t.Fatalf("insert question %s: %v", q.QID, err)
+		}
+		if _, err := db.Exec(`INSERT INTO quiz_questions_fts (qid, stem, explanation, restore_text)
+			VALUES (?, ?, ?, ?)`, q.QID, q.Stem, q.Explanation, q.RestoreText); err != nil {
+			t.Fatalf("insert fts %s: %v", q.QID, err)
+		}
+	}
+}
+
+type qv2TestEnv struct {
+	bankPath string
+	userPath string
+}
+
+func qv2NewTestEnv(t *testing.T) *qv2TestEnv {
+	t.Helper()
+	dir := t.TempDir()
+	env := &qv2TestEnv{
+		bankPath: filepath.Join(dir, "quiz-bank.sqlite3"),
+		userPath: filepath.Join(dir, "quiz-user.sqlite3"),
+	}
+	qv2BuildTestBank(t, env.bankPath)
+	return env
+}
+
+func (e *qv2TestEnv) service(t *testing.T, passphrases ...string) *QuizV2Service {
+	t.Helper()
+	cfg := &config.BlogConfig{
+		QuizBankPath:    e.bankPath,
+		QuizUserDBPath:  e.userPath,
+		QuizPassphrases: passphrases,
+	}
+	svc := NewQuizV2Service(cfg, "test-sign-secret", zap.NewNop())
+	t.Cleanup(func() { _ = svc.Close() })
+	return svc
+}
+
+func qv2BoolPtr(b bool) *bool    { return &b }
+func qv2StrPtr(s string) *string { return &s }
+
+// ── Gate and isolation ───────────────────────────────────────────────────────────────────
+
+// TestQuizV2PassphraseIsolation is the security contract in one test: two passphrases get two
+// profiles, neither can read the other's progress, a tampered cookie is rejected, and removing
+// a passphrase revokes every cookie signed for it immediately.
+//
+// TestQuizV2PassphraseIsolation 用一个测试覆盖安全契约：两个口令得到两个档案，彼此读不到对方的
+// 进度，被篡改的 Cookie 被拒绝，删掉一条口令会立刻吊销为它签发的所有 Cookie。
+func TestQuizV2PassphraseIsolation(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t, "alpha", "beta")
+	ctx := context.Background()
+
+	if !svc.GateEnabled() {
+		t.Fatal("gate should be enabled with two passphrases")
+	}
+	if _, ok := svc.VerifyPassphrase("nope"); ok {
+		t.Fatal("unknown passphrase must not verify")
+	}
+	if _, ok := svc.VerifyPassphrase("  "); ok {
+		t.Fatal("blank passphrase must not verify")
+	}
+	aID, ok := svc.VerifyPassphrase("alpha")
+	if !ok || aID == "" {
+		t.Fatal("alpha must verify")
+	}
+	bID, ok := svc.VerifyPassphrase("beta")
+	if !ok || bID == "" {
+		t.Fatal("beta must verify")
+	}
+	if aID == bID {
+		t.Fatal("two passphrases must map to two profiles")
+	}
+	if strings.Contains(aID, "alpha") {
+		t.Fatal("profile id must not leak the passphrase")
+	}
+
+	cookie := svc.IssueSessionCookieValue(aID)
+	got, ok := svc.VerifySessionCookieValue(cookie)
+	if !ok || got != aID {
+		t.Fatalf("cookie verify = (%q, %v), want (%q, true)", got, ok, aID)
+	}
+	if _, ok := svc.VerifySessionCookieValue(cookie + "0"); ok {
+		t.Fatal("tampered signature must be rejected")
+	}
+	if _, ok := svc.VerifySessionCookieValue(aID + "." + "1" + ".deadbeef"); ok {
+		t.Fatal("forged cookie must be rejected")
+	}
+	if _, ok := svc.VerifySessionCookieValue("garbage"); ok {
+		t.Fatal("malformed cookie must be rejected")
+	}
+	if eff, ok := svc.EffectiveProfileID(cookie); !ok || eff != aID {
+		t.Fatal("effective profile should come from the cookie")
+	}
+
+	resp, err := svc.SubmitAnswer(ctx, aID, dto.QuizAnswerReq{QID: "q1", Choice: "A"})
+	if err != nil {
+		t.Fatalf("submit as alpha: %v", err)
+	}
+	if !resp.Correct {
+		t.Fatal("A is the answer to q1")
+	}
+
+	bootB, err := svc.Bootstrap(ctx, bID)
+	if err != nil {
+		t.Fatalf("bootstrap beta: %v", err)
+	}
+	if bootB.TotalDone != 0 {
+		t.Fatalf("beta sees alpha's progress: TotalDone=%d", bootB.TotalDone)
+	}
+	bootA, err := svc.Bootstrap(ctx, aID)
+	if err != nil {
+		t.Fatalf("bootstrap alpha: %v", err)
+	}
+	if bootA.TotalDone != 1 || bootA.TotalCorrect != 1 {
+		t.Fatalf("alpha progress = done %d correct %d, want 1/1", bootA.TotalDone, bootA.TotalCorrect)
+	}
+	if bootA.ProfileHint == "" || len(bootA.ProfileHint) > 8 {
+		t.Fatalf("profile hint = %q, want a short label", bootA.ProfileHint)
+	}
+
+	// Revoke: a service configured with only "beta" must reject alpha's cookie on the next
+	// request, without any revocation list.
+	//
+	// 吊销：只配置了 beta 的服务必须在下一个请求就拒绝 alpha 的 Cookie，且不需要任何吊销名单。
+	revoked := env.service(t, "beta")
+	if _, ok := revoked.VerifySessionCookieValue(cookie); ok {
+		t.Fatal("cookie of a removed passphrase must be rejected immediately")
+	}
+}
+
+// TestQuizV2GateOffSharesDefaultProfile keeps the no-passphrase deployment working: everybody
+// is "default" and no cookie is needed.
+//
+// TestQuizV2GateOffSharesDefaultProfile 让未配置口令的部署照常工作：所有人都是 default，无需 Cookie。
+func TestQuizV2GateOffSharesDefaultProfile(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	if svc.GateEnabled() {
+		t.Fatal("gate should be off without passphrases")
+	}
+	if id, ok := svc.EffectiveProfileID(""); !ok || id != "default" {
+		t.Fatalf("EffectiveProfileID = (%q, %v), want (default, true)", id, ok)
+	}
+	if id, ok := svc.EffectiveProfileID("anything"); !ok || id != "default" {
+		t.Fatal("gate-off must ignore the cookie entirely")
+	}
+}
+
+// ── FSRS ─────────────────────────────────────────────────────────────────────────────────
+
+// TestQuizV2FSRSInitialGrades pins the four first-learn outcomes exactly. These numbers are
+// the whole scheduler's contract with the UI: "Again" must come back in ten minutes, "Easy"
+// must not come back tomorrow.
+//
+// TestQuizV2FSRSInitialGrades 精确固定首次学习的四种结果。这些数字就是调度器与界面的全部契约：
+// 「重来」必须十分钟后回来，「太简单」不该明天就回来。
+func TestQuizV2FSRSInitialGrades(t *testing.T) {
+	now := int64(1_700_000_000)
+
+	again := FSRSSchedule(FSRSCard{}, FSRSRatingAgain, now)
+	if again.DueAt != now+600 {
+		t.Fatalf("Again due in %d seconds, want 600", again.DueAt-now)
+	}
+	if again.State != FSRSStateRelearning {
+		t.Fatalf("Again state = %d, want relearning", again.State)
+	}
+	if again.Stability != 0.01 || again.Difficulty != 7.2 {
+		t.Fatalf("Again card = %+v", again)
+	}
+	if got := FormatNextInterval(now, again.DueAt); got != "本轮回炉" {
+		t.Fatalf("Again label = %q", got)
+	}
+
+	hard := FSRSSchedule(FSRSCard{}, FSRSRatingHard, now)
+	if hard.Stability != 0.5 || hard.Difficulty != 6.0 {
+		t.Fatalf("Hard card = %+v", hard)
+	}
+	if hard.DueAt != now+86400 {
+		t.Fatalf("Hard due in %d seconds, want one day", hard.DueAt-now)
+	}
+
+	good := FSRSSchedule(FSRSCard{}, FSRSRatingGood, now)
+	if good.Stability != 1.0 || good.Difficulty != 5.0 {
+		t.Fatalf("Good card = %+v", good)
+	}
+	if good.DueAt != now+86400 {
+		t.Fatalf("Good due in %d seconds, want one day", good.DueAt-now)
+	}
+	if got := FormatNextInterval(now, good.DueAt); got != "明天复习" {
+		t.Fatalf("Good label = %q", got)
+	}
+
+	easy := FSRSSchedule(FSRSCard{}, FSRSRatingEasy, now)
+	if easy.Stability != 4.0 || easy.Difficulty != 3.2 {
+		t.Fatalf("Easy card = %+v", easy)
+	}
+	if easy.DueAt != now+4*86400 {
+		t.Fatalf("Easy due in %d seconds, want four days", easy.DueAt-now)
+	}
+	if got := FormatNextInterval(now, easy.DueAt); got != "4 天后复习" {
+		t.Fatalf("Easy label = %q", got)
+	}
+}
+
+// TestQuizV2FSRSReviewUpdates checks the four update rules: stability grows on success, shrinks
+// on a lapse, difficulty drifts the right way, and the interval stays inside its bounds.
+//
+// TestQuizV2FSRSReviewUpdates 检查四条更新规则：成功时 stability 增长、遗忘时收缩、
+// difficulty 朝正确方向漂移、间隔留在边界之内。
+func TestQuizV2FSRSReviewUpdates(t *testing.T) {
+	now := int64(1_700_000_000)
+	first := FSRSSchedule(FSRSCard{}, FSRSRatingGood, now)
+
+	good := FSRSSchedule(first, FSRSRatingGood, now+86400)
+	if good.Reps != first.Reps+1 {
+		t.Fatalf("Good reps = %d, want %d", good.Reps, first.Reps+1)
+	}
+	if good.State != FSRSStateReview {
+		t.Fatalf("Good state = %d, want review", good.State)
+	}
+	if good.Stability <= first.Stability {
+		t.Fatalf("Good stability did not grow: %v -> %v", first.Stability, good.Stability)
+	}
+	if good.Difficulty >= first.Difficulty {
+		t.Fatalf("Good difficulty did not fall: %v -> %v", first.Difficulty, good.Difficulty)
+	}
+	if good.DueAt <= now+86400 {
+		t.Fatalf("Good next due %d is not after the review time", good.DueAt)
+	}
+
+	easy := FSRSSchedule(first, FSRSRatingEasy, now+86400)
+	if easy.Stability < 4.0 {
+		t.Fatalf("Easy stability = %v, want at least 4", easy.Stability)
+	}
+	if easy.DueAt-(now+86400) < 2*86400 {
+		t.Fatalf("Easy interval = %d days, want at least 2", (easy.DueAt-(now+86400))/86400)
+	}
+
+	hard := FSRSSchedule(first, FSRSRatingHard, now+86400)
+	if hard.Stability < 1.0 {
+		t.Fatalf("Hard stability = %v, want at least 1", hard.Stability)
+	}
+	if hard.Difficulty <= first.Difficulty {
+		t.Fatalf("Hard difficulty did not rise: %v -> %v", first.Difficulty, hard.Difficulty)
+	}
+
+	lapse := FSRSSchedule(first, FSRSRatingAgain, now+86400)
+	if lapse.Lapses != first.Lapses+1 {
+		t.Fatalf("Again lapses = %d, want %d", lapse.Lapses, first.Lapses+1)
+	}
+	if lapse.DueAt != now+86400+600 {
+		t.Fatalf("Again requeue = %d seconds, want 600", lapse.DueAt-(now+86400))
+	}
+	if lapse.Stability >= first.Stability {
+		t.Fatalf("Again stability did not shrink: %v -> %v", first.Stability, lapse.Stability)
+	}
+	if lapse.State != FSRSStateRelearning {
+		t.Fatalf("Again state = %d, want relearning", lapse.State)
+	}
+
+	// A long absence must produce a bigger boost than a same-day review: the reader who
+	// remembered it after a month has demonstrated more.
+	//
+	// 长期缺席必须比当天复习带来更大的增益：隔了一个月还记得，说明记住的更多。
+	fresh := FSRSSchedule(first, FSRSRatingGood, now+86400)
+	stale := FSRSSchedule(first, FSRSRatingGood, now+30*86400)
+	if stale.Stability <= fresh.Stability {
+		t.Fatalf("stale stability %v should beat fresh %v", stale.Stability, fresh.Stability)
+	}
+}
+
+// TestQuizV2FormatNextInterval pins the wording the UI shows.
+//
+// TestQuizV2FormatNextInterval 固定界面显示的措辞。
+func TestQuizV2FormatNextInterval(t *testing.T) {
+	now := int64(1_700_000_000)
+	cases := []struct {
+		due  int64
+		want string
+	}{
+		{0, ""},
+		{now - 10, "本轮回炉"},
+		{now + 600, "本轮回炉"},
+		{now + 86400, "明天复习"},
+		{now + 4*86400, "4 天后复习"},
+		{now + 30*86400, "1 个月后复习"},
+		{now + 365*86400, "1 年后复习"},
+	}
+	for _, c := range cases {
+		if got := FormatNextInterval(now, c.due); got != c.want {
+			t.Fatalf("FormatNextInterval(%d) = %q, want %q", c.due-now, got, c.want)
+		}
+	}
+}
+
+// TestQuizV2AdjustSRS checks that a manual re-grade moves the card and is validated.
+//
+// TestQuizV2AdjustSRS 检查手动重判会移动卡片，且非法评分被拒绝。
+func TestQuizV2AdjustSRS(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	easy, err := svc.AdjustSRS(ctx, "p1", dto.QuizSRSAdjustReq{QID: "q1", Rating: FSRSRatingEasy})
+	if err != nil {
+		t.Fatalf("adjust easy: %v", err)
+	}
+	if easy.DueAt <= now {
+		t.Fatalf("easy card due in the past: %d", easy.DueAt)
+	}
+	if easy.NextLabel == "" {
+		t.Fatal("next label must be filled")
+	}
+	if easy.Stability != 4.0 {
+		t.Fatalf("easy stability = %v, want 4", easy.Stability)
+	}
+
+	again, err := svc.AdjustSRS(ctx, "p1", dto.QuizSRSAdjustReq{QID: "q1", Rating: FSRSRatingAgain})
+	if err != nil {
+		t.Fatalf("adjust again: %v", err)
+	}
+	if again.DueAt > now+900 {
+		t.Fatalf("again requeue = %d seconds, want ten minutes", again.DueAt-now)
+	}
+	if again.Lapses != 1 {
+		t.Fatalf("again lapses = %d, want 1", again.Lapses)
+	}
+
+	if _, err := svc.AdjustSRS(ctx, "p1", dto.QuizSRSAdjustReq{QID: "q1", Rating: 9}); err == nil {
+		t.Fatal("rating 9 must be rejected")
+	}
+	if _, err := svc.AdjustSRS(ctx, "p1", dto.QuizSRSAdjustReq{QID: "", Rating: 3}); err == nil {
+		t.Fatal("empty qid must be rejected")
+	}
+}
+
+// ── Answering ────────────────────────────────────────────────────────────────────────────
+
+// TestQuizV2AnswerJudging covers the three kinds of verdict: single choice, order-insensitive
+// multiple choice, and subjective self-assessment — including what each does to the wrong book.
+//
+// TestQuizV2AnswerJudging 覆盖三种判定：单选、顺序无关的多选、主观自评——包括各自对错题本的影响。
+func TestQuizV2AnswerJudging(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	wrong, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q1", Choice: "B"})
+	if err != nil {
+		t.Fatalf("wrong answer: %v", err)
+	}
+	if wrong.Correct {
+		t.Fatal("B is not the answer to q1")
+	}
+	if wrong.CorrectAnswer != "A" {
+		t.Fatalf("correct answer = %q, want A", wrong.CorrectAnswer)
+	}
+	if wrong.UserState.Status != QuizStatusWrong || !wrong.UserState.IsWrongBook {
+		t.Fatalf("wrong answer state = %+v", wrong.UserState)
+	}
+	if wrong.UserState.WrongCount != 1 || wrong.UserState.AttemptCount != 1 {
+		t.Fatalf("counters = %+v", wrong.UserState)
+	}
+	if wrong.SRS == nil || wrong.SRS.DueAt > time.Now().Unix()+900 {
+		t.Fatalf("wrong answer should requeue within ten minutes: %+v", wrong.SRS)
+	}
+
+	right, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q1", Choice: "A"})
+	if err != nil {
+		t.Fatalf("right answer: %v", err)
+	}
+	if !right.Correct || right.UserState.Status != QuizStatusMastered {
+		t.Fatalf("right answer state = %+v", right.UserState)
+	}
+	if right.UserState.IsWrongBook {
+		t.Fatal("a correct answer must leave the wrong book")
+	}
+	if right.UserState.AttemptCount != 2 || right.UserState.StreakCorrect != 1 {
+		t.Fatalf("counters = %+v", right.UserState)
+	}
+
+	multi, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q2", Choice: "ba"})
+	if err != nil {
+		t.Fatalf("multi answer: %v", err)
+	}
+	if !multi.Correct {
+		t.Fatal("BA must equal AB for a multiple-choice question")
+	}
+	multiWrong, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q2", Choice: "A"})
+	if err != nil {
+		t.Fatalf("partial multi answer: %v", err)
+	}
+	if multiWrong.Correct {
+		t.Fatal("a partial selection must be wrong")
+	}
+
+	subjHard, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q4", Rating: FSRSRatingHard})
+	if err != nil {
+		t.Fatalf("subjective hard: %v", err)
+	}
+	if subjHard.UserState.Status != QuizStatusFuzzy || !subjHard.UserState.IsWrongBook {
+		t.Fatalf("hard subjective state = %+v", subjHard.UserState)
+	}
+	subjGood, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q4", Rating: FSRSRatingGood})
+	if err != nil {
+		t.Fatalf("subjective good: %v", err)
+	}
+	if subjGood.UserState.Status != QuizStatusMastered || subjGood.UserState.IsWrongBook {
+		t.Fatalf("good subjective state = %+v", subjGood.UserState)
+	}
+
+	judge, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q3", Choice: "B"})
+	if err != nil {
+		t.Fatalf("judge answer: %v", err)
+	}
+	if !judge.Correct {
+		t.Fatal("B is the answer to q3")
+	}
+}
+
+// TestQuizV2ReciteMode pins the one place the mode changes the verdict: in recite mode the
+// answer is already on screen, so the reader's own grade decides — even for an objective
+// question, where a selection would otherwise be compared with the bank's answer.
+//
+// TestQuizV2ReciteMode 固定模式改变判定的唯一位置：背诵模式下答案就在屏幕上，
+// 因此由读者自己的评分决定——即使对客观题也是如此，否则会拿选择去和题库答案比对。
+func TestQuizV2ReciteMode(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	good, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{
+		QID: "q1", Mode: "recite", Rating: FSRSRatingEasy,
+	})
+	if err != nil {
+		t.Fatalf("recite easy: %v", err)
+	}
+	if !good.Correct || good.UserState.Status != QuizStatusMastered {
+		t.Fatalf("recite easy = %+v", good.UserState)
+	}
+
+	again, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{
+		QID: "q2", Mode: "recite", Rating: FSRSRatingAgain,
+	})
+	if err != nil {
+		t.Fatalf("recite again: %v", err)
+	}
+	if again.Correct {
+		t.Fatal("recite with rating 1 must be wrong")
+	}
+	if again.UserState.Status != QuizStatusWrong || !again.UserState.IsWrongBook {
+		t.Fatalf("recite again state = %+v", again.UserState)
+	}
+}
+
+// TestQuizV2MetaAndPrefs covers the two small write paths: flags/notes and the preference blob.
+//
+// TestQuizV2MetaAndPrefs 覆盖两条小的写入路径：标记/笔记与偏好块。
+func TestQuizV2MetaAndPrefs(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	meta, err := svc.UpdateMeta(ctx, "p1", dto.QuizMetaReq{
+		QID: "q1", IsFavorite: qv2BoolPtr(true), NoteText: qv2StrPtr("记一下"),
+	})
+	if err != nil {
+		t.Fatalf("update meta: %v", err)
+	}
+	if !meta.IsFavorite || meta.NoteText != "记一下" {
+		t.Fatalf("meta = %+v", meta)
+	}
+	meta2, err := svc.UpdateMeta(ctx, "p1", dto.QuizMetaReq{QID: "q1", NoteText: qv2StrPtr("改一下")})
+	if err != nil {
+		t.Fatalf("update note only: %v", err)
+	}
+	if !meta2.IsFavorite {
+		t.Fatal("updating the note must not clear the favourite flag")
+	}
+	if meta2.NoteText != "改一下" {
+		t.Fatalf("note = %q", meta2.NoteText)
+	}
+	meta3, err := svc.UpdateMeta(ctx, "p1", dto.QuizMetaReq{QID: "q1", IsFavorite: qv2BoolPtr(false)})
+	if err != nil {
+		t.Fatalf("clear favourite: %v", err)
+	}
+	if meta3.IsFavorite {
+		t.Fatal("favourite flag should be cleared")
+	}
+
+	if err := svc.SavePrefs(ctx, "p1", dto.QuizUserPrefs{
+		AutoNext: false, ShuffleOptions: true, FontSize: "lg", ActivePlanID: "plan-x",
+	}); err != nil {
+		t.Fatalf("save prefs: %v", err)
+	}
+	prefs, err := svc.qv2LoadPrefs(ctx, "p1")
+	if err != nil {
+		t.Fatalf("load prefs: %v", err)
+	}
+	if prefs.AutoNext || !prefs.ShuffleOptions || prefs.FontSize != "lg" || prefs.ActivePlanID != "plan-x" {
+		t.Fatalf("prefs = %+v", prefs)
+	}
+}
+
+// ── Queries, groups, tree ────────────────────────────────────────────────────────────────
+
+// TestQuizV2QueryFiltersAndGroups covers paging, the status buckets, search, and the group
+// attachment that makes a case cluster readable.
+//
+// TestQuizV2QueryFiltersAndGroups 覆盖分页、状态桶、搜索，以及让病例串题可读的题组附加。
+func TestQuizV2QueryFiltersAndGroups(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	all, err := svc.QueryQuestions(ctx, "p1", dto.QuizQueryReq{Bank: "oral"})
+	if err != nil {
+		t.Fatalf("query all: %v", err)
+	}
+	if all.Total != 7 || len(all.Questions) != 7 {
+		t.Fatalf("total = %d, questions = %d, want 7/7", all.Total, len(all.Questions))
+	}
+
+	page, err := svc.QueryQuestions(ctx, "p1", dto.QuizQueryReq{Bank: "oral", Limit: 2, Offset: 2})
+	if err != nil {
+		t.Fatalf("query page: %v", err)
+	}
+	if page.Total != 7 || len(page.Questions) != 2 {
+		t.Fatalf("page = total %d, len %d", page.Total, len(page.Questions))
+	}
+	if page.Questions[0].QID != "q3" {
+		t.Fatalf("page starts at %q, want q3", page.Questions[0].QID)
+	}
+
+	newOnly, err := svc.QueryQuestions(ctx, "p1", dto.QuizQueryReq{Bank: "oral", Status: "new"})
+	if err != nil {
+		t.Fatalf("query new: %v", err)
+	}
+	if newOnly.Total != 7 {
+		t.Fatalf("new total = %d, want 7", newOnly.Total)
+	}
+
+	if _, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q1", Choice: "B"}); err != nil {
+		t.Fatalf("answer wrong: %v", err)
+	}
+	wrongOnly, err := svc.QueryQuestions(ctx, "p1", dto.QuizQueryReq{Bank: "oral", Status: "wrong"})
+	if err != nil {
+		t.Fatalf("query wrong: %v", err)
+	}
+	if wrongOnly.Total != 1 || wrongOnly.Questions[0].QID != "q1" {
+		t.Fatalf("wrong bucket = %d %v", wrongOnly.Total, wrongOnly.Questions)
+	}
+	if wrongOnly.Questions[0].UserState == nil || !wrongOnly.Questions[0].UserState.IsWrongBook {
+		t.Fatal("the wrong question must carry its state")
+	}
+
+	// Search: a three-rune term goes through FTS (or the LIKE fallback when the index cannot
+	// tokenise it), a one-rune term can only go through LIKE.
+	//
+	// 搜索：三个字的词走 FTS（索引切不动时走 LIKE 兜底），一个字的词只能走 LIKE。
+	long, err := svc.QueryQuestions(ctx, "p1", dto.QuizQueryReq{Bank: "oral", Query: "牙釉质"})
+	if err != nil {
+		t.Fatalf("search long: %v", err)
+	}
+	if long.Total == 0 {
+		t.Fatal("searching 牙釉质 should find q1")
+	}
+	short, err := svc.QueryQuestions(ctx, "p1", dto.QuizQueryReq{Bank: "oral", Query: "牙"})
+	if err != nil {
+		t.Fatalf("search short: %v", err)
+	}
+	if short.Total == 0 {
+		t.Fatal("searching 牙 should find something")
+	}
+
+	chapter, err := svc.QueryQuestions(ctx, "p1", dto.QuizQueryReq{Bank: "oral", ChapterID: "C3"})
+	if err != nil {
+		t.Fatalf("query chapter: %v", err)
+	}
+	if chapter.Total != 3 {
+		t.Fatalf("chapter C3 total = %d, want 3", chapter.Total)
+	}
+	groupSeen := false
+	for _, q := range chapter.Questions {
+		if q.GroupKey == "" {
+			continue
+		}
+		if q.Group == nil {
+			t.Fatalf("question %s has a group key but no group payload", q.QID)
+		}
+		if q.GroupKey == "g-a34" {
+			groupSeen = true
+			if q.Group.TotalInGroup != 2 {
+				t.Fatalf("group total = %d, want 2", q.Group.TotalInGroup)
+			}
+			if q.Group.GroupType != "A3A4" || q.Group.SharedStem == "" {
+				t.Fatalf("group payload = %+v", q.Group)
+			}
+			if len(q.Group.SharedOptions) != 2 {
+				t.Fatalf("shared options = %d, want 2", len(q.Group.SharedOptions))
+			}
+		}
+	}
+	if !groupSeen {
+		t.Fatal("the A3/A4 group was not attached")
+	}
+
+	// Checkpoint: submitting with a scope key must be readable on the next query.
+	//
+	// 断点：带 scope key 提交后，下一次查询必须能读到它。
+	if _, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q5", Choice: "B", ScopeKey: "C3", Index: 4}); err != nil {
+		t.Fatalf("answer with scope: %v", err)
+	}
+	resumed, err := svc.QueryQuestions(ctx, "p1", dto.QuizQueryReq{Bank: "oral", ChapterID: "C3", ScopeKey: "C3"})
+	if err != nil {
+		t.Fatalf("query with scope: %v", err)
+	}
+	if resumed.CheckpointQID != "q5" || resumed.CheckpointIndex != 4 {
+		t.Fatalf("checkpoint = %q/%d, want q5/4", resumed.CheckpointQID, resumed.CheckpointIndex)
+	}
+}
+
+// TestQuizV2QuestionJSONShape pins the wire shape the browser relies on: an option list is
+// always an array, never null or missing, even for a question that has no options at all.
+//
+// TestQuizV2QuestionJSONShape 固定浏览器依赖的线上形态：选项列表永远是数组，
+// 绝不是 null 或缺失，即使这道题本来就没有选项。
+func TestQuizV2QuestionJSONShape(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	resp, err := svc.QueryQuestions(ctx, "p1", dto.QuizQueryReq{Bank: "oral", ChapterID: "C2"})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	var subjective *dto.QuizQuestionDTO
+	for i := range resp.Questions {
+		if resp.Questions[i].QID == "q4" {
+			subjective = &resp.Questions[i]
+		}
+	}
+	if subjective == nil {
+		t.Fatal("q4 missing from the C2 page")
+	}
+	raw, err := json.Marshal(subjective)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if strings.Contains(string(raw), `"options":null`) || !strings.Contains(string(raw), `"options":[]`) {
+		t.Fatalf("options must serialize as []: %s", raw)
+	}
+	if strings.Contains(string(raw), `"dupSchools":null`) {
+		t.Fatalf("dupSchools must serialize as []: %s", raw)
+	}
+}
+
+// TestQuizV2Tree checks the chapter tree: nesting, and progress rolled up to the ancestors.
+//
+// TestQuizV2Tree 检查章节目录树：嵌套关系，以及向上汇总到祖先的进度。
+func TestQuizV2Tree(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	tree, err := svc.GetTree(ctx, "p1", "oral")
+	if err != nil {
+		t.Fatalf("get tree: %v", err)
+	}
+	if tree.Bank.BankKey != "oral" || tree.Bank.Name != "口腔题库" {
+		t.Fatalf("bank = %+v", tree.Bank)
+	}
+	if len(tree.Nodes) != 2 {
+		t.Fatalf("roots = %d, want 2", len(tree.Nodes))
+	}
+	var s1 *dto.QuizNodeDTO
+	for i := range tree.Nodes {
+		if tree.Nodes[i].NodeID == "n-s1" {
+			s1 = &tree.Nodes[i]
+		}
+	}
+	if s1 == nil {
+		t.Fatal("node n-s1 missing")
+	}
+	if len(s1.Children) != 2 {
+		t.Fatalf("n-s1 children = %d, want 2", len(s1.Children))
+	}
+
+	if _, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q1", Choice: "A"}); err != nil {
+		t.Fatalf("answer: %v", err)
+	}
+	tree, err = svc.GetTree(ctx, "p1", "oral")
+	if err != nil {
+		t.Fatalf("get tree again: %v", err)
+	}
+	for i := range tree.Nodes {
+		if tree.Nodes[i].NodeID != "n-s1" {
+			continue
+		}
+		if tree.Nodes[i].DoneCount != 1 || tree.Nodes[i].CorrectCount != 1 {
+			t.Fatalf("n-s1 progress = done %d correct %d, want 1/1",
+				tree.Nodes[i].DoneCount, tree.Nodes[i].CorrectCount)
+		}
+		for _, child := range tree.Nodes[i].Children {
+			if child.NodeID == "n-c1" && child.DoneCount != 1 {
+				t.Fatalf("n-c1 done = %d, want 1", child.DoneCount)
+			}
+		}
+	}
+}
+
+// ── Plans ────────────────────────────────────────────────────────────────────────────────
+
+// TestQuizV2PlanCRUDAndQueue walks the plan lifecycle and the interleaved queue: estimate,
+// create, queue today's new questions, answer one, and watch the quota shrink.
+//
+// TestQuizV2PlanCRUDAndQueue 走一遍计划生命周期与穿插队列：预估、创建、取今日新题、答一题、
+// 看配额减少。
+func TestQuizV2PlanCRUDAndQueue(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	estimate, err := svc.EstimatePlanScope(ctx, dto.QuizPlanScope{Banks: []string{"oral"}}, nil, nil)
+	if err != nil {
+		t.Fatalf("estimate: %v", err)
+	}
+	if estimate != 7 {
+		t.Fatalf("estimate = %d, want 7", estimate)
+	}
+	subjectOnly, err := svc.EstimatePlanScope(ctx, dto.QuizPlanScope{Subjects: []string{"S1"}}, nil, nil)
+	if err != nil {
+		t.Fatalf("estimate subject: %v", err)
+	}
+	if subjectOnly != 4 {
+		t.Fatalf("subject estimate = %d, want 4", subjectOnly)
+	}
+	objectiveOnly, err := svc.EstimatePlanScope(ctx, dto.QuizPlanScope{Banks: []string{"oral"}},
+		[]int{QuizQModeSingle, QuizQModeMulti, QuizQModeJudge}, nil)
+	if err != nil {
+		t.Fatalf("estimate mode: %v", err)
+	}
+	if objectiveOnly != 6 {
+		t.Fatalf("objective estimate = %d, want 6", objectiveOnly)
+	}
+
+	plan, err := svc.UpsertPlan(ctx, "p1", dto.QuizPlanUpsertReq{
+		Name:        "冲刺计划",
+		Scope:       dto.QuizPlanScope{Banks: []string{"oral"}},
+		DailyNew:    3,
+		DailyReview: 2,
+		SetActive:   true,
+	})
+	if err != nil {
+		t.Fatalf("upsert plan: %v", err)
+	}
+	if plan.PlanID == "" || !plan.IsActive {
+		t.Fatalf("plan = %+v", plan)
+	}
+	if plan.TotalInScope != 7 || plan.DailyNew != 3 || plan.DailyReview != 2 {
+		t.Fatalf("plan numbers = %+v", plan)
+	}
+
+	queue, err := svc.GetPlanQueue(ctx, "p1", plan.PlanID)
+	if err != nil {
+		t.Fatalf("queue: %v", err)
+	}
+	if queue.NewCount != 3 || len(queue.Questions) != 3 {
+		t.Fatalf("queue = new %d, questions %d, want 3/3", queue.NewCount, len(queue.Questions))
+	}
+	if queue.ReviewCount != 0 {
+		t.Fatalf("review count = %d, want 0 before any answer", queue.ReviewCount)
+	}
+
+	first := queue.Questions[0]
+	if _, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{
+		QID: first.QID, Choice: first.Answer, PlanID: plan.PlanID,
+	}); err != nil {
+		t.Fatalf("answer in plan: %v", err)
+	}
+
+	queue2, err := svc.GetPlanQueue(ctx, "p1", plan.PlanID)
+	if err != nil {
+		t.Fatalf("queue again: %v", err)
+	}
+	if queue2.NewCount != 2 {
+		t.Fatalf("new count after one answer = %d, want 2", queue2.NewCount)
+	}
+	if queue2.Plan.TodayNewDone != 1 || queue2.Plan.TodayCorrect != 1 {
+		t.Fatalf("today = new %d correct %d, want 1/1", queue2.Plan.TodayNewDone, queue2.Plan.TodayCorrect)
+	}
+	if queue2.Plan.LearnedCount != 1 {
+		t.Fatalf("learned = %d, want 1", queue2.Plan.LearnedCount)
+	}
+
+	updated, err := svc.UpsertPlan(ctx, "p1", dto.QuizPlanUpsertReq{
+		PlanID:      plan.PlanID,
+		Name:        "改名后的计划",
+		Scope:       dto.QuizPlanScope{Subjects: []string{"S1"}},
+		DailyNew:    5,
+		DailyReview: 5,
+	})
+	if err != nil {
+		t.Fatalf("update plan: %v", err)
+	}
+	if updated.Name != "改名后的计划" || updated.TotalInScope != 4 {
+		t.Fatalf("updated plan = %+v", updated)
+	}
+	plans, err := svc.ListPlans(ctx, "p1")
+	if err != nil {
+		t.Fatalf("list plans: %v", err)
+	}
+	if len(plans) != 1 {
+		t.Fatalf("plans = %d, want 1 (update must not duplicate)", len(plans))
+	}
+
+	second, err := svc.UpsertPlan(ctx, "p1", dto.QuizPlanUpsertReq{
+		Name: "第二个计划", Scope: dto.QuizPlanScope{Chapters: []string{"C3"}}, DailyNew: 1, DailyReview: 1,
+	})
+	if err != nil {
+		t.Fatalf("second plan: %v", err)
+	}
+	if err := svc.SetActivePlan(ctx, "p1", second.PlanID); err != nil {
+		t.Fatalf("set active: %v", err)
+	}
+	plans, err = svc.ListPlans(ctx, "p1")
+	if err != nil {
+		t.Fatalf("list plans 2: %v", err)
+	}
+	active := 0
+	for _, p := range plans {
+		if p.IsActive {
+			active++
+			if p.PlanID != second.PlanID {
+				t.Fatalf("active plan = %q, want %q", p.PlanID, second.PlanID)
+			}
+		}
+	}
+	if active != 1 {
+		t.Fatalf("active plans = %d, want exactly 1", active)
+	}
+
+	if err := svc.DeletePlan(ctx, "p1", plan.PlanID); err != nil {
+		t.Fatalf("delete plan: %v", err)
+	}
+	plans, err = svc.ListPlans(ctx, "p1")
+	if err != nil {
+		t.Fatalf("list plans 3: %v", err)
+	}
+	if len(plans) != 1 || plans[0].PlanID != second.PlanID {
+		t.Fatalf("plans after delete = %+v", plans)
+	}
+	if err := svc.DeletePlan(ctx, "p1", "does-not-exist"); err != nil {
+		t.Fatalf("deleting a missing plan must be a no-op: %v", err)
+	}
+}
+
+// TestQuizV2PlanQueueInterleavesReviews checks the mixing rule: due reviews come first, then
+// new questions, and the same group stays adjacent.
+//
+// TestQuizV2PlanQueueInterleavesReviews 检查混合规则：到期复习先出，然后是新题，
+// 且同一题组保持相邻。
+func TestQuizV2PlanQueueInterleavesReviews(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	plan, err := svc.UpsertPlan(ctx, "p1", dto.QuizPlanUpsertReq{
+		Name: "穿插", Scope: dto.QuizPlanScope{Banks: []string{"oral"}}, DailyNew: 4, DailyReview: 4,
+	})
+	if err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	// Two questions become due reviews, three stay new.
+	//
+	// 两道题变成到期复习，三道仍是新题。
+	for _, qid := range []string{"q5", "q6"} {
+		if _, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: qid, Choice: "A"}); err != nil {
+			t.Fatalf("answer %s: %v", qid, err)
+		}
+	}
+	// Force both cards due now: a manual "Again" requeues them in ten minutes, so move the
+	// clock by writing the cards directly.
+	//
+	// 把两张卡片强制设为现在到期：手动「重来」只是十分钟后回炉，因此直接把卡片写过去。
+	db, err := svc.user()
+	if err != nil {
+		t.Fatalf("user db: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE quiz_srs_cards SET due_at = ? WHERE profile_id = ?`, time.Now().Unix()-60, "p1"); err != nil {
+		t.Fatalf("force due: %v", err)
+	}
+
+	queue, err := svc.GetPlanQueue(ctx, "p1", plan.PlanID)
+	if err != nil {
+		t.Fatalf("queue: %v", err)
+	}
+	if queue.ReviewCount != 2 {
+		t.Fatalf("review count = %d, want 2", queue.ReviewCount)
+	}
+	if queue.NewCount != 4 {
+		t.Fatalf("new count = %d, want 4", queue.NewCount)
+	}
+	if len(queue.Questions) != 6 {
+		t.Fatalf("questions = %d, want 6", len(queue.Questions))
+	}
+	// The two most urgent reviews lead.
+	//
+	// 最紧迫的两道复习题排在最前。
+	if queue.Questions[0].QID != "q5" && queue.Questions[0].QID != "q6" {
+		t.Fatalf("queue starts with %q, want a due review", queue.Questions[0].QID)
+	}
+	// q5 and q6 share group g-a34 and must end up adjacent.
+	//
+	// q5 与 q6 同属 g-a34 题组，必须相邻。
+	pos := map[string]int{}
+	for i, q := range queue.Questions {
+		pos[q.QID] = i
+	}
+	if d := pos["q6"] - pos["q5"]; d != 1 && d != -1 {
+		t.Fatalf("group members are %d apart, want adjacent", d)
+	}
+}
+
+// ── Exams ────────────────────────────────────────────────────────────────────────────────
+
+// TestQuizV2Exam covers assembling a paper, grading it, and reading it back from history.
+//
+// TestQuizV2Exam 覆盖组卷、判分，以及从历史里读回。
+func TestQuizV2Exam(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	start, err := svc.StartExam(ctx, "p1", dto.QuizExamStartReq{
+		Title: "期末模考", Mode: "exam", Bank: "oral", Count: 5, DurationMin: 30,
+	})
+	if err != nil {
+		t.Fatalf("start exam: %v", err)
+	}
+	if start.TotalCount != 5 || len(start.Questions) != 5 {
+		t.Fatalf("paper = %d/%d, want 5/5", start.TotalCount, len(start.Questions))
+	}
+	if start.DurationSec != 1800 {
+		t.Fatalf("duration = %d, want 1800", start.DurationSec)
+	}
+	if start.SessionSeed == "" {
+		t.Fatal("session seed must be filled")
+	}
+
+	answers := map[string]string{}
+	ratings := map[string]int{}
+	for _, q := range start.Questions {
+		if !qv2IsSubjective(q.QMode, q.TypeStr) {
+			answers[q.QID] = q.Answer
+		} else {
+			ratings[q.QID] = FSRSRatingEasy
+		}
+	}
+	result, err := svc.SubmitExam(ctx, "p1", dto.QuizExamSubmitReq{
+		Title: "期末模考", Mode: "exam", DurationSec: 600, Answers: answers, SelfRatings: ratings,
+	})
+	if err != nil {
+		t.Fatalf("submit exam: %v", err)
+	}
+	if result.SessionID == "" {
+		t.Fatal("session id must be filled")
+	}
+	if result.TotalCount != 5 || result.CorrectCount != 5 || result.WrongCount != 0 {
+		t.Fatalf("result = total %d correct %d wrong %d", result.TotalCount, result.CorrectCount, result.WrongCount)
+	}
+	if result.Accuracy != 1 {
+		t.Fatalf("accuracy = %v, want 1", result.Accuracy)
+	}
+	if len(result.TypeStats) == 0 {
+		t.Fatal("type stats must not be empty")
+	}
+
+	history, err := svc.ListExamHistory(ctx, "p1", 10)
+	if err != nil {
+		t.Fatalf("history: %v", err)
+	}
+	if len(history) != 1 {
+		t.Fatalf("history rows = %d, want 1", len(history))
+	}
+	if history[0].SessionID != result.SessionID || history[0].CorrectCount != 5 {
+		t.Fatalf("history row = %+v", history[0])
+	}
+
+	// A wrong paper must report the wrong ids and feed the wrong book.
+	//
+	// 答错的试卷必须报出错题 id，并写进错题本。
+	start2, err := svc.StartExam(ctx, "p1", dto.QuizExamStartReq{Bank: "oral", Count: 2})
+	if err != nil {
+		t.Fatalf("start exam 2: %v", err)
+	}
+	badAnswers := map[string]string{}
+	for _, q := range start2.Questions {
+		if !qv2IsSubjective(q.QMode, q.TypeStr) {
+			badAnswers[q.QID] = "Z"
+		}
+	}
+	bad, err := svc.SubmitExam(ctx, "p1", dto.QuizExamSubmitReq{Title: "错卷", Answers: badAnswers})
+	if err != nil {
+		t.Fatalf("submit bad exam: %v", err)
+	}
+	if bad.CorrectCount != 0 || len(bad.WrongQIDs) != bad.TotalCount {
+		t.Fatalf("bad result = correct %d wrong ids %d total %d", bad.CorrectCount, len(bad.WrongQIDs), bad.TotalCount)
+	}
+	if bad.Accuracy != 0 {
+		t.Fatalf("bad accuracy = %v, want 0", bad.Accuracy)
+	}
+	history, err = svc.ListExamHistory(ctx, "p1", 10)
+	if err != nil {
+		t.Fatalf("history 2: %v", err)
+	}
+	if len(history) != 2 {
+		t.Fatalf("history rows = %d, want 2", len(history))
+	}
+
+	// A paper submitted with its full qid list must count every question, including the ones
+	// the reader never answered: an exam is the whole paper, not the part that was filled in.
+	//
+	// 带着完整 qid 列表交卷时，卷子上的每一题都要计入，包括读者完全没答的题：
+	// 一场考试是整张卷子，而不是填了的那部分。
+	start3, err := svc.StartExam(ctx, "p1", dto.QuizExamStartReq{Bank: "oral", Count: 3})
+	if err != nil {
+		t.Fatalf("start exam 3: %v", err)
+	}
+	qids := make([]string, 0, len(start3.Questions))
+	partialAnswers := map[string]string{}
+	skipped := false
+	for _, q := range start3.Questions {
+		qids = append(qids, q.QID)
+		if qv2IsSubjective(q.QMode, q.TypeStr) {
+			continue
+		}
+		if !skipped {
+			skipped = true
+			continue
+		}
+		partialAnswers[q.QID] = q.Answer
+	}
+	partial, err := svc.SubmitExam(ctx, "p1", dto.QuizExamSubmitReq{
+		Title: "半卷", QIDs: qids, Answers: partialAnswers,
+	})
+	if err != nil {
+		t.Fatalf("submit partial exam: %v", err)
+	}
+	if partial.TotalCount != len(qids) {
+		t.Fatalf("partial paper total = %d, want %d", partial.TotalCount, len(qids))
+	}
+	if partial.AnsweredCount != len(partialAnswers) {
+		t.Fatalf("partial paper answered = %d, want %d", partial.AnsweredCount, len(partialAnswers))
+	}
+	if partial.CorrectCount != len(partialAnswers) {
+		t.Fatalf("partial paper correct = %d, want %d", partial.CorrectCount, len(partialAnswers))
+	}
+	if partial.WrongCount != len(qids)-len(partialAnswers) {
+		t.Fatalf("partial paper wrong = %d, want %d", partial.WrongCount, len(qids)-len(partialAnswers))
+	}
+}
+
+// ── Migration and export ─────────────────────────────────────────────────────────────────
+
+// TestQuizV2MigrateAndExport covers the local wrong-book import and the Markdown export.
+//
+// TestQuizV2MigrateAndExport 覆盖本地错题本导入与 Markdown 导出。
+func TestQuizV2MigrateAndExport(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	migrated, err := svc.MigrateLocalWrongBook(ctx, "p1", []dto.QuizLocalMigrateItem{
+		{ID: "q1", WrongCount: 2, IsFavorite: true, UserChoice: "B"},
+		{Stem: "牙周袋", WrongCount: 1},
+		{ID: "ghost", Stem: "题库里没有这道题", WrongCount: 1},
+	})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if migrated.Received != 3 || migrated.Matched != 2 || migrated.Unmatched != 1 {
+		t.Fatalf("migrated = %+v, want 3/2/1", migrated)
+	}
+
+	state, err := svc.qv2LoadState(ctx, "p1", "q1")
+	if err != nil || state == nil {
+		t.Fatalf("state after migrate: %v %+v", err, state)
+	}
+	if !state.IsWrongBook || !state.IsFavorite || state.WrongCount != 2 {
+		t.Fatalf("state = %+v", state)
+	}
+	if state.Status != QuizStatusWrong {
+		t.Fatalf("status = %d, want wrong", state.Status)
+	}
+
+	name, body, err := svc.ExportMarkdown(ctx, "p1", "wrong")
+	if err != nil {
+		t.Fatalf("export: %v", err)
+	}
+	if !strings.HasSuffix(name, ".md") {
+		t.Fatalf("filename = %q", name)
+	}
+	if !strings.Contains(body, "错题本") {
+		t.Fatalf("export body has no title:\n%s", body)
+	}
+	if !strings.Contains(body, "牙釉质") {
+		t.Fatalf("export body has no options:\n%s", body)
+	}
+	if !strings.Contains(body, "牙周袋") {
+		t.Fatalf("export body has no subjective question:\n%s", body)
+	}
+	if !strings.Contains(body, "共 2 题") {
+		t.Fatalf("export should hold the two migrated questions:\n%s", body)
+	}
+
+	favName, favBody, err := svc.ExportMarkdown(ctx, "p1", "favorite")
+	if err != nil {
+		t.Fatalf("export favourite: %v", err)
+	}
+	if !strings.Contains(favName, "favorite") || !strings.Contains(favBody, "收藏") {
+		t.Fatalf("favourite export = %q\n%s", favName, favBody)
+	}
+}
+
+// ── Availability ─────────────────────────────────────────────────────────────────────────
+
+// TestQuizV2UnavailableBank keeps the "start the service first, copy the bank later" path
+// working: no bank means a page that says so, not an error.
+//
+// TestQuizV2UnavailableBank 让「先启服务、后传题库」的路径可用：没有题库只意味着页面这样说明，
+// 而不是一个错误。
+func TestQuizV2UnavailableBank(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.BlogConfig{
+		QuizBankPath:   filepath.Join(dir, "missing.sqlite3"),
+		QuizUserDBPath: filepath.Join(dir, "quiz-user.sqlite3"),
+	}
+	svc := NewQuizV2Service(cfg, "", zap.NewNop())
+	defer svc.Close()
+	ctx := context.Background()
+
+	if svc.Available() {
+		t.Fatal("a missing bank must not be available")
+	}
+	boot, err := svc.Bootstrap(ctx, "default")
+	if err != nil {
+		t.Fatalf("bootstrap without a bank: %v", err)
+	}
+	if boot.Available {
+		t.Fatal("bootstrap must report the bank as unavailable")
+	}
+	if boot.GateEnabled {
+		t.Fatal("gate should be off")
+	}
+	if _, err := svc.QueryQuestions(ctx, "default", dto.QuizQueryReq{}); err == nil {
+		t.Fatal("querying without a bank must fail")
+	}
+
+	// Drop the bank in place: the same service must pick it up without a restart.
+	//
+	// 把题库放进去：同一个服务必须无需重启就能用上它。
+	qv2BuildTestBank(t, cfg.QuizBankPath)
+	if !svc.Available() {
+		t.Fatal("the bank should become available after the file appears")
+	}
+	boot, err = svc.Bootstrap(ctx, "default")
+	if err != nil {
+		t.Fatalf("bootstrap after the bank appeared: %v", err)
+	}
+	if !boot.Available || len(boot.Banks) != 1 || boot.Banks[0].QuestionCount != 7 {
+		t.Fatalf("bootstrap after bank = %+v", boot)
+	}
+}
+
+// TestQuizV2BootstrapCounters checks the dashboard numbers.
+//
+// TestQuizV2BootstrapCounters 检查仪表盘数字。
+func TestQuizV2BootstrapCounters(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	plan, err := svc.UpsertPlan(ctx, "p1", dto.QuizPlanUpsertReq{
+		Name: "统计", Scope: dto.QuizPlanScope{Banks: []string{"oral"}}, DailyNew: 5, DailyReview: 5,
+	})
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if _, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q1", Choice: "A", PlanID: plan.PlanID}); err != nil {
+		t.Fatalf("answer right: %v", err)
+	}
+	if _, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q2", Choice: "C", PlanID: plan.PlanID}); err != nil {
+		t.Fatalf("answer wrong: %v", err)
+	}
+	if _, err := svc.UpdateMeta(ctx, "p1", dto.QuizMetaReq{QID: "q3", IsFavorite: qv2BoolPtr(true)}); err != nil {
+		t.Fatalf("favourite: %v", err)
+	}
+
+	boot, err := svc.Bootstrap(ctx, "p1")
+	if err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	if boot.TotalDone != 2 || boot.TotalCorrect != 1 {
+		t.Fatalf("totals = done %d correct %d, want 2/1", boot.TotalDone, boot.TotalCorrect)
+	}
+	if boot.WrongBookCount != 1 {
+		t.Fatalf("wrong book = %d, want 1", boot.WrongBookCount)
+	}
+	if boot.FavoriteCount != 1 {
+		t.Fatalf("favourites = %d, want 1", boot.FavoriteCount)
+	}
+	if boot.TodayDone != 2 || boot.TodayCorrect != 1 {
+		t.Fatalf("today = done %d correct %d, want 2/1", boot.TodayDone, boot.TodayCorrect)
+	}
+	if len(boot.Banks) != 1 || boot.Banks[0].DoneCount != 2 || boot.Banks[0].WrongCount != 1 {
+		t.Fatalf("bank summary = %+v", boot.Banks)
+	}
+	if len(boot.Plans) != 1 {
+		t.Fatalf("plans = %d, want 1", len(boot.Plans))
+	}
+}

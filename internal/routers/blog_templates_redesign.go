@@ -67,6 +67,13 @@ var blogChromePartials = `
       </div>
     </div>
     <a href="/blog/graph">图谱</a>
+    <!-- 刷题是一级入口，与图谱并列：读者看完一张图之后最常问的下一句是「这些知识点考什么」。
+         它只加在 .topnav 与 .mnav，不动 .dock——移动端底部胶囊只保留三个动作键。
+
+         The workbench is a first-class entry beside the graph: after a map of how the notes
+         connect, the next question is what is actually examined. It is added to .topnav and
+         .mnav only; the mobile capsule keeps its three action keys untouched. -->
+    <a href="/blog/quiz">刷题</a>
     {{range .Pages}}<a href="{{.URL}}">{{.Title}}</a>{{end}}
     {{if .HasShelf}}<a href="/blog/shelf">资料</a>{{end}}
     {{if and .Indexable .FeedURL}}<button type="button" class="topnav-feed" data-feed="{{.FeedURL}}" aria-label="订阅《{{.SiteName}}》"><svg class="topnav-feed-icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.002 2.725a.75.75 0 0 1 .797-.699C8.79 2.42 13.58 7.21 13.974 13.201a.75.75 0 0 1-1.497.098 10.502 10.502 0 0 0-9.776-9.776.747.747 0 0 1-.7-.798ZM2.84 7.05h-.002a7.002 7.002 0 0 1 6.113 6.111.75.75 0 0 1-1.49.178 5.503 5.503 0 0 0-4.8-4.8.75.75 0 0 1 .179-1.489ZM2 13a1 1 0 1 1 2 0 1 1 0 0 1-2 0Z"/></svg><span class="topnav-feed-text">订阅</span></button>{{end}}
@@ -96,6 +103,7 @@ var blogChromePartials = `
   <div class="mnav-title">博客</div>
   <a href="/blog/all">全部笔记</a>
   <a href="/blog/graph">图谱</a>
+  <a href="/blog/quiz">刷题</a>
   {{range .Sections}}<a href="/blog/c/{{.Slug}}">{{.Name}}<span class="dd-n">{{.Count}}</span></a>{{end}}
   <a href="/blog/archives">归档</a>
   <div class="mnav-title">页面</div>

@@ -1,5 +1,7 @@
 package config
 
+import "strings"
+
 // BlogConfig built-in blog rendering configuration
 // BlogConfig 内置博客渲染配置
 type BlogConfig struct {
@@ -135,6 +137,34 @@ type BlogConfig struct {
 	//
 	// BarkServer 是 Bark API 的源站。默认官方服务；自建实例只需把这里指向它的源站，无需改代码。
 	BarkServer string `yaml:"bark-server" default:"https://api.day.app"`
+
+	// QuizBankPath is the read-only question bank database built offline by
+	// scripts/build_quiz_bank.py. It is opened read-only and never written by the service, so a
+	// deployment can drop a new bank file in place without restarting.
+	//
+	// QuizBankPath 是离线构建的只读题库数据库（由 scripts/build_quiz_bank.py 生成）。
+	// 服务只以只读方式打开它、从不写入，因此部署时替换题库文件无需重启。
+	QuizBankPath string `yaml:"quiz-bank-path" default:"storage/database/quiz-bank.sqlite3"`
+
+	// QuizUserDBPath is the per-profile cloud database: answers, SRS cards, plans, exam
+	// history. It is created on demand together with all of its tables.
+	//
+	// QuizUserDBPath 是按 profile 隔离的用户云端数据库：作答、SRS 卡片、计划、模考历史。
+	// 首次使用时自动创建，并建好全部表结构。
+	QuizUserDBPath string `yaml:"quiz-user-db-path" default:"storage/database/quiz-user.sqlite3"`
+
+	// QuizPassphrase is the single shared passphrase of the quiz gate. Empty means the gate is
+	// off and every reader shares the "default" profile.
+	//
+	// QuizPassphrase 是刷题入口的单个共享口令。留空表示不设门槛，所有读者共用 default 档案。
+	QuizPassphrase string `yaml:"quiz-passphrase" default:""`
+
+	// QuizPassphrases holds several passphrases at once, each mapping to its own isolated
+	// profile. Removing one revokes every cookie signed for it on the next request.
+	//
+	// QuizPassphrases 同时配置多个口令，每个口令对应一个互相隔离的档案。
+	// 删掉其中一条，用该口令签发的 Cookie 会在下一次请求时立即失效。
+	QuizPassphrases []string `yaml:"quiz-passphrases"`
 }
 
 // DislikeBurst reports whether the dislike burst is enabled, defaulting to on.
@@ -172,3 +202,63 @@ const (
 	blogMaxParticles     = 400
 	blogDefaultParticles = 150
 )
+
+// Default locations of the two quiz databases. They are duplicated here rather than read from
+// the yaml tags because the service must still work when the config was assembled in code (a
+// test, an embedded default) and never went through the defaults loader.
+//
+// 两个刷题数据库的默认位置。这里重复一份而不是去读 yaml tag，是因为配置也可能在代码里直接
+// 组装（测试、内置默认值），从未经过默认值加载器，服务仍必须能工作。
+const (
+	DefaultQuizBankPath   = "storage/database/quiz-bank.sqlite3"
+	DefaultQuizUserDBPath = "storage/database/quiz-user.sqlite3"
+)
+
+// AllQuizPassphrases merges the single passphrase and the list form into one ordered, trimmed,
+// duplicate-free slice. Order matters: the first entry doubles as the cookie signing key when
+// security.share-token-key is empty, so a deployment that only sets quiz-passphrase keeps
+// verifying the cookies it already issued.
+//
+// AllQuizPassphrases 把单口令与列表形式合并成一个保序、去空白、去重的切片。
+// 顺序有意义：当 security.share-token-key 为空时，第一条同时充当 Cookie 签名密钥，
+// 因此只配置 quiz-passphrase 的部署仍能继续验证它已签发的 Cookie。
+func (b BlogConfig) AllQuizPassphrases() []string {
+	out := make([]string, 0, len(b.QuizPassphrases)+1)
+	seen := make(map[string]struct{}, len(b.QuizPassphrases)+1)
+	add := func(raw string) {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	add(b.QuizPassphrase)
+	for _, p := range b.QuizPassphrases {
+		add(p)
+	}
+	return out
+}
+
+// QuizBankFile returns the question bank path, falling back to the documented default.
+//
+// QuizBankFile 返回题库路径，未配置时回退到文档中的默认值。
+func (b BlogConfig) QuizBankFile() string {
+	if p := strings.TrimSpace(b.QuizBankPath); p != "" {
+		return p
+	}
+	return DefaultQuizBankPath
+}
+
+// QuizUserDBFile returns the user database path, falling back to the documented default.
+//
+// QuizUserDBFile 返回用户数据库路径，未配置时回退到文档中的默认值。
+func (b BlogConfig) QuizUserDBFile() string {
+	if p := strings.TrimSpace(b.QuizUserDBPath); p != "" {
+		return p
+	}
+	return DefaultQuizUserDBPath
+}

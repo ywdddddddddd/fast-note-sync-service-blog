@@ -504,19 +504,6 @@ type blogPostView struct {
 	// 在模板里拼装意味着把一个来自 URL 的 slug 用字符串连接塞进 JSON 文档，
 	// 而一个位置不对的引号就是这样变成坏掉的 JavaScript 的。
 	ReactionCfg template.JS
-	// Quiz carries the counts and leaderboard strip for the chapter-end exercise. It never
-	// carries questions: those travel only over POST, so they cannot end up in the page
-	// source or in a crawl.
-	//
-	// Quiz 携带章末练习的计数与榜单条，绝不含题目：题目只经 POST 传输，因此不可能进入
-	// 页面源码或被爬取。
-	Quiz *dto.BlogQuizDTO
-	// QuizJS is the exercise UI. It is a separate script from ReactionJS because the two
-	// have nothing to share and the exercise half is large.
-	//
-	// QuizJS 是练习界面。它与 ReactionJS 分开，因为两者没有可共享的东西，而练习这一半不小。
-	QuizJS  template.JS
-	QuizCSS template.CSS
 	// ShareData is the JSON blob the share cards are drawn from, and ShareJS is the drawing
 	// code. They are separate fields because the data has to be serialised by the caller
 	// (the template must not re-encode it), while the script is one constant string.
@@ -584,7 +571,7 @@ const blogTopNav = `
 {{define "topnav"}}{{if or .Pages .HasShelf .FeedURL}}<nav class="topnav">{{/* 图谱是一级入口，与「关于」「资料」并列，并且排在最前：
     读者打开一条顶栏时，先想知道的是这些笔记怎么连在一起。
     The graph is a first-class entry beside the page notes and comes first: the question a reader
-    arrives with is how these notes connect. */}}<a href="/blog/graph">图谱</a>{{range .Pages}}<a href="{{.URL}}"{{if eq .Alias "about"}}{{end}}>{{.Title}}</a>{{end}}{{if .HasShelf}}<a href="/blog/shelf">资料</a>{{end}}{{if and .Indexable .FeedURL}}<button type="button" class="topnav-feed" data-feed="{{.FeedURL}}" aria-label="订阅《{{.SiteName}}》"><svg class="topnav-feed-icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.002 2.725a.75.75 0 0 1 .797-.699C8.79 2.42 13.58 7.21 13.974 13.201a.75.75 0 0 1-1.497.098 10.502 10.502 0 0 0-9.776-9.776.747.747 0 0 1-.7-.798ZM2.84 7.05h-.002a7.002 7.002 0 0 1 6.113 6.111.75.75 0 0 1-1.49.178 5.503 5.503 0 0 0-4.8-4.8.75.75 0 0 1 .179-1.489ZM2 13a1 1 0 1 1 2 0 1 1 0 0 1-2 0Z"/></svg><span class="topnav-feed-text">订阅</span></button>{{end}}</nav>{{end}}{{end}}`
+    arrives with is how these notes connect. */}}<a href="/blog/graph">图谱</a><a href="/blog/quiz">刷题</a>{{range .Pages}}<a href="{{.URL}}"{{if eq .Alias "about"}}{{end}}>{{.Title}}</a>{{end}}{{if .HasShelf}}<a href="/blog/shelf">资料</a>{{end}}{{if and .Indexable .FeedURL}}<button type="button" class="topnav-feed" data-feed="{{.FeedURL}}" aria-label="订阅《{{.SiteName}}》"><svg class="topnav-feed-icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.002 2.725a.75.75 0 0 1 .797-.699C8.79 2.42 13.58 7.21 13.974 13.201a.75.75 0 0 1-1.497.098 10.502 10.502 0 0 0-9.776-9.776.747.747 0 0 1-.7-.798ZM2.84 7.05h-.002a7.002 7.002 0 0 1 6.113 6.111.75.75 0 0 1-1.49.178 5.503 5.503 0 0 0-4.8-4.8.75.75 0 0 1 .179-1.489ZM2 13a1 1 0 1 1 2 0 1 1 0 0 1-2 0Z"/></svg><span class="topnav-feed-text">订阅</span></button>{{end}}</nav>{{end}}{{end}}`
 
 // blogFooterLegal is the shared filing-number block.
 //
@@ -820,35 +807,6 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
           {{if .Prev}}<a class="sib sib-prev" href="/blog/{{.Prev.Slug}}"><span class="sib-k">上一篇</span><strong class="sib-t">{{.Prev.Title}}</strong></a>{{else}}<span class="sib sib-empty" aria-hidden="true"></span>{{end}}
           {{if .Next}}<a class="sib sib-next{{if .Next.IsCrossSection}} sib-cross{{end}}" href="/blog/{{.Next.Slug}}"><span class="sib-k">{{if .Next.IsCrossSection}}本专栏已读完 · 前往下一专栏《{{.Next.SectionName}}》首篇{{else}}下一篇{{end}}</span><strong class="sib-t">{{.Next.Title}}</strong></a>{{else}}<span class="sib sib-empty" aria-hidden="true"></span>{{end}}
         </nav>
-        {{end}}
-        {{if .Quiz}}
-        <!-- Chapter-end exercise.
-             Only the shell is server-rendered. The questions themselves arrive from
-             POST /blog/quiz/pick, so neither the page source nor any GET response ever
-             contains a question — a crawler that does not run scripts and does not POST
-             cannot see the bank.
-
-             章末练习。
-             只有外壳是服务端渲染的。题目本身来自 POST /blog/quiz/pick，因此页面源码与任何 GET
-             响应都不含题干——不执行脚本、不发 POST 的爬虫看不到题库。 -->
-        <section class="quiz" id="fns-quiz" data-slug="{{.ActiveSlug}}" data-note="{{.Quiz.NotePath}}">
-          <div class="quiz-head">
-            <span class="quiz-title">章末练习</span>
-            <span class="quiz-sub">客观题 {{.Quiz.Objective}} 道 · 背诵对照 {{.Quiz.Subjective}} 条</span>
-          </div>
-          {{if .Quiz.Top}}
-          <ol class="quiz-board">
-            {{range .Quiz.Top}}<li{{if .Self}} class="self"{{end}}><span class="r">{{.Rank}}</span><span class="n">{{.Name}}</span><span class="s">{{.Correct}}/{{.Total}}</span></li>{{end}}
-          </ol>
-          {{end}}
-          <div class="quiz-actions">
-            <button type="button" class="quiz-btn primary" id="quiz-start">开始测验</button>
-            <button type="button" class="quiz-btn" id="quiz-recall">背诵对照</button>
-          </div>
-          <div class="quiz-stage" id="quiz-stage" hidden></div>
-        </section>
-        <style>{{.QuizCSS}}</style>
-        <script>{{.QuizJS}}</script>
         {{end}}
 
         {{if .ShareData}}<script id=fns-share-data type=application/json>{{.ShareData}}</script>{{end}}

@@ -1,0 +1,100 @@
+package config
+
+import (
+	"reflect"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
+
+// TestBlogQuizConfigPassphraseMerge pins the merge rules the gate depends on: the single
+// passphrase comes first (it is the cookie signing key when no share-token key is set), order
+// is preserved, whitespace is trimmed, empties are dropped and duplicates appear once.
+//
+// TestBlogQuizConfigPassphraseMerge 固定入口依赖的合并规则：单口令排在最前（未设置 share-token
+// key 时它就是 Cookie 签名密钥），顺序保留、去空白、丢空串、重复只出现一次。
+func TestBlogQuizConfigPassphraseMerge(t *testing.T) {
+	var c BlogConfig
+	raw := "quiz-passphrase: \"  first  \"\nquiz-passphrases:\n  - second\n  - \"  \"\n  - first\n  - third\n"
+	if err := yaml.Unmarshal([]byte(raw), &c); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	got := c.AllQuizPassphrases()
+	want := []string{"first", "second", "third"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("AllQuizPassphrases = %#v, want %#v", got, want)
+	}
+}
+
+// TestBlogQuizConfigPassphraseEmpty keeps the gate off by default: no passphrase configured
+// must produce an empty slice, not a slice holding one empty string.
+//
+// TestBlogQuizConfigPassphraseEmpty 让入口默认关闭：未配置口令必须得到空切片，
+// 而不是含一个空串的切片。
+func TestBlogQuizConfigPassphraseEmpty(t *testing.T) {
+	var c BlogConfig
+	if got := c.AllQuizPassphrases(); len(got) != 0 {
+		t.Fatalf("AllQuizPassphrases = %#v, want empty", got)
+	}
+	if err := yaml.Unmarshal([]byte("quiz-passphrases:\n  - \"  \"\n"), &c); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got := c.AllQuizPassphrases(); len(got) != 0 {
+		t.Fatalf("AllQuizPassphrases = %#v, want empty", got)
+	}
+}
+
+// TestBlogQuizConfigDatabasePaths pins the two fallbacks. The service must work when the
+// config was assembled in code and never went through the yaml defaults loader, so the
+// accessors — not the tags — are the contract.
+//
+// TestBlogQuizConfigDatabasePaths 固定两个回退值。服务必须能在配置由代码组装、从未经过 yaml
+// 默认值加载器时工作，因此契约是访问器而不是 tag。
+func TestBlogQuizConfigDatabasePaths(t *testing.T) {
+	var c BlogConfig
+	if got := c.QuizBankFile(); got != DefaultQuizBankPath {
+		t.Fatalf("QuizBankFile = %q, want %q", got, DefaultQuizBankPath)
+	}
+	if got := c.QuizUserDBFile(); got != DefaultQuizUserDBPath {
+		t.Fatalf("QuizUserDBFile = %q, want %q", got, DefaultQuizUserDBPath)
+	}
+
+	c.QuizBankPath = "  "
+	c.QuizUserDBPath = "custom/quiz-user.sqlite3"
+	if got := c.QuizBankFile(); got != DefaultQuizBankPath {
+		t.Fatalf("blank QuizBankFile = %q, want default", got)
+	}
+	if got := c.QuizUserDBFile(); got != "custom/quiz-user.sqlite3" {
+		t.Fatalf("QuizUserDBFile = %q, want the configured path", got)
+	}
+}
+
+// TestBlogQuizConfigYAMLTags makes sure the four new keys are readable from YAML under the
+// names the deployment guide documents.
+//
+// TestBlogQuizConfigYAMLTags 确认四个新键能以部署文档记载的名字从 YAML 读入。
+func TestBlogQuizConfigYAMLTags(t *testing.T) {
+	var c BlogConfig
+	raw := "quiz-bank-path: storage/qb.sqlite3\n" +
+		"quiz-user-db-path: storage/qu.sqlite3\n" +
+		"quiz-passphrase: solo\n" +
+		"quiz-passphrases:\n  - a\n  - b\n"
+	if err := yaml.Unmarshal([]byte(raw), &c); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if c.QuizBankPath != "storage/qb.sqlite3" {
+		t.Fatalf("quiz-bank-path = %q", c.QuizBankPath)
+	}
+	if c.QuizUserDBPath != "storage/qu.sqlite3" {
+		t.Fatalf("quiz-user-db-path = %q", c.QuizUserDBPath)
+	}
+	if c.QuizPassphrase != "solo" {
+		t.Fatalf("quiz-passphrase = %q", c.QuizPassphrase)
+	}
+	if !reflect.DeepEqual(c.QuizPassphrases, []string{"a", "b"}) {
+		t.Fatalf("quiz-passphrases = %#v", c.QuizPassphrases)
+	}
+	if got := c.AllQuizPassphrases(); !reflect.DeepEqual(got, []string{"solo", "a", "b"}) {
+		t.Fatalf("AllQuizPassphrases = %#v", got)
+	}
+}
