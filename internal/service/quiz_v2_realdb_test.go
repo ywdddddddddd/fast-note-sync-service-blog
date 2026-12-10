@@ -639,3 +639,189 @@ func qv2RealReverse(answer string) string {
 	}
 	return string(runes)
 }
+
+// TestQuizV2RealBankTreeIDsQueryQuestions is the regression for the shipped defect where every
+// 章节刷题 entry answered `{"total":0,"questions":[]}`.
+//
+// The workbench sends the tree's node ids (kaoyan:c:66002, school:s:15), while quiz_questions
+// stores only the value (66002, 15). Nothing in the fixtures could catch that: they use bare ids
+// on both sides. This test walks the real tree of all three banks and asks for questions the way
+// the browser does, so a future rename of the node-id shape fails here instead of in production.
+//
+// TestQuizV2RealBankTreeIDsQueryQuestions 是「章节刷题全三库返回 0 题」这一线上缺陷的回归。
+//
+// 工作台发的是目录节点 id（kaoyan:c:66002、school:s:15），而 quiz_questions 只存值（66002、15）。
+// 夹具抓不到这件事：它两边都用裸 id。这个测试走完三个库的真实目录，按浏览器的方式取题，
+// 因此将来节点 id 的形状再变，会在这里失败而不是在线上。
+func TestQuizV2RealBankTreeIDsQueryQuestions(t *testing.T) {
+	if _, err := os.Stat(qv2RealBankPath); err != nil {
+		t.Skipf("real bank not present at %s: %v", qv2RealBankPath, err)
+	}
+	dir := t.TempDir()
+	svc := NewQuizV2Service(&config.BlogConfig{
+		QuizBankPath:   qv2RealBankPath,
+		QuizUserDBPath: filepath.Join(dir, "quiz-user.sqlite3"),
+	}, "real-bank-sign-secret", zap.NewNop())
+	t.Cleanup(func() { _ = svc.Close() })
+
+	ctx := context.Background()
+	const profile = "real-bank-tree-ids"
+
+	// ── 1. Every bank: the first chapter of the first subject must return its questions ────
+	// ── 1. 每个库：第一个学科的第一个章节必须取到题 ──────────────────────────────────────
+	for _, bankKey := range []string{"kaoyan", "school", "assistant"} {
+		tree, err := svc.GetTree(ctx, profile, bankKey)
+		if err != nil {
+			t.Fatalf("tree %s: %v", bankKey, err)
+		}
+		if len(tree.Nodes) == 0 || len(tree.Nodes[0].Children) == 0 {
+			t.Fatalf("tree %s has no two-level node to open", bankKey)
+		}
+		subject := tree.Nodes[0]
+		chapter := subject.Children[0]
+
+		// The exact request the workbench builds in openNode().
+		page, err := svc.QueryQuestions(ctx, profile, dto.QuizQueryReq{
+			Mode:      "chapter",
+			Bank:      bankKey,
+			SubjectID: subject.NodeID,
+			ChapterID: chapter.NodeID,
+			Limit:     50,
+		})
+		if err != nil {
+			t.Fatalf("query %s %s/%s: %v", bankKey, subject.NodeID, chapter.NodeID, err)
+		}
+		if page.Total == 0 || len(page.Questions) == 0 {
+			t.Errorf("chapter %s/%s returned total=%d questions=%d, want non-empty",
+				subject.NodeID, chapter.NodeID, page.Total, len(page.Questions))
+			continue
+		}
+		if page.Total != chapter.QuestionCount {
+			t.Errorf("chapter %s total=%d, tree says %d", chapter.NodeID, page.Total, chapter.QuestionCount)
+		}
+		for _, q := range page.Questions {
+			if q.ChapterID != qv2ScopeID(chapter.NodeID) {
+				t.Errorf("chapter %s returned %s with chapterId=%q", chapter.NodeID, q.QID, q.ChapterID)
+				break
+			}
+		}
+
+		// A subject node on its own must cover all of its chapters.
+		bySubject, err := svc.QueryQuestions(ctx, profile, dto.QuizQueryReq{
+			Mode: "chapter", Bank: bankKey, SubjectID: subject.NodeID, Limit: 50,
+		})
+		if err != nil {
+			t.Fatalf("query subject %s: %v", subject.NodeID, err)
+		}
+		if bySubject.Total != subject.QuestionCount {
+			t.Errorf("subject %s total=%d, tree says %d", subject.NodeID, bySubject.Total, subject.QuestionCount)
+		}
+	}
+
+	// ── 2. The three ids the QA report named, pinned by hand ──────────────────────────────
+	// ── 2. QA 报告点名的三个 id，手工钉住 ────────────────────────────────────────────────
+	pinned := []struct {
+		bank      string
+		chapterID string
+		want      int
+	}{
+		{"kaoyan", "kaoyan:c:66002", 121},
+		{"school", "school:c:15001", 23},
+		{"assistant", "assistant:c:7001", 191},
+	}
+	for _, p := range pinned {
+		page, err := svc.QueryQuestions(ctx, profile, dto.QuizQueryReq{
+			Mode: "chapter", Bank: p.bank, ChapterID: p.chapterID, Limit: 5,
+		})
+		if err != nil {
+			t.Fatalf("pinned query %s: %v", p.chapterID, err)
+		}
+		if page.Total != p.want {
+			t.Errorf("%s total=%d, want %d", p.chapterID, page.Total, p.want)
+		}
+		if len(page.Questions) == 0 {
+			t.Errorf("%s returned no questions", p.chapterID)
+		}
+	}
+
+	// ── 3. A plan scope built from node ids estimates the subject, not the whole bank ─────
+	// ── 3. 用节点 id 建的计划范围预估的是学科，而不是整库 ────────────────────────────────
+	subjectScope, err := svc.EstimatePlanScope(ctx, dto.QuizPlanScope{
+		Subjects: []string{"kaoyan:s:66"},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("estimate subject node: %v", err)
+	}
+	if subjectScope != 328 {
+		t.Errorf("estimate {subjects:[kaoyan:s:66]} = %d, want 328", subjectScope)
+	}
+	chapterScope, err := svc.EstimatePlanScope(ctx, dto.QuizPlanScope{
+		Chapters: []string{"kaoyan:c:66002"},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("estimate chapter node: %v", err)
+	}
+	if chapterScope != 121 {
+		t.Errorf("estimate {chapters:[kaoyan:c:66002]} = %d, want 121", chapterScope)
+	}
+	// The buggy client sent the whole bank together with the subject; the server must still
+	// count the union exactly (2550 here) rather than silently dropping the subject.
+	union, err := svc.EstimatePlanScope(ctx, dto.QuizPlanScope{
+		Banks: []string{"kaoyan"}, Subjects: []string{"kaoyan:s:66"},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("estimate union: %v", err)
+	}
+	if union != 2550 {
+		t.Errorf("estimate union = %d, want the whole kaoyan bank 2550", union)
+	}
+
+	// ── 4. A plan saved with node ids queues real questions ──────────────────────────────
+	// ── 4. 用节点 id 保存的计划必须能排出真题队列 ────────────────────────────────────────
+	plan, err := svc.UpsertPlan(ctx, profile, dto.QuizPlanUpsertReq{
+		Name:        "节点 id 计划",
+		Scope:       dto.QuizPlanScope{Subjects: []string{"kaoyan:s:66"}},
+		QModes:      []int{1, 2, 3, 4},
+		DailyNew:    10,
+		DailyReview: 10,
+		SetActive:   true,
+	})
+	if err != nil {
+		t.Fatalf("upsert node-id plan: %v", err)
+	}
+	if plan.TotalInScope != 328 {
+		t.Errorf("plan totalInScope = %d, want 328", plan.TotalInScope)
+	}
+	queue, err := svc.GetPlanQueue(ctx, profile, plan.PlanID)
+	if err != nil {
+		t.Fatalf("node-id plan queue: %v", err)
+	}
+	if queue.NewCount == 0 || len(queue.Questions) == 0 {
+		t.Errorf("node-id plan queue is empty: new=%d questions=%d", queue.NewCount, len(queue.Questions))
+	}
+
+	// ── 5. 院校真题整卷: a school node plus a year node must assemble a paper ──────────────
+	// ── 5. 院校真题整卷：院校节点加年份节点必须能组出卷子 ────────────────────────────────
+	paper, err := svc.StartExam(ctx, profile, dto.QuizExamStartReq{
+		Title: "院校真题整卷", Mode: "school", Bank: "school",
+		SubjectID: "school:s:15", ChapterID: "school:c:15001",
+		QModes: []int{QuizQModeSingle, QuizQModeMulti, QuizQModeJudge},
+		Count:  0, DurationMin: 120,
+	})
+	if err != nil {
+		t.Fatalf("start school exam: %v", err)
+	}
+	if paper.TotalCount == 0 || len(paper.Questions) == 0 {
+		t.Errorf("school paper is empty: total=%d questions=%d", paper.TotalCount, len(paper.Questions))
+	}
+	for _, q := range paper.Questions {
+		if q.ChapterID != "15001" {
+			t.Errorf("school paper contains %s with chapterId=%q, want 15001", q.QID, q.ChapterID)
+			break
+		}
+		if qv2IsSubjective(q.QMode, q.TypeStr) {
+			t.Errorf("school paper contains subjective question %s", q.QID)
+			break
+		}
+	}
+}

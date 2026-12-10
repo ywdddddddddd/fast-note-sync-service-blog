@@ -19,7 +19,7 @@ package routers
 // 一个每次重启都变的令牌会让读者在「根本没碰它」的部署后重新下载一遍。
 //
 // blogQuizV2AssetVer 是脚本 URL 上的版本令牌。
-const blogQuizV2AssetVer = "q2"
+const blogQuizV2AssetVer = "q3"
 
 // blogQuizV2Script 是工作台的全部交互。
 //
@@ -1093,7 +1093,12 @@ const blogQuizV2Script = `
   /* 两级勾选器。
      勾题库 = 全选；勾学科 = 该学科下全部章节；勾章节 = 精确到年份/小节。
      取消上层会连带清掉下层，否则 scope 里会留下「学科没选、章节却选了」的组合，
-     服务端只能猜读者想要哪一个。 */
+     服务端只能猜读者想要哪一个。
+
+     scope 的三层是「并集」：只有题库整库被勾选时 bankKey 才进 scope.banks；
+     只勾了某库下的部分学科时，banks 必须为空，否则服务端按整库计数（2550），
+     读者看到的是「选了一个 328 题的学科，却显示整库 2550 题」。同理，只勾了某学科下的
+     部分章节时，subjects 必须为空。 */
   function renderPlanTree(host, trees, sel, changed) {
     clear(host);
     trees.forEach(function (t) {
@@ -1109,23 +1114,23 @@ const blogQuizV2Script = `
       bankRow.appendChild(el('span', 'qz-tree-n', total ? total + ' 题' : ''));
       group.appendChild(bankRow);
 
+      function nodeId(n) { return String(pick(n, ['nodeId', 'nodeID', 'id'], '')); }
+      function clearBank() { delete sel.banks[t.id]; }
+
       on(bankCb, 'change', function () {
-        sel.banks[t.id] = bankCb.checked;
-        if (!bankCb.checked) {
-          t.nodes.forEach(function (n) {
-            var sid = String(pick(n, ['nodeId', 'nodeID', 'id'], ''));
-            delete sel.subjects[sid];
-            arr(n.children).forEach(function (c) {
-              delete sel.chapters[String(pick(c, ['nodeId', 'nodeID', 'id'], ''))];
-            });
-          });
-        }
+        if (bankCb.checked) { sel.banks[t.id] = true; } else { delete sel.banks[t.id]; }
+        /* 整库勾选覆盖下层，取消整库也连带清掉下层：两种情况下显式条目都只会让
+           scope 变大且互相矛盾。 */
+        t.nodes.forEach(function (n) {
+          delete sel.subjects[nodeId(n)];
+          arr(n.children).forEach(function (c) { delete sel.chapters[nodeId(c)]; });
+        });
         renderPlanTree(host, trees, sel, changed);
         changed();
       });
 
       t.nodes.forEach(function (n) {
-        var sid = String(pick(n, ['nodeId', 'nodeID', 'id'], ''));
+        var sid = nodeId(n);
         var row = el('label', 'qz-tree-row is-l2');
         var cb = el('input');
         cb.type = 'checkbox';
@@ -1154,20 +1159,30 @@ const blogQuizV2Script = `
         });
 
         on(cb, 'change', function () {
-          sel.subjects[sid] = cb.checked;
-          if (cb.checked) {
-            sel.banks[t.id] = true;
-          } else {
-            kids.forEach(function (c) {
-              delete sel.chapters[String(pick(c, ['nodeId', 'nodeID', 'id'], ''))];
+          if (!cb.checked && sel.banks[t.id]) {
+            /* 整库勾选时取消一个学科，等于「整库减去这个学科」：
+               先把整库展开成其余学科，否则 banks 仍为真，界面会立刻又勾回去。 */
+            clearBank();
+            t.nodes.forEach(function (other) {
+              var oid = nodeId(other);
+              if (oid !== sid) { sel.subjects[oid] = true; }
             });
+          }
+          if (cb.checked) {
+            sel.subjects[sid] = true;
+            /* 学科覆盖其下全部章节，显式章节条目必须清掉；库也不再是整库。 */
+            clearBank();
+            kids.forEach(function (c) { delete sel.chapters[nodeId(c)]; });
+          } else {
+            delete sel.subjects[sid];
+            kids.forEach(function (c) { delete sel.chapters[nodeId(c)]; });
           }
           renderPlanTree(host, trees, sel, changed);
           changed();
         });
 
         kids.forEach(function (c) {
-          var cid = String(pick(c, ['nodeId', 'nodeID', 'id'], ''));
+          var cid = nodeId(c);
           var crow = el('label', 'qz-tree-row is-l3');
           var ccb = el('input');
           ccb.type = 'checkbox';
@@ -1177,10 +1192,23 @@ const blogQuizV2Script = `
           crow.appendChild(el('span', 'qz-tree-n', num(pick(c, ['questionCount', 'count'], 0), 0) + ' 题'));
           kidBox.appendChild(crow);
           on(ccb, 'change', function () {
-            sel.chapters[cid] = ccb.checked;
+            if (!ccb.checked && (sel.banks[t.id] || sel.subjects[sid])) {
+              /* 上层是整库或整学科时取消一个章节，必须先把上层展开成兄弟章节，
+                 否则上层标记仍在，这个章节下一帧又显示为勾选。 */
+              clearBank();
+              delete sel.subjects[sid];
+              kids.forEach(function (other) {
+                var oid = nodeId(other);
+                if (oid !== cid) { sel.chapters[oid] = true; }
+              });
+            }
             if (ccb.checked) {
-              sel.subjects[sid] = true;
-              sel.banks[t.id] = true;
+              sel.chapters[cid] = true;
+              /* 只选了部分章节：学科与整库都不能再出现在 scope 里。 */
+              clearBank();
+              delete sel.subjects[sid];
+            } else {
+              delete sel.chapters[cid];
             }
             renderPlanTree(host, trees, sel, changed);
             changed();
@@ -1807,13 +1835,22 @@ const blogQuizV2Script = `
     var card = el('div', 'qz-card');
 
     var meta = el('div', 'qz-qmeta');
-    if (q.typeStr) { meta.appendChild(el('span', 'qz-badge', q.typeStr)); }
+    /* 院校真题库里 subjectName 就是 schoolName（学校），chapterName 就是 examYear（年份）：
+       逐字相等时只留一个徽章，否则同一道题上会并排两个「新疆医科大学」和两个「2019」。 */
+    var seenMeta = {};
+    function badge(text) {
+      var s = String(text == null ? '' : text).trim();
+      if (!s || seenMeta[s]) { return; }
+      seenMeta[s] = true;
+      meta.appendChild(el('span', 'qz-badge', s));
+    }
+    if (q.typeStr) { badge(q.typeStr); }
     var bankName = q.bankName || bankLabel(q.bank);
-    if (bankName) { meta.appendChild(el('span', 'qz-badge', bankName)); }
-    if (q.subjectName) { meta.appendChild(el('span', 'qz-badge', q.subjectName)); }
-    if (q.chapterName) { meta.appendChild(el('span', 'qz-badge', q.chapterName)); }
-    if (q.school) { meta.appendChild(el('span', 'qz-badge', q.school)); }
-    if (q.year) { meta.appendChild(el('span', 'qz-badge', q.year)); }
+    if (bankName) { badge(bankName); }
+    if (q.subjectName) { badge(q.subjectName); }
+    if (q.chapterName) { badge(q.chapterName); }
+    if (q.school) { badge(q.school); }
+    if (q.year) { badge(q.year); }
     if (q.difficulty) {
       var d = el('span', 'qz-badge');
       d.textContent = stars(q.difficulty);
@@ -2035,14 +2072,8 @@ const blogQuizV2Script = `
 
     var revealed = !!q.answered || !!q.revealed || S.recite;
     if (!revealed) {
-      var reveal = el('button', 'qz-btn is-soft', '展开参考答案与考点还原');
-      reveal.type = 'button';
-      reveal.style.marginTop = '.6rem';
-      on(reveal, 'click', function () {
-        q.revealed = true;
-        renderWB();
-      });
-      box.appendChild(reveal);
+      /* 展开按钮只由 explainBlock 发一个：主观题下方再叠一个「展开参考答案与考点还原」
+         会让同一件事出现两个按钮，读者不知道该点哪一个。 */
       return box;
     }
 
@@ -2245,9 +2276,16 @@ const blogQuizV2Script = `
     if (wb.mode === 'exam') { return box; }
 
     if (!explainOpen(q)) {
-      var b = el('button', 'qz-btn is-soft', '展开答案解析（空格）');
+      /* 主观题的展开同时要露出参考答案、考点还原与自评按钮，因此设 revealed 而不是 _open；
+         文案也说明它展开的是两件事，与客观题的「答案解析」区分。 */
+      var subjective = isSubjective(q);
+      var b = el('button', 'qz-btn is-soft',
+        subjective ? '展开参考答案与考点还原（空格）' : '展开答案解析（空格）');
       b.type = 'button';
-      on(b, 'click', function () { q._open = true; renderWB(); });
+      on(b, 'click', function () {
+        if (subjective) { q.revealed = true; } else { q._open = true; }
+        renderWB();
+      });
       box.appendChild(b);
       return box;
     }
@@ -2405,14 +2443,29 @@ const blogQuizV2Script = `
 
   /* ── 9.4 关联本站笔记 ─────────────────────────────────────────────── */
 
+  /* plain 把服务端已经转义过的片段还原成纯文本。
+     搜索接口的 snippetHtml 只带 <mark>，其余字符已由服务端转义（引号会以 &#34; 出现）。
+     先剥标签再解码实体：反过来会把解码出的 < 当成标签吃掉。实体必须包含数字引用，
+     否则屏幕上会出现字面的 &#34; —— 这正是读者反馈过的那一条。 */
   function plain(s) {
-    return String(s == null ? '' : s)
-      .replace(/<[^>]*>/g, '')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;/g, "'")
-      .replace(/&amp;/g, '&');
+    var stripped = String(s == null ? '' : s).replace(/<[^>]*>/g, '');
+    return stripped.replace(/&(#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z]+);/g, function (m, body) {
+      if (body.charAt(0) === '#') {
+        var code = body.charAt(1) === 'x' || body.charAt(1) === 'X'
+          ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+        if (!isFinite(code) || code <= 0 || code > 0x10FFFF) { return m; }
+        try { return String.fromCodePoint(code); } catch (e) { return m; }
+      }
+      switch (body) {
+        case 'amp': return '&';
+        case 'lt': return '<';
+        case 'gt': return '>';
+        case 'quot': return '"';
+        case 'apos': return "'";
+        case 'nbsp': return ' ';
+        default: return m;
+      }
+    });
   }
 
   function relQuery(q) {
@@ -2965,7 +3018,7 @@ const blogQuizV2Script = `
 
     var yearField = el('div', 'qz-field');
     yearField.appendChild(el('span', 'qz-label', '年份卷'));
-    var yearBox = el('div', 'qz-scroll-x');
+    var yearBox = el('div', 'qz-scroll-x qz-wrap-x');
     yearField.appendChild(yearBox);
     body.appendChild(yearField);
 

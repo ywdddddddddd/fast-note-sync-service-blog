@@ -1433,3 +1433,40 @@ func TestQuizV2BootstrapCounters(t *testing.T) {
 		t.Fatalf("plans = %d, want 1", len(boot.Plans))
 	}
 }
+
+// TestQuizV2ScopeIDReducesTreeNodeIDs pins the boundary between the tree's node ids and the
+// question bank's columns. It is a table rather than a real-bank test so a future node-id shape
+// fails here in milliseconds, with the exact input named.
+//
+// TestQuizV2ScopeIDReducesTreeNodeIDs 钉住目录节点 id 与题库列之间的那条边界。用表驱动而不是
+// 真实题库，是为了将来节点 id 的形状再变时，这里能在毫秒内失败并指出确切的输入。
+func TestQuizV2ScopeIDReducesTreeNodeIDs(t *testing.T) {
+	cases := map[string]string{
+		"kaoyan:c:66002":      "66002",
+		"kaoyan:s:66":         "66",
+		"school:c:15001":      "15001",
+		"school:s:15":         "15",
+		"assistant:c:7001":    "7001",
+		"66002":               "66002",
+		"  66  ":              "66",
+		"口腔解剖生理学":             "口腔解剖生理学",
+		"school:c:15001:extra": "extra",
+		"":                    "",
+	}
+	for in, want := range cases {
+		if got := qv2ScopeID(in); got != want {
+			t.Errorf("qv2ScopeID(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	got := qv2ScopeIDs([]string{"kaoyan:s:66", "66", " kaoyan:s:61 ", "", "kaoyan:s:66"})
+	want := []string{"66", "61"}
+	if len(got) != len(want) {
+		t.Fatalf("qv2ScopeIDs = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("qv2ScopeIDs = %v, want %v", got, want)
+		}
+	}
+}

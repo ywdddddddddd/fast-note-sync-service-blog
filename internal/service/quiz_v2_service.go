@@ -597,6 +597,59 @@ func qv2TrimList(in []string) []string {
 	return out
 }
 
+// qv2ScopeID reduces a tree node id to the value the question bank stores in
+// quiz_questions.subject_id / chapter_id.
+//
+// The tree names a node "bank:level:value" (kaoyan:c:66002, school:s:15) because a bare "2015"
+// collides across 41 schools, while the question rows keep only the value (66002, 15). Every
+// caller that receives a node id from the workbench must cross that boundary, or the filter
+// matches nothing and the reader gets an empty page that looks like a broken bank.
+//
+// Names and bare ids pass through unchanged: the same columns are also matched by name, and an
+// older client may still send the identity alone.
+//
+// qv2ScopeID 把目录节点 id 收敛成题库在 quiz_questions.subject_id / chapter_id 里存的值。
+//
+// 目录把节点命名为「库:层级:值」（kaoyan:c:66002、school:s:15），因为裸的「2015」会在 41 所学校之间撞车；
+// 而题目行只存值（66002、15）。每个收到工作台节点 id 的调用方都必须跨过这条边界，
+// 否则筛选匹配不到任何行，读者看到的是一张「题库坏了」的空页面。
+//
+// 名称与裸 id 原样返回：同样的列也按名称匹配，旧客户端可能仍只发 identity。
+func qv2ScopeID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, ":") {
+		return s
+	}
+	parts := strings.Split(s, ":")
+	if last := strings.TrimSpace(parts[len(parts)-1]); last != "" {
+		return last
+	}
+	return s
+}
+
+// qv2ScopeIDs normalises a scope list: trimmed, reduced to bank values, de-duplicated, order kept.
+//
+// qv2ScopeIDs 收敛一个范围列表：去空白、还原成题库值、保序去重。
+func qv2ScopeIDs(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, s := range in {
+		s = qv2ScopeID(s)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
 // qv2ApplyScope adds the union filter of a plan scope. The three lists are ORed, so selecting a
 // subject covers all of its chapters and selecting a chapter narrows to it; an empty scope
 // means the whole bank.
@@ -608,8 +661,8 @@ func qv2ApplyScope(w *qv2Where, bank string, scope dto.QuizPlanScope) {
 		w.add("bank_key = ?", b)
 	}
 	banks := qv2TrimList(scope.Banks)
-	subjects := qv2TrimList(scope.Subjects)
-	chapters := qv2TrimList(scope.Chapters)
+	subjects := qv2ScopeIDs(scope.Subjects)
+	chapters := qv2ScopeIDs(scope.Chapters)
 
 	var parts []string
 	var args []any
@@ -1738,10 +1791,18 @@ func (s *QuizV2Service) QueryQuestions(ctx context.Context, profileID string, re
 			w.add("bank_key = ?", bank)
 		}
 		if sid := strings.TrimSpace(req.SubjectID); sid != "" {
-			w.add("(subject_id = ? OR subject_name = ?)", sid, sid)
+			// The workbench sends the tree node id (kaoyan:s:66); the bank stores the value
+			// (66). Match both, plus the display name, so a node id, a bare id and a name all
+			// narrow the same way.
+			//
+			// 工作台发的是目录节点 id（kaoyan:s:66），题库存的是值（66）。两者都匹配，
+			// 再加上显示名称，使节点 id、裸 id 与名称都能同样收窄。
+			w.add("(subject_id IN (?,?) OR subject_name IN (?,?))",
+				qv2ScopeID(sid), sid, qv2ScopeID(sid), sid)
 		}
 		if cid := strings.TrimSpace(req.ChapterID); cid != "" {
-			w.add("(chapter_id = ? OR chapter_name = ?)", cid, cid)
+			w.add("(chapter_id IN (?,?) OR chapter_name IN (?,?))",
+				qv2ScopeID(cid), cid, qv2ScopeID(cid), cid)
 		}
 		qv2ApplyModes(w, req.QModes, req.TypeStrs)
 		if req.Difficulty > 0 {
@@ -2789,10 +2850,15 @@ func (s *QuizV2Service) StartExam(ctx context.Context, profileID string, req dto
 		w.add("bank_key = ?", bank)
 	}
 	if sid := strings.TrimSpace(req.SubjectID); sid != "" {
-		w.add("(subject_id = ? OR subject_name = ?)", sid, sid)
+		// Same boundary as QueryQuestions: a tree node id must be reduced to the bank value.
+		//
+		// 与 QueryQuestions 同一条边界：目录节点 id 必须还原成题库值。
+		w.add("(subject_id IN (?,?) OR subject_name IN (?,?))",
+			qv2ScopeID(sid), sid, qv2ScopeID(sid), sid)
 	}
 	if cid := strings.TrimSpace(req.ChapterID); cid != "" {
-		w.add("(chapter_id = ? OR chapter_name = ?)", cid, cid)
+		w.add("(chapter_id IN (?,?) OR chapter_name IN (?,?))",
+			qv2ScopeID(cid), cid, qv2ScopeID(cid), cid)
 	}
 	qv2ApplyModes(w, req.QModes, nil)
 

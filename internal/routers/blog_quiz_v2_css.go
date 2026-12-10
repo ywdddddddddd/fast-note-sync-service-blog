@@ -131,7 +131,11 @@ const blogQuizV2CSS = `
   --qz-warn-soft:color-mix(in srgb,var(--qz-warn) 15%,transparent);
   --qz-rule:color-mix(in srgb,var(--foreground) 10%,transparent);
   --qz-ease:cubic-bezier(.22,1,.36,1);
-  max-width:1080px;margin:0 auto;padding:0 1rem 5.5rem;
+  /* width:100% 不是装饰。父级 .shell 是 flex column，而本元素有 margin:0 auto：
+     交叉轴上的 auto 外边距会取消 stretch，元素退化成 fit-content 宽度——
+     手机上 max-content 是 638px，于是整个工作台比 390px 的视口宽出 263px。
+     width:100% + box-sizing:border-box 把它钉回容器宽度，max-width 仍然管桌面。 */
+  width:100%;min-width:0;max-width:1080px;margin:0 auto;padding:0 1rem 5.5rem;
   color:var(--foreground);font-size:var(--qz-fs);line-height:1.75;
   /* clip 而不是 hidden：hidden 会创建滚动容器，页面里所有 position:sticky
      （顶栏、答题卡、共用病例）都会改成相对这个盒子吸顶，等于全部失效。
@@ -169,6 +173,7 @@ html.dark .qz-float{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
 .qz-top{
   position:sticky;top:var(--topbar-h,74px);z-index:25;
   display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;
+  min-width:0;
   margin:0 -1rem .9rem;padding:.5rem 1rem;
   background:color-mix(in srgb,var(--background) 92%,transparent);
   backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
@@ -201,7 +206,7 @@ html.dark .qz-float{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
   color:var(--muted-foreground);
 }
 .qz-tab.is-on .qz-tab-n{background:color-mix(in srgb,var(--primary) 14%,transparent);color:inherit}
-.qz-tools{display:flex;align-items:center;gap:.3rem;flex:0 0 auto;flex-wrap:wrap}
+.qz-tools{display:flex;align-items:center;gap:.3rem;flex:0 0 auto;flex-wrap:wrap;min-width:0;max-width:100%}
 .qz-tool{
   appearance:none;border:1px solid var(--border);background:transparent;color:inherit;
   font:inherit;font-size:.78125rem;line-height:1.2;
@@ -217,6 +222,11 @@ html.dark .qz-float{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
 }
 .qz-tool[disabled]{opacity:.45;cursor:default}
 
+/* #qz-view 是六个视图的宿主，没有类名，所以必须单独钉一次。
+   grid/flex 子项的自动最小尺寸（min-width:auto）等于 min-content，
+   内部一条 nowrap 的长标题就能把整页撑宽——手机上表现为右侧被裁掉。 */
+#qz-view{min-width:0;max-width:100%}
+
 /* ── 迁移横幅 ───────────────────────────────────────────────────────── */
 .qz-mig{
   display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;
@@ -225,6 +235,10 @@ html.dark .qz-float{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
   background:color-mix(in srgb,var(--graph-accent) 8%,transparent);
   font-size:.8125rem;line-height:1.6;
 }
+/* hidden 必须显式压回 display:none。作者样式里的 display:flex 会盖掉浏览器默认的
+   [hidden]{display:none}，于是一个没有旧错题可迁移的读者，在每个页签顶部都会看到
+   一条 24px 高的空浅绿胶囊。:empty 兜住脚本清空内容但忘了设 hidden 的那条路径。 */
+.qz-mig[hidden],.qz-mig:empty{display:none!important}
 .qz-mig-t{flex:1 1 14rem;min-width:0}
 .qz-mig-x{
   appearance:none;border:0;background:none;color:inherit;font:inherit;font-size:.8125rem;
@@ -292,9 +306,13 @@ html.dark .qz-float{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
 .qz-scroll-x{
   display:flex;align-items:center;gap:.3rem;overflow-x:auto;overflow-y:hidden;
   scrollbar-width:none;-ms-overflow-style:none;-webkit-overflow-scrolling:touch;
-  padding:.1rem 0;margin:0;
+  /* 右侧留出半个药丸的余量：滚动容器的最后一项贴着裁切边时看起来像被硬切一半。 */
+  padding:.1rem .35rem .1rem 0;margin:0;max-width:100%;min-width:0;
 }
 .qz-scroll-x::-webkit-scrollbar{display:none}
+/* 年份药丸这类项数少、宽度不一的横排：换行比横向滚动更诚实——
+   桌面端没有可见滚动条，被裁掉的 2017 看上去就是一个 bug。 */
+.qz-wrap-x{flex-wrap:wrap;overflow-x:visible;padding-right:0}
 .qz-input,.qz-select,.qz-textarea{
   font:inherit;font-size:.875rem;line-height:1.6;color:inherit;
   border:1px solid var(--border);border-radius:.625rem;background:var(--background);
@@ -305,7 +323,8 @@ html.dark .qz-float{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
 .qz-input:focus,.qz-select:focus,.qz-textarea:focus{
   border-color:color-mix(in srgb,var(--primary) 45%,var(--border));
 }
-.qz-select{appearance:none;padding-right:1.7rem;
+.qz-select{appearance:none;-webkit-appearance:none;-moz-appearance:none;-o-appearance:none;
+  padding-right:1.7rem;
   background-image:linear-gradient(45deg,transparent 50%,currentColor 50%),linear-gradient(135deg,currentColor 50%,transparent 50%);
   background-position:calc(100% - 1rem) 55%,calc(100% - .7rem) 55%;
   background-size:.3rem .3rem,.3rem .3rem;background-repeat:no-repeat}
@@ -738,8 +757,21 @@ html.dark .qz-float{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
 @media (max-width:860px){
   .fns-quiz{padding:0 .8rem 6.5rem}
   .qz-top{margin:0 -.8rem .7rem;padding:.45rem .8rem;gap:.4rem}
-  .qz-tabs{flex:1 1 100%;order:2}
-  .qz-tools{order:1;margin-left:auto}
+  /* 0px 横向溢出的硬约束：每个可能撑破 100% 的容器都显式钉住宽度与最小尺寸。
+     min-width:0 是关键：flex/grid 子项的自动最小尺寸等于 min-content，
+     一条 nowrap 的长标题或一排不换行的药丸就足以把整页推宽 263px。
+     .qz-top 刻意不在名单里：它靠负外边距铺满视口，max-width:100% 会把它夹回
+     内容盒宽度，反而在右侧留下一条 0.8rem 的缝。 */
+  .fns-quiz,.qz-tabs,#qz-view,.qz-wb,.qz-wb-main,.qz-card,
+  .qz-tools,.qz-filterbar,.qz-filters,.qz-hero,.qz-explain-sec,.qz-pool,
+  .qz-rel-list,.qz-res-row,.qz-tree{min-width:0;max-width:100%}
+  .qz-tabs{flex:1 1 100%;order:2;width:100%;max-width:100%;overflow-x:auto}
+  .qz-tools{order:1;margin-left:auto;flex:1 1 100%;justify-content:flex-end}
+  /* 长题干、选项、表格与代码不断词就会横向撑破屏幕；手机上必须允许在任意位置折行。 */
+  .qz-qstem,.qz-opt,.qz-opt .qz-ot,.qz-explain-sec,.qz-pool,.qz-case-b,
+  .qz-res-t,.qz-res-note,.qz-rel-t,.qz-rel-s,.qz-ask-a{overflow-wrap:anywhere;word-break:break-word}
+  .qz-opt .qz-ot{white-space:pre-wrap}
+  .qz-badge{max-width:100%;white-space:normal}
   /* 移动端所有可点目标 44px：手指不是指针，36px 的胶囊在真机上按不中。 */
   .qz-tab,.qz-tool,.qz-btn,.qz-pill,.qz-plan-tab,.qz-mbar-b,.qz-sheet-b,
   .qz-mig-x,.qz-srs-act,.qz-badge-btn{min-height:44px}

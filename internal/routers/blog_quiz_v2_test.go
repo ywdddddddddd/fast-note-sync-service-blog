@@ -558,3 +558,80 @@ func TestArticlePageNoLongerCarriesTheExerciseCard(t *testing.T) {
 		}
 	}
 }
+
+// TestQuizV2MobileLayoutCannotOverflow pins the four rules that keep the workbench inside a
+// 390px viewport. Each one is a separate way the page grew past the screen in the shipped build:
+//
+//  1. .fns-quiz had `margin:0 auto` inside a flex column, which cancels stretch and leaves the
+//     element at its max-content width — 638.71px on a 390px phone.
+//  2. .qz-tabs and the view host had no min-width:0, so one nowrap row could widen the page.
+//  3. .qz-mig carried display:flex, which beats the browser's [hidden]{display:none}: an empty
+//     green capsule sat under the tabs on every view.
+//  4. .qz-select relied on the unprefixed appearance, which WebKit ignores, leaving the native
+//     arrow on top of the drawn one.
+//
+// TestQuizV2MobileLayoutCannotOverflow 钉住四条把工作台关在 390px 视口里的规则。每一条都是
+// 上线版本里页面撑出屏幕的一种独立方式：
+//
+//  1. .fns-quiz 在 flex column 里带 margin:0 auto，会取消 stretch，元素停在 max-content 宽度——
+//     390px 手机上就是 638.71px。
+//  2. .qz-tabs 与视图宿主没有 min-width:0，一行 nowrap 就能把页面推宽。
+//  3. .qz-mig 带 display:flex，盖过浏览器的 [hidden]{display:none}：每个视图的页签下都挂着
+//     一条空绿胶囊。
+//  4. .qz-select 只写了不带前缀的 appearance，WebKit 不认，原生箭头叠在画出来的箭头上。
+func TestQuizV2MobileLayoutCannotOverflow(t *testing.T) {
+	css := blogQuizV2CSS
+
+	// ── 1. The root is exactly as wide as its container, never its max-content ──────────
+	root, ok := cssRuleBody(css, ".fns-quiz")
+	if !ok {
+		t.Fatal("stylesheet has no .fns-quiz rule")
+	}
+	for _, want := range []string{"width:100%", "min-width:0", "max-width:1080px"} {
+		if !strings.Contains(root, want) {
+			t.Errorf(".fns-quiz is missing %q; a flex-column auto margin cancels stretch and the page grows to max-content", want)
+		}
+	}
+
+	// ── 2. The two hosts that carried the overflow ──────────────────────────────────────
+	if !strings.Contains(css, "#qz-view{min-width:0;max-width:100%}") {
+		t.Error("#qz-view must be pinned to min-width:0;max-width:100%")
+	}
+	mobile, ok := cssRuleBody(css, "@media (max-width:860px)")
+	if !ok {
+		t.Fatal("stylesheet has no mobile media query")
+	}
+	for _, want := range []string{
+		".qz-tabs{flex:1 1 100%;order:2;width:100%;max-width:100%;overflow-x:auto}",
+		".qz-tools{order:1;margin-left:auto;flex:1 1 100%;justify-content:flex-end}",
+		"overflow-wrap:anywhere",
+	} {
+		if !strings.Contains(mobile, want) {
+			t.Errorf("the mobile media query is missing %q", want)
+		}
+	}
+
+	// ── 3. An empty or hidden migration banner must not paint ───────────────────────────
+	if !strings.Contains(css, ".qz-mig[hidden],.qz-mig:empty{display:none!important}") {
+		t.Error(".qz-mig[hidden] and .qz-mig:empty must be display:none!important")
+	}
+
+	// ── 4. No native arrow under the drawn one ──────────────────────────────────────────
+	sel, ok := cssRuleBody(css, ".qz-select")
+	if !ok {
+		t.Fatal("stylesheet has no .qz-select rule")
+	}
+	for _, want := range []string{"appearance:none", "-webkit-appearance:none", "-moz-appearance:none"} {
+		if !strings.Contains(sel, want) {
+			t.Errorf(".qz-select is missing %q", want)
+		}
+	}
+
+	// ── 5. The year pills wrap instead of being cut in half ─────────────────────────────
+	if !strings.Contains(css, ".qz-wrap-x{flex-wrap:wrap;overflow-x:visible;padding-right:0}") {
+		t.Error(".qz-wrap-x must wrap instead of clipping the last year pill")
+	}
+	if !strings.Contains(blogQuizV2Script, "qz-scroll-x qz-wrap-x") {
+		t.Error("the school-exam year row must carry qz-wrap-x")
+	}
+}

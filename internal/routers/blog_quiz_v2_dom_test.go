@@ -254,6 +254,9 @@ const Q3 = {
   stem: '牙龈炎一定进展为牙周炎。', options: [opt('A', '对'), opt('B', '错')],
   answer: 'B', explanation: '并非必然进展。', restoreText: '', outlineText: '',
   sortOrder: 3, groupSeq: 0, difficulty: 1, dupSchoolCount: 1, dupSchools: [],
+  /* 院校真题库的固定形状：subjectName 就是 schoolName，chapterName 就是 examYear。
+     徽章必须去重，否则同一道题上会并排两个「安徽医科大学」与两个「2002」。 */
+  schoolName: '安徽医科大学', examYear: '2002',
   userState: { qid: 'q3', status: 0, isFavorite: false, isWrongBook: false, noteText: '' }
 };
 const Q4 = {
@@ -300,7 +303,9 @@ const TREE = {
 const SEARCH_ITEMS = [{
   slug: 'n1', title: '口腔笔记 · 牙体解剖', sectionName: '口腔笔记',
   headingTitle: '牙釉质', anchorId: 'h1', targetUrl: '/blog/note-1#h1',
-  snippetHtml: '<mark>牙釉质</mark>是全身最硬的组织。', updatedAt: '2026-01-01'
+  /* 服务端的 snippetHtml 已转义，引号以 &#34; 出现。前端必须解码实体，
+     否则屏幕上会出现字面的 &#34;。 */
+  snippetHtml: '<mark>牙釉质</mark>是全身最硬的组织，别称&#34;珐琅质&#34;。', updatedAt: '2026-01-01'
 }];
 
 const REQUESTS = [];
@@ -535,6 +540,25 @@ function rowButtons() {
   assert(text().indexOf('计划名称') >= 0, 'plan editor opened');
   assert(text().indexOf('当前范围共') >= 0, 'plan editor estimated the scope');
   assert(text().indexOf('口腔颌面外科学') >= 0, 'plan editor rendered the bank tree');
+
+  // Scope serialisation: a single subject must not smuggle the whole bank in. The shipped bug
+  // sent banks:['kaoyan'] together with subjects:['kaoyan:s:63'], so the estimate answered 2550
+  // (the whole bank) instead of the subject's own count.
+  var bankRow = all('.qz-tree-row')[0];
+  var bankCb = bankRow.querySelector('input');
+  bankCb.checked = false;
+  bankCb.dispatch('change', { target: bankCb }); await flush(6);
+  var subjectRow = all('.qz-tree-row.is-l2')[0];
+  var subjectCb = subjectRow.querySelector('input');
+  subjectCb.checked = true;
+  subjectCb.dispatch('change', { target: subjectCb }); await flush(6);
+  var estReq = lastReq('/plans/estimate');
+  assert(estReq && estReq.body && estReq.body.scope, 'the plan editor re-estimated after a tick');
+  assert(estReq.body.scope.banks.length === 0, 'a partial subject selection keeps scope.banks empty');
+  assert(estReq.body.scope.subjects.length === 1 && estReq.body.scope.subjects[0] === '63',
+    'the subject node id is what the estimate receives');
+  assert(estReq.body.scope.chapters.length === 0, 'a whole subject clears its explicit chapters');
+
   clickText('.qz-btn', '取消'); await flush(2);
 
   clickText('.qz-btn', '删除'); await flush(4);
@@ -559,6 +583,8 @@ function rowButtons() {
   assert(text().indexOf('教材考点还原') >= 0, 'qMode 1 revealed the textbook restore block');
   await flush(8);
   assert(doc.body.textContent.indexOf('口腔笔记 · 牙体解剖') >= 0, 'related notes resolved through /api/blog/search');
+  assert(doc.body.textContent.indexOf('别称"珐琅质"') >= 0, 'the snippet entity &#34; is decoded before rendering');
+  assert(doc.body.textContent.indexOf('&#34;') < 0, 'no literal entity survives into the page text');
   assert(all('a').filter(function (a) { return a.href === '/blog/note-1#h1'; }).length > 0, 'related note link carries the anchor');
 
   // AI drawer
@@ -585,6 +611,14 @@ function rowButtons() {
   // qMode 3: true/false
   rowButtons()[2].click(); await flush(6);
   assert(count('.qz-opt') === 2, 'qMode 3 renders exactly two options');
+  (function () {
+    var meta = all('.qz-qmeta')[0];
+    var labels = meta ? meta.querySelectorAll('.qz-badge').map(function (n) { return n.textContent; }) : [];
+    assert(labels.filter(function (t) { return t === '安徽医科大学'; }).length === 1,
+      'the school badge is rendered once, not twice');
+    assert(labels.filter(function (t) { return t === '2002'; }).length === 1,
+      'the exam-year badge is rendered once, not twice');
+  })();
   all('.qz-opt')[1].click(); await flush(8);
   req = lastReq('/quiz/answer');
   assert(req && req.body.choice === 'B', 'qMode 3 submitted the chosen side');
@@ -594,6 +628,8 @@ function rowButtons() {
   rowButtons()[3].click(); await flush(6);
   assert(count('.qz-opt') === 0, 'qMode 4 renders no options');
   assert(text().indexOf('自测草稿') >= 0, 'qMode 4 renders the self-test draft box');
+  var reveals = all('.qz-btn').filter(function (n) { return n.textContent.indexOf('展开参考答案') >= 0; });
+  assert(reveals.length === 1, 'the subjective question shows exactly one reveal button');
   clickText('.qz-btn', '展开参考答案'); await flush(4);
   clickText('.qz-btn', '已掌握'); await flush(8);
   req = lastReq('/quiz/answer');
