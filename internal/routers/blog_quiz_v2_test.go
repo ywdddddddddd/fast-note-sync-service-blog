@@ -3,16 +3,20 @@ package routers
 import (
 	"database/sql"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	gosqlite "github.com/glebarez/sqlite"
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
+	"github.com/haierkeys/fast-note-sync-service/internal/config"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
 	"github.com/haierkeys/fast-note-sync-service/internal/service"
 	"github.com/haierkeys/fast-note-sync-service/internal/service/mocks"
@@ -949,5 +953,298 @@ func TestQuizV2PlanQueueKindOverHTTP(t *testing.T) {
 	if mixed.NewCount != 1 || mixed.ReviewCount != 1 || len(mixed.Questions) != 2 {
 		t.Fatalf("mixed queue = %d questions, %d new, %d reviews, want 2/1/1",
 			len(mixed.Questions), mixed.NewCount, mixed.ReviewCount)
+	}
+}
+
+// TestBlogQuizV2AITipQRRoute verifies the public /blog/ai-tip-qr.jpg endpoint: 404 when absent,
+// 200 with public 1-day cache and extension-derived Content-Type when present (both GET and HEAD),
+// and never blocked by the passphrase gate.
+func TestBlogQuizV2AITipQRRoute(t *testing.T) {
+	quizGateLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+
+	gin.SetMode(gin.TestMode)
+	share := new(mocks.MockShareService)
+	share.On("GetBlogNav", mock.Anything, mock.Anything).Return(nil, nil)
+
+	svcs := &app.Services{ShareService: share}
+	container := app.NewTestApp(svcs)
+	enabled := true
+	container.Config().Blog.Enabled = &enabled
+	container.Config().Blog.QuizPassphrases = []string{quizTestPassphrase}
+	dir := t.TempDir()
+	container.Config().Blog.QuizBankPath = filepath.Join(dir, "quiz-bank.sqlite3")
+	container.Config().Blog.QuizUserDBPath = filepath.Join(dir, "quiz-user.sqlite3")
+	missingQR := filepath.Join(dir, "missing-qr.jpg")
+	container.Config().Blog.AITipQRPath = missingQR
+
+	svc := service.NewQuizV2Service(&container.Config().Blog, "quiz-test-secret", zap.NewNop())
+	t.Cleanup(func() { _ = svc.Close() })
+	svcs.QuizV2Service = svc
+
+	r := gin.New()
+	blog := r.Group("")
+	registerBlogQuizV2PageRoutes(blog, container)
+
+	// Missing file => 404.
+	rec := quizDo(r, http.MethodGet, "/blog/ai-tip-qr.jpg", "", nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing QR GET = %d, want 404", rec.Code)
+	}
+
+	// Test jpg, png, webp extensions publicly (without passphrase cookie!) on both GET and HEAD.
+	cases := []struct {
+		file string
+		mime string
+	}{
+		{"tip.jpg", "image/jpeg"},
+		{"tip.png", "image/png"},
+		{"tip.webp", "image/webp"},
+	}
+	for _, tc := range cases {
+		p := filepath.Join(dir, tc.file)
+		if err := os.WriteFile(p, []byte("fake-image-bytes-"+tc.file), 0o644); err != nil {
+			t.Fatalf("write %s: %v", tc.file, err)
+		}
+		container.Config().Blog.AITipQRPath = p
+
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			resp := quizDo(r, method, "/blog/ai-tip-qr.jpg", "", nil)
+			if resp.Code != http.StatusOK {
+				t.Fatalf("%s %s = %d, want 200", method, tc.file, resp.Code)
+			}
+			if cc := resp.Header().Get("Cache-Control"); cc != "public, max-age=86400" {
+				t.Fatalf("%s %s Cache-Control = %q, want public, max-age=86400", method, tc.file, cc)
+			}
+			if ct := resp.Header().Get("Content-Type"); !strings.HasPrefix(ct, tc.mime) {
+				t.Fatalf("%s %s Content-Type = %q, want %q", method, tc.file, ct, tc.mime)
+			}
+			if method == http.MethodGet && resp.Body.String() != "fake-image-bytes-"+tc.file {
+				t.Fatalf("GET %s body mismatch: %q", tc.file, resp.Body.String())
+			}
+		}
+	}
+}
+
+// TestBlogQuizV2RandomAnalyticsAndAIAdviceOverHTTP exercises the three new API endpoints end to
+// end over HTTP: auth gating, random sampling + group adjacency, skip-tomorrow & rating=5 adjust,
+// four-chart analytics, 503 when AI is unconfigured, cached 0-token hit, refresh, ExtraBody
+// passthrough, and the independent 3/min/IP rate limiter.
+func TestBlogQuizV2RandomAnalyticsAndAIAdviceOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	quizAIAdviceLimiter.reset()
+	t.Cleanup(func() {
+		quizGateLimiter.reset()
+		quizAIAdviceLimiter.reset()
+	})
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+
+	gin.SetMode(gin.TestMode)
+	share := new(mocks.MockShareService)
+	share.On("GetBlogNav", mock.Anything, mock.Anything).Return(nil, nil)
+
+	svcs := &app.Services{ShareService: share}
+	container := app.NewTestApp(svcs)
+	enabled := true
+	container.Config().Blog.Enabled = &enabled
+	container.Config().Blog.QuizPassphrases = []string{quizTestPassphrase}
+	container.Config().Blog.QuizBankPath = bankPath
+	container.Config().Blog.QuizUserDBPath = filepath.Join(t.TempDir(), "quiz-user.sqlite3")
+
+	svc := service.NewQuizV2Service(&container.Config().Blog, "quiz-test-secret", zap.NewNop())
+	t.Cleanup(func() { _ = svc.Close() })
+	svcs.QuizV2Service = svc
+
+	r := gin.New()
+	registerBlogQuizV2APIRoutes(r, container)
+
+	// Unauthenticated calls must all be 401.
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/api/blog/quiz/random"},
+		{http.MethodGet, "/api/blog/quiz/plans/missing/analytics"},
+		{http.MethodPost, "/api/blog/quiz/plans/missing/ai-advice"},
+	} {
+		rec := quizDo(r, tc.method, tc.path, "{}", nil)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauth %s %s = %d, want 401", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// Authenticate.
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth",
+		`{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	// POST /api/blog/quiz/random with default payload.
+	randRec := quizDo(r, http.MethodPost, "/api/blog/quiz/random", `{}`, cookie)
+	if randRec.Code != http.StatusOK {
+		t.Fatalf("random = %d: %s", randRec.Code, randRec.Body.String())
+	}
+	var randResp dto.QuizRandomResp
+	if err := json.Unmarshal(randRec.Body.Bytes(), &randResp); err != nil {
+		t.Fatalf("decode random resp: %v", err)
+	}
+	if randResp.TotalInScope != 4 || randResp.Count != 4 || len(randResp.Questions) != 4 {
+		t.Fatalf("random resp = %+v, want 4/4/4", randResp)
+	}
+	pos := map[string]int{}
+	for i, q := range randResp.Questions {
+		pos[q.QID] = i
+	}
+	if pos["bq2"]-pos["bq1"] != 1 {
+		t.Fatalf("group g1 not adjacent in random response: bq1=%d bq2=%d", pos["bq1"], pos["bq2"])
+	}
+
+	// Create plan (defaults SkipTomorrowOnFirstRight=true).
+	planRec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans",
+		`{"name":"全库冲刺","scope":{"banks":["oral"],"subjects":[],"chapters":[]},"dailyNew":2,"dailyReview":5,"setActive":true}`, cookie)
+	if planRec.Code != http.StatusOK {
+		t.Fatalf("create plan = %d: %s", planRec.Code, planRec.Body.String())
+	}
+	var plan dto.QuizPlanDTO
+	if err := json.Unmarshal(planRec.Body.Bytes(), &plan); err != nil {
+		t.Fatalf("decode plan: %v", err)
+	}
+	if !plan.SkipTomorrowOnFirstRight {
+		t.Fatal("new plan must default skipTomorrowOnFirstRight=true")
+	}
+
+	// First right answer skips tomorrow (4 天后复习); rating=5 adjust graduates immediately.
+	ansRec := quizDo(r, http.MethodPost, "/api/blog/quiz/answer",
+		`{"qid":"bq1","choice":"A","planId":"`+plan.PlanID+`"}`, cookie)
+	if ansRec.Code != http.StatusOK {
+		t.Fatalf("answer bq1 = %d: %s", ansRec.Code, ansRec.Body.String())
+	}
+	var ans dto.QuizAnswerResp
+	_ = json.Unmarshal(ansRec.Body.Bytes(), &ans)
+	if ans.SRS == nil || ans.SRS.NextLabel != "4 天后复习" {
+		t.Fatalf("first right answer SRS = %+v, want 4 天后复习", ans.SRS)
+	}
+
+	adjRec := quizDo(r, http.MethodPost, "/api/blog/quiz/srs/adjust",
+		`{"qid":"bq2","rating":5}`, cookie)
+	if adjRec.Code != http.StatusOK {
+		t.Fatalf("adjust rating=5 = %d: %s", adjRec.Code, adjRec.Body.String())
+	}
+	var card dto.QuizSRSCardDTO
+	_ = json.Unmarshal(adjRec.Body.Bytes(), &card)
+	if card.NextLabel != "已掌握，不再推送" {
+		t.Fatalf("adjust rating=5 label = %q, want 已掌握，不再推送", card.NextLabel)
+	}
+
+	// Analytics before AI is configured => aiEnabled=false, ai-advice => 503.
+	anRec := quizDo(r, http.MethodGet, "/api/blog/quiz/plans/"+plan.PlanID+"/analytics", "", cookie)
+	if anRec.Code != http.StatusOK {
+		t.Fatalf("analytics = %d: %s", anRec.Code, anRec.Body.String())
+	}
+	var an dto.QuizPlanAnalyticsDTO
+	if err := json.Unmarshal(anRec.Body.Bytes(), &an); err != nil {
+		t.Fatalf("decode analytics: %v", err)
+	}
+	if an.AIEnabled {
+		t.Fatal("aiEnabled should be false when no AI route is configured")
+	}
+	if an.Mastery.Total != 4 || len(an.Trend14d) != 14 || len(an.Forecast7d) != 7 {
+		t.Fatalf("analytics shape invalid: mastery=%+v trend=%d forecast=%d", an.Mastery, len(an.Trend14d), len(an.Forecast7d))
+	}
+
+	unconfRec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans/"+plan.PlanID+"/ai-advice", `{}`, cookie)
+	if unconfRec.Code != http.StatusServiceUnavailable || !strings.Contains(unconfRec.Body.String(), "AI 线路尚未配置") {
+		t.Fatalf("unconfigured ai-advice = %d %s, want 503 AI 线路尚未配置", unconfRec.Code, unconfRec.Body.String())
+	}
+
+	// Reset limiter and wire a mock AI upstream checking ExtraBody reasoning_effort=medium.
+	quizAIAdviceLimiter.reset()
+	var upstreamCalls int32
+	var gotEffort string
+	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		atomic.AddInt32(&upstreamCalls, 1)
+		raw, _ := io.ReadAll(req.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		if v, ok := body["reasoning_effort"].(string); ok {
+			gotEffort = v
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"1. 保持当前节奏，优先巩固错题。\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer mockAI.Close()
+
+	aiOn := true
+	container.Config().AI = config.AISettings{
+		Enabled: &aiOn,
+		Routes: []config.AIRouteSetting{
+			{
+				Name:      "deepseek-mock",
+				BaseURL:   mockAI.URL,
+				APIKey:    "sk-test",
+				Model:     "deepseek-chat",
+				ExtraBody: map[string]any{"reasoning_effort": "medium"},
+			},
+		},
+	}
+
+	// Analytics now reports aiEnabled=true.
+	anRec2 := quizDo(r, http.MethodGet, "/api/blog/quiz/plans/"+plan.PlanID+"/analytics", "", cookie)
+	var an2 dto.QuizPlanAnalyticsDTO
+	_ = json.Unmarshal(anRec2.Body.Bytes(), &an2)
+	if !an2.AIEnabled {
+		t.Fatal("aiEnabled should be true after configuring AI route")
+	}
+
+	// 1st call: generates fresh advice (cached=false, calls=1).
+	adv1Rec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans/"+plan.PlanID+"/ai-advice", `{}`, cookie)
+	if adv1Rec.Code != http.StatusOK {
+		t.Fatalf("ai-advice 1 = %d: %s", adv1Rec.Code, adv1Rec.Body.String())
+	}
+	var adv1 dto.QuizPlanAIAdviceResp
+	_ = json.Unmarshal(adv1Rec.Body.Bytes(), &adv1)
+	if adv1.Cached || adv1.Model != "deepseek-chat" || !strings.Contains(adv1.Advice, "保持当前节奏") {
+		t.Fatalf("adv1 = %+v", adv1)
+	}
+	if gotEffort != "medium" || atomic.LoadInt32(&upstreamCalls) != 1 {
+		t.Fatalf("upstream effort=%q calls=%d, want medium/1", gotEffort, upstreamCalls)
+	}
+
+	// 2nd call without refresh: returns today's cache (cached=true, 0 upstream calls).
+	adv2Rec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans/"+plan.PlanID+"/ai-advice", `{"refresh":false}`, cookie)
+	if adv2Rec.Code != http.StatusOK {
+		t.Fatalf("ai-advice 2 = %d: %s", adv2Rec.Code, adv2Rec.Body.String())
+	}
+	var adv2 dto.QuizPlanAIAdviceResp
+	_ = json.Unmarshal(adv2Rec.Body.Bytes(), &adv2)
+	if !adv2.Cached || adv2.Advice != adv1.Advice || atomic.LoadInt32(&upstreamCalls) != 1 {
+		t.Fatalf("adv2 should hit cache without calling upstream: %+v calls=%d", adv2, upstreamCalls)
+	}
+
+	// 3rd call with refresh=true: bypasses cache and hits upstream again (calls=2).
+	adv3Rec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans/"+plan.PlanID+"/ai-advice", `{"refresh":true}`, cookie)
+	if adv3Rec.Code != http.StatusOK {
+		t.Fatalf("ai-advice 3 = %d: %s", adv3Rec.Code, adv3Rec.Body.String())
+	}
+	var adv3 dto.QuizPlanAIAdviceResp
+	_ = json.Unmarshal(adv3Rec.Body.Bytes(), &adv3)
+	if adv3.Cached || atomic.LoadInt32(&upstreamCalls) != 2 {
+		t.Fatalf("adv3 should regenerate: %+v calls=%d", adv3, upstreamCalls)
+	}
+
+	// 4th call within 1 minute hits independent 3/min/IP rate limit => 429.
+	adv4Rec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans/"+plan.PlanID+"/ai-advice", `{}`, cookie)
+	if adv4Rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("4th ai-advice = %d, want 429: %s", adv4Rec.Code, adv4Rec.Body.String())
+	}
+
+	// Analytics now returns the cached advice too.
+	anRec3 := quizDo(r, http.MethodGet, "/api/blog/quiz/plans/"+plan.PlanID+"/analytics", "", cookie)
+	var an3 dto.QuizPlanAnalyticsDTO
+	_ = json.Unmarshal(anRec3.Body.Bytes(), &an3)
+	if an3.CachedAdvice == "" || an3.AdviceDayYmd == "" {
+		t.Fatalf("analytics missing cachedAdvice after generation: %+v", an3)
 	}
 }

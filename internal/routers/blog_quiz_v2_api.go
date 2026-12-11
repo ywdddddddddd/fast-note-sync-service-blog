@@ -1,10 +1,16 @@
 package routers
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
@@ -73,6 +79,7 @@ func registerBlogQuizV2APIRoutes(r *gin.Engine, appContainer *app.App) {
 	api.GET("/bootstrap", h.bootstrap)
 	api.GET("/tree", h.tree)
 	api.GET("/questions", h.questions)
+	api.POST("/random", h.randomQuestions)
 
 	// Answering.
 	// 作答。
@@ -89,6 +96,8 @@ func registerBlogQuizV2APIRoutes(r *gin.Engine, appContainer *app.App) {
 	api.POST("/plans/:id/activate", h.activatePlan)
 	api.POST("/plans/estimate", h.estimatePlan)
 	api.GET("/plans/:id/queue", h.planQueue)
+	api.GET("/plans/:id/analytics", h.planAnalytics)
+	api.POST("/plans/:id/ai-advice", h.planAIAdvice)
 
 	// Mock exams.
 	// 模拟考场。
@@ -580,6 +589,257 @@ func (h quizAPI) planQueue(c *gin.Context) {
 		return
 	}
 	quizJSON(c, http.StatusOK, out)
+}
+
+// randomQuestions draws N random questions within the requested scope and mode filter.
+//
+// randomQuestions 按指定范围与题型随机抽取 N 题（默认 20 题，优先未做题）。
+func (h quizAPI) randomQuestions(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	in := dto.QuizRandomConfig{
+		Count:        20,
+		PreferUndone: true,
+	}
+	if err := c.ShouldBindJSON(&in); err != nil && !errors.Is(err, io.EOF) {
+		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+		return
+	}
+	out, err := svc.RandomQuestions(c.Request.Context(), profileID, in)
+	if err != nil {
+		h.internal(c, "random", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// planAnalytics returns the four-chart analytics dashboard for one study plan.
+//
+// planAnalytics 返回某个学习任务的四图数据分析仪表盘与今日 AI 诊断缓存状态。
+func (h quizAPI) planAnalytics(c *gin.Context) {
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	out, err := svc.GetPlanAnalytics(c.Request.Context(), profileID, c.Param("id"))
+	if err != nil {
+		if errors.Is(err, service.ErrQuizPlanNotFound) {
+			quizFail(c, http.StatusNotFound, "学习计划不存在")
+			return
+		}
+		h.internal(c, "plans/analytics", err)
+		return
+	}
+	out.AIEnabled = len(quizAIRoutes(h.app)) > 0
+	quizJSON(c, http.StatusOK, out)
+}
+
+// quizAIAdviceLimiter protects the LLM-backed diagnosis endpoint with an independent per-IP
+// sliding window (3 requests / minute), keeping it isolated from normal answer writes.
+//
+// quizAIAdviceLimiter 为 AI 学习诊断端点提供独立的按 IP 限流（每分钟 3 次），防止刷接口。
+const (
+	quizAIAdviceWindow = time.Minute
+	quizAIAdviceLimit  = 3
+)
+
+type quizAdviceRateLimiter struct {
+	mu   sync.Mutex
+	hits map[string][]time.Time
+	now  func() time.Time
+}
+
+var quizAIAdviceLimiter = &quizAdviceRateLimiter{
+	hits: map[string][]time.Time{},
+	now:  time.Now,
+}
+
+func (l *quizAdviceRateLimiter) allow(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	if len(l.hits) > quizLimiterMaxKeys {
+		l.hits = map[string][]time.Time{}
+	}
+	kept := pruneWindow(l.hits[ip], now, quizAIAdviceWindow)
+	if len(kept) >= quizAIAdviceLimit {
+		l.hits[ip] = kept
+		return false
+	}
+	l.hits[ip] = append(kept, now)
+	return true
+}
+
+func (l *quizAdviceRateLimiter) reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.hits = map[string][]time.Time{}
+}
+
+// quizAIRoutes returns usable OpenAI-compatible routes from config.AI.
+//
+// quizAIRoutes 从全局 AI 配置构造可用线路列表。
+func quizAIRoutes(appContainer *app.App) []service.AskRoute {
+	if appContainer == nil || appContainer.Config() == nil {
+		return nil
+	}
+	aiCfg := appContainer.Config().AI
+	if aiCfg.Enabled != nil && !*aiCfg.Enabled {
+		return nil
+	}
+	return buildAskRoutes(aiCfg)
+}
+
+const quizAIAdviceSystemPrompt = `你是口腔执业医师及口腔考研刷题学习教练。请严格依据用户提供的学习计划统计数据，输出 3 至 5 条简明、可立刻执行的中文学习诊断建议。
+
+规则：
+1. 直接输出 3–5 条编号要点，不要寒暄、不要自我介绍、不要复述原始表格。
+2. 优先指出正确率偏低或错题集中的口腔医学薄弱章节，并给出针对性复盘策略（如错题回炉、易混知识点对比、病例题干抓关键词等）。
+3. 结合明日及未来 7 天的 FSRS 复习负荷，给出合理的新学/复习配比建议，避免复习堆积。
+4. 控制在 260–420 字以内，语气务实克制。`
+
+// buildQuizAIAdvicePrompt formats one plan's analytics into a compact Chinese summary for the LLM.
+//
+// buildQuizAIAdvicePrompt 将计划分析数据压缩为紧凑的中文诊断摘要。
+func buildQuizAIAdvicePrompt(a *dto.QuizPlanAnalyticsDTO) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "学习计划：%s（每日新学 %d / 每日复习上限 %d，首学做对跳过明日：%v）\n",
+		a.Plan.Name, a.Plan.DailyNew, a.Plan.DailyReview, a.Plan.SkipTomorrowOnFirstRight)
+	fmt.Fprintf(&b, "范围进度：总计 %d 题，已做 %d 题，总体正确率 %.1f%%，范围错题本 %d 题，连续学习 %d 天，近14天活跃日均 %.1f 题，预计完成剩余新题需 %d 天。\n",
+		a.Mastery.Total, a.Summary.TotalDone, a.Summary.OverallAccuracy, a.Summary.WrongBookInScope,
+		a.Summary.StreakDays, a.Summary.AvgDaily, a.Summary.EstimatedFinishDays)
+	fmt.Fprintf(&b, "掌握度分布：未学 %d / 学习中 %d / 复习中 %d / 已掌握 %d。\n",
+		a.Mastery.Unlearned, a.Mastery.Learning, a.Mastery.Reviewing, a.Mastery.Mastered)
+
+	if len(a.Forecast7d) > 0 {
+		parts := make([]string, 0, len(a.Forecast7d))
+		for _, f := range a.Forecast7d {
+			parts = append(parts, fmt.Sprintf("%s %d题", f.Label, f.DueCount))
+		}
+		fmt.Fprintf(&b, "未来7天到期负荷：%s。\n", strings.Join(parts, "、"))
+	}
+
+	recent7New, recent7Rev, recent7Correct, recent7Wrong := 0, 0, 0, 0
+	startIdx := len(a.Trend14d) - 7
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	for _, d := range a.Trend14d[startIdx:] {
+		recent7New += d.NewDone
+		recent7Rev += d.ReviewDone
+		recent7Correct += d.CorrectDone
+		recent7Wrong += d.WrongDone
+	}
+	fmt.Fprintf(&b, "近7天完成：新学 %d 题、复习 %d 题、答对 %d 次、答错 %d 次。\n",
+		recent7New, recent7Rev, recent7Correct, recent7Wrong)
+
+	if len(a.WeakNodes) > 0 {
+		b.WriteString("薄弱章节排行（按正确率从低到高）：\n")
+		for i, n := range a.WeakNodes {
+			fmt.Fprintf(&b, "%d. %s：已做 %d/%d 题，正确 %d，错 %d，正确率 %.1f%%\n",
+				i+1, n.Title, n.DoneCount, n.TotalCount, n.CorrectCount, n.WrongCount, n.Accuracy)
+		}
+	} else {
+		b.WriteString("薄弱章节：暂无足够做题数据，请结合当前起步进度给出开局节奏建议。\n")
+	}
+	return b.String()
+}
+
+// planAIAdvice serves today's cached AI study diagnosis or generates a fresh one via configured AI routes.
+//
+// planAIAdvice 返回今日缓存的 AI 学习诊断，或在刷新/无缓存时调用已配置的 AI 线路生成并落盘缓存。
+func (h quizAPI) planAIAdvice(c *gin.Context) {
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	var in dto.QuizPlanAIAdviceReq
+	if err := c.ShouldBindJSON(&in); err != nil && !errors.Is(err, io.EOF) {
+		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+		return
+	}
+	if !quizAIAdviceLimiter.allow(c.ClientIP()) {
+		quizFail(c, http.StatusTooManyRequests, "AI 诊断请求过于频繁，请稍后再试")
+		return
+	}
+
+	planID := strings.TrimSpace(c.Param("id"))
+	ctx := c.Request.Context()
+	analytics, err := svc.GetPlanAnalytics(ctx, profileID, planID)
+	if err != nil {
+		if errors.Is(err, service.ErrQuizPlanNotFound) {
+			quizFail(c, http.StatusNotFound, "学习计划不存在")
+			return
+		}
+		h.internal(c, "plans/ai-advice", err)
+		return
+	}
+
+	today := time.Now().Format("2006-01-02")
+	if !in.Refresh {
+		if cached, model, found, cacheErr := svc.GetPlanAIAdviceCache(ctx, profileID, planID, today); cacheErr == nil && found {
+			quizJSON(c, http.StatusOK, dto.QuizPlanAIAdviceResp{
+				Advice: cached,
+				DayYmd: today,
+				Cached: true,
+				Model:  model,
+			})
+			return
+		}
+	}
+
+	routes := quizAIRoutes(h.app)
+	if len(routes) == 0 {
+		quizFail(c, http.StatusServiceUnavailable, "AI 线路尚未配置")
+		return
+	}
+
+	start := time.Now()
+	callCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+
+	advice, model, err := service.AskDirectCompletion(callCtx, routes,
+		quizAIAdviceSystemPrompt, buildQuizAIAdvicePrompt(analytics), 2048)
+	if err != nil {
+		if lg := h.app.Logger(); lg != nil {
+			lg.Warn("quiz ai advice failed",
+				zap.String("plan", planID), zap.String("error", err.Error()))
+		}
+		quizFail(c, http.StatusBadGateway, "AI 诊断生成失败，请稍后重试")
+		return
+	}
+
+	if err := svc.SavePlanAIAdviceCache(ctx, profileID, planID, today, advice, model); err != nil {
+		if lg := h.app.Logger(); lg != nil {
+			lg.Warn("quiz ai advice cache save failed",
+				zap.String("plan", planID), zap.String("error", err.Error()))
+		}
+	}
+
+	quizJSON(c, http.StatusOK, dto.QuizPlanAIAdviceResp{
+		Advice:    advice,
+		DayYmd:    today,
+		Cached:    false,
+		Model:     model,
+		ElapsedMs: time.Since(start).Milliseconds(),
+	})
 }
 
 // startExam builds one mock paper.

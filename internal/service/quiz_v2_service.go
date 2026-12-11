@@ -92,6 +92,11 @@ const (
 	qv2ChunkSize      = 400
 )
 
+// ErrQuizPlanNotFound is returned when a requested study plan does not exist for this profile.
+//
+// ErrQuizPlanNotFound 在本档案下找不到指定学习计划时返回。
+var ErrQuizPlanNotFound = errors.New("quiz v2: plan not found")
+
 // QuizV2Service is the practice engine. It is safe for concurrent use: the user database is
 // limited to one connection (SQLite allows a single writer anyway), and the bank connection is
 // guarded by bankMu because it is opened lazily and may be reopened when a deployment drops a
@@ -210,9 +215,19 @@ var qv2UserSchema = []string{
 		type_strs_json  TEXT    NOT NULL DEFAULT '[]',
 		daily_new       INTEGER NOT NULL DEFAULT 0,
 		daily_review    INTEGER NOT NULL DEFAULT 0,
+		skip_tomorrow   INTEGER NOT NULL DEFAULT 1,
 		is_active       INTEGER NOT NULL DEFAULT 0,
 		created_at      INTEGER NOT NULL DEFAULT 0,
 		updated_at      INTEGER NOT NULL DEFAULT 0
+	)`,
+	`CREATE TABLE IF NOT EXISTS quiz_plan_ai_advice (
+		profile_id  TEXT    NOT NULL,
+		plan_id     TEXT    NOT NULL,
+		day_ymd     TEXT    NOT NULL,
+		advice_text TEXT    NOT NULL DEFAULT '',
+		model       TEXT    NOT NULL DEFAULT '',
+		updated_at  INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (profile_id, plan_id, day_ymd)
 	)`,
 	`CREATE TABLE IF NOT EXISTS quiz_plan_daily_logs (
 		profile_id   TEXT    NOT NULL,
@@ -315,7 +330,49 @@ func (s *QuizV2Service) openUserDB() (*sql.DB, error) {
 			return nil, fmt.Errorf("quiz v2: install user schema: %w", err)
 		}
 	}
+	if err := qv2MigrateUserDB(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("quiz v2: migrate user schema: %w", err)
+	}
 	return db, nil
+}
+
+// qv2MigrateUserDB applies idempotent column additions to existing quiz-user.sqlite3 databases
+// created by earlier builds so upgrades stay zero-downtime and lossless.
+//
+// qv2MigrateUserDB 对早期版本创建的用户库执行幂等加列迁移，保证线上已有库零错误平滑升级。
+func qv2MigrateUserDB(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(quiz_plans)`)
+	if err != nil {
+		return err
+	}
+	hasSkipTomorrow := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if strings.EqualFold(name, "skip_tomorrow") {
+			hasSkipTomorrow = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if !hasSkipTomorrow {
+		if _, err := db.ExecContext(ctx,
+			`ALTER TABLE quiz_plans ADD COLUMN skip_tomorrow INTEGER NOT NULL DEFAULT 1`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // user returns the user database handle.
@@ -2025,7 +2082,7 @@ func (s *QuizV2Service) SubmitAnswer(ctx context.Context, profileID string, req 
 	}
 
 	rating := req.Rating
-	if rating < FSRSRatingAgain || rating > FSRSRatingEasy {
+	if rating < FSRSRatingAgain || rating > FSRSRatingMastered {
 		rating = 0
 	}
 	// Recite mode shows the answer first and asks the reader to grade themselves, so even an
@@ -2056,6 +2113,19 @@ func (s *QuizV2Service) SubmitAnswer(ctx context.Context, profileID string, req 
 			rating = FSRSRatingGood
 		}
 		correct = rating >= FSRSRatingGood
+	}
+
+	// First-learn relief: when a brand-new question (no SRS card yet) is answered right / rated
+	// Good and the linked (or active) plan enables SkipTomorrowOnFirstRight, promote the initial
+	// FSRS grade to Easy so it consolidates in 4 days instead of crowding tomorrow's queue.
+	//
+	// 首学减负：此前无 SRS 卡片的新题首次做对 / 评 Good，且关联计划（或活跃计划）开启了
+	// 「一次做对跳过明日复习」，则自动把首学评分提升为 Easy（4 天后再巩固，不再压进明天）。
+	if correct && rating == FSRSRatingGood && s.qv2PlanSkipTomorrow(ctx, profileID, req.PlanID) {
+		if existingCard, err := s.qv2LoadCard(ctx, profileID, qid); err == nil &&
+			existingCard.Stability <= 0 && existingCard.LastReviewAt <= 0 {
+			rating = FSRSRatingEasy
+		}
 	}
 
 	now := time.Now().Unix()
@@ -2139,8 +2209,8 @@ func (s *QuizV2Service) AdjustSRS(ctx context.Context, profileID string, req dto
 	if qid == "" {
 		return nil, errors.New("quiz v2: qid required")
 	}
-	if req.Rating < FSRSRatingAgain || req.Rating > FSRSRatingEasy {
-		return nil, fmt.Errorf("quiz v2: rating must be 1..4, got %d", req.Rating)
+	if req.Rating < FSRSRatingAgain || req.Rating > FSRSRatingMastered {
+		return nil, fmt.Errorf("quiz v2: rating must be 1..5, got %d", req.Rating)
 	}
 	card, err := s.qv2LoadCard(ctx, profileID, qid)
 	if err != nil {
@@ -2153,26 +2223,45 @@ func (s *QuizV2Service) AdjustSRS(ctx context.Context, profileID string, req dto
 	}
 
 	// Keep the status badge honest: re-grading a question as "again" must show up as wrong,
-	// and re-grading it as "easy" must clear the wrong book. The row is only touched when it
-	// already exists — an adjust is not an attempt, so it must not invent one.
+	// re-grading it as "easy" must clear the wrong book, and graduating it with "mastered" (5)
+	// always records status=1, is_wrong_book=0 even if no prior state row existed.
 	//
-	// 让状态角标保持诚实：把题重判为「重来」必须显示为错题，重判为「太简单」必须清掉错题本。
-	// 只在状态行已存在时更新——重判不是一次作答，不该凭空造出一次。
-	if st, err := s.qv2LoadState(ctx, profileID, qid); err == nil && st != nil {
-		switch {
-		case req.Rating >= FSRSRatingGood:
-			st.Status = QuizStatusMastered
-			st.IsWrongBook = false
-		case req.Rating == FSRSRatingHard:
-			st.Status = QuizStatusFuzzy
-			st.IsWrongBook = true
-		default:
-			st.Status = QuizStatusWrong
-			st.IsWrongBook = true
-		}
-		st.UpdatedAt = now
-		if err := s.qv2SaveState(ctx, profileID, *st); err != nil {
-			return nil, err
+	// 让状态角标保持诚实：重判为「重来」显示为错题，重判为「太简单」清掉错题本；
+	// 当评分为 5（直接掌握）时，无论是否已有状态行都统一落为 status=1, is_wrong_book=0。
+	if st, err := s.qv2LoadState(ctx, profileID, qid); err == nil {
+		if st != nil {
+			switch {
+			case req.Rating >= FSRSRatingGood:
+				st.Status = QuizStatusMastered
+				st.IsWrongBook = false
+				if req.Rating == FSRSRatingMastered && st.AttemptCount == 0 {
+					st.AttemptCount = 1
+					st.LastCorrect = true
+				}
+			case req.Rating == FSRSRatingHard:
+				st.Status = QuizStatusFuzzy
+				st.IsWrongBook = true
+			default:
+				st.Status = QuizStatusWrong
+				st.IsWrongBook = true
+			}
+			st.UpdatedAt = now
+			if err := s.qv2SaveState(ctx, profileID, *st); err != nil {
+				return nil, err
+			}
+		} else if req.Rating == FSRSRatingMastered {
+			newState := dto.QuizUserStateDTO{
+				QID:           qid,
+				Status:        QuizStatusMastered,
+				LastCorrect:   true,
+				AttemptCount:  1,
+				StreakCorrect: 1,
+				IsWrongBook:   false,
+				UpdatedAt:     now,
+			}
+			if err := s.qv2SaveState(ctx, profileID, newState); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return qv2CardDTO(qid, next, now), nil
@@ -2296,6 +2385,7 @@ type qv2PlanRow struct {
 	TypeStrsJSON string
 	DailyNew     int
 	DailyReview  int
+	SkipTomorrow int
 	IsActive     int
 	CreatedAt    int64
 	UpdatedAt    int64
@@ -2307,16 +2397,17 @@ type qv2PlanRow struct {
 // qv2PlanDTO 把存储行转成传输形态，防御性解析三个 JSON 列：手工改过的数据库不该让计划列表崩掉。
 func (r qv2PlanRow) qv2PlanDTO() dto.QuizPlanDTO {
 	out := dto.QuizPlanDTO{
-		PlanID:      r.PlanID,
-		Name:        r.Name,
-		Scope:       dto.QuizPlanScope{Banks: []string{}, Subjects: []string{}, Chapters: []string{}},
-		QModes:      []int{},
-		TypeStrs:    []string{},
-		DailyNew:    r.DailyNew,
-		DailyReview: r.DailyReview,
-		IsActive:    r.IsActive != 0,
-		CreatedAt:   r.CreatedAt,
-		UpdatedAt:   r.UpdatedAt,
+		PlanID:                   r.PlanID,
+		Name:                     r.Name,
+		Scope:                    dto.QuizPlanScope{Banks: []string{}, Subjects: []string{}, Chapters: []string{}},
+		QModes:                   []int{},
+		TypeStrs:                 []string{},
+		DailyNew:                 r.DailyNew,
+		DailyReview:              r.DailyReview,
+		SkipTomorrowOnFirstRight: r.SkipTomorrow != 0,
+		IsActive:                 r.IsActive != 0,
+		CreatedAt:                r.CreatedAt,
+		UpdatedAt:                r.UpdatedAt,
 	}
 	if strings.TrimSpace(r.ScopeJSON) != "" {
 		_ = json.Unmarshal([]byte(r.ScopeJSON), &out.Scope)
@@ -2356,7 +2447,7 @@ func (s *QuizV2Service) qv2LoadPlanRows(ctx context.Context, profileID string) (
 	}
 	rows, err := db.QueryContext(ctx,
 		`SELECT plan_id, name, scope_json, q_modes_json, type_strs_json, daily_new, daily_review,
-		        is_active, created_at, updated_at
+		        COALESCE(skip_tomorrow, 1), is_active, created_at, updated_at
 		   FROM quiz_plans WHERE profile_id = ?
 		  ORDER BY is_active DESC, updated_at DESC, plan_id`, profileID)
 	if err != nil {
@@ -2367,7 +2458,7 @@ func (s *QuizV2Service) qv2LoadPlanRows(ctx context.Context, profileID string) (
 	for rows.Next() {
 		var r qv2PlanRow
 		if err := rows.Scan(&r.PlanID, &r.Name, &r.ScopeJSON, &r.QModesJSON, &r.TypeStrsJSON,
-			&r.DailyNew, &r.DailyReview, &r.IsActive, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			&r.DailyNew, &r.DailyReview, &r.SkipTomorrow, &r.IsActive, &r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -2392,10 +2483,10 @@ func (s *QuizV2Service) qv2LoadPlanRow(ctx context.Context, profileID, planID st
 	var r qv2PlanRow
 	err = db.QueryRowContext(ctx,
 		`SELECT plan_id, name, scope_json, q_modes_json, type_strs_json, daily_new, daily_review,
-		        is_active, created_at, updated_at
+		        COALESCE(skip_tomorrow, 1), is_active, created_at, updated_at
 		   FROM quiz_plans WHERE profile_id = ? AND plan_id = ?`, profileID, planID).
 		Scan(&r.PlanID, &r.Name, &r.ScopeJSON, &r.QModesJSON, &r.TypeStrsJSON, &r.DailyNew,
-			&r.DailyReview, &r.IsActive, &r.CreatedAt, &r.UpdatedAt)
+			&r.DailyReview, &r.SkipTomorrow, &r.IsActive, &r.CreatedAt, &r.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -2403,6 +2494,29 @@ func (s *QuizV2Service) qv2LoadPlanRow(ctx context.Context, profileID, planID st
 		return nil, err
 	}
 	return &r, nil
+}
+
+// qv2PlanSkipTomorrow resolves whether the linked plan (or the profile's active plan when
+// planID is empty) skips tomorrow's review on first-learn correct answers.
+//
+// qv2PlanSkipTomorrow 查询关联计划（未传 planID 时查当前活跃计划）是否开启了首学做对跳过明日复习。
+func (s *QuizV2Service) qv2PlanSkipTomorrow(ctx context.Context, profileID, planID string) bool {
+	if planID = strings.TrimSpace(planID); planID != "" {
+		if row, err := s.qv2LoadPlanRow(ctx, profileID, planID); err == nil && row != nil {
+			return row.SkipTomorrow != 0
+		}
+	}
+	db, err := s.user()
+	if err != nil {
+		return false
+	}
+	var skip int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COALESCE(skip_tomorrow, 1) FROM quiz_plans WHERE profile_id = ? AND is_active = 1 LIMIT 1`,
+		profileID).Scan(&skip); err != nil {
+		return false
+	}
+	return skip != 0
 }
 
 // qv2PlanScopeQIDs returns the ordered qids a plan covers.
@@ -2564,19 +2678,24 @@ func (s *QuizV2Service) UpsertPlan(ctx context.Context, profileID string, req dt
 		return nil, err
 	}
 	createdAt := now
+	skipTomorrow := true
 	if planID == "" {
 		planID = uuid.NewString()
 	} else if existing, err := s.qv2LoadPlanRow(ctx, profileID, planID); err != nil {
 		return nil, err
 	} else if existing != nil {
 		createdAt = existing.CreatedAt
+		skipTomorrow = existing.SkipTomorrow != 0
+	}
+	if req.SkipTomorrowOnFirstRight != nil {
+		skipTomorrow = *req.SkipTomorrowOnFirstRight
 	}
 
 	if _, err := db.ExecContext(ctx,
 		`INSERT INTO quiz_plans
 		   (plan_id, profile_id, name, scope_json, q_modes_json, type_strs_json, daily_new,
-		    daily_review, is_active, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+		    daily_review, skip_tomorrow, is_active, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
 		 ON CONFLICT(plan_id) DO UPDATE SET
 		   name = excluded.name,
 		   scope_json = excluded.scope_json,
@@ -2584,10 +2703,11 @@ func (s *QuizV2Service) UpsertPlan(ctx context.Context, profileID string, req dt
 		   type_strs_json = excluded.type_strs_json,
 		   daily_new = excluded.daily_new,
 		   daily_review = excluded.daily_review,
+		   skip_tomorrow = excluded.skip_tomorrow,
 		   updated_at = excluded.updated_at
 		 WHERE quiz_plans.profile_id = excluded.profile_id`,
 		planID, profileID, name, string(scopeJSON), string(modesJSON), string(typesJSON),
-		dailyNew, dailyReview, createdAt, now); err != nil {
+		dailyNew, dailyReview, qv2BoolToInt(skipTomorrow), createdAt, now); err != nil {
 		return nil, err
 	}
 
@@ -2631,6 +2751,10 @@ func (s *QuizV2Service) DeletePlan(ctx context.Context, profileID, planID string
 	}
 	if _, err := db.ExecContext(ctx,
 		`DELETE FROM quiz_plan_daily_logs WHERE profile_id = ? AND plan_id = ?`, profileID, planID); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx,
+		`DELETE FROM quiz_plan_ai_advice WHERE profile_id = ? AND plan_id = ?`, profileID, planID); err != nil {
 		return err
 	}
 	_, err = db.ExecContext(ctx,
@@ -3714,4 +3838,592 @@ func (s *QuizV2Service) GetTree(ctx context.Context, profileID, bankKey string) 
 		tree.Nodes = append(tree.Nodes, build(ri))
 	}
 	return tree, nil
+}
+
+// ── Random drills ────────────────────────────────────────────────────────────────────────
+
+// RandomQuestions samples N questions from the caller's scope and q_mode filter. When
+// PreferUndone is enabled, questions with zero attempts are drawn first and attempted ones only
+// fill any remaining shortfall. Shared-stem groups (A3/A4, B1) are re-arranged so members stay
+// adjacent and ordered by group_seq.
+//
+// RandomQuestions 按指定范围与题型随机抽取 N 题。开启 PreferUndone 时优先从未做题池抽取，
+// 不足再用已做题补足；抽出后通过 qv2GroupAdjacent 让 A3/A4、B1 同组题相邻且按组内序号排列。
+func (s *QuizV2Service) RandomQuestions(ctx context.Context, profileID string, req dto.QuizRandomConfig) (*dto.QuizRandomResp, error) {
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" {
+		return nil, errors.New("quiz v2: profile id required")
+	}
+	bankDB, err := s.bank()
+	if err != nil {
+		return nil, err
+	}
+
+	w := &qv2Where{}
+	qv2ApplyScope(w, "", req.Scope)
+	qv2ApplyModes(w, req.QModes, nil)
+
+	candidates, err := qv2CandidateQIDs(ctx, bankDB, w)
+	if err != nil {
+		return nil, err
+	}
+	totalInScope := len(candidates)
+
+	count := req.Count
+	if count <= 0 {
+		count = 20
+	}
+	count = qv2ClampInt(count, 5, 100)
+
+	if totalInScope == 0 {
+		return &dto.QuizRandomResp{
+			TotalInScope: 0,
+			Count:        0,
+			Questions:    []dto.QuizQuestionDTO{},
+		}, nil
+	}
+
+	picked := make([]string, 0, count)
+	if req.PreferUndone {
+		doneSet, err := s.qv2QIDSet(ctx,
+			`SELECT qid FROM quiz_user_state WHERE profile_id = ? AND attempt_count > 0`, profileID)
+		if err != nil {
+			return nil, err
+		}
+		undone := make([]string, 0, totalInScope)
+		done := make([]string, 0, len(doneSet))
+		for _, qid := range candidates {
+			if _, ok := doneSet[qid]; ok {
+				done = append(done, qid)
+			} else {
+				undone = append(undone, qid)
+			}
+		}
+		rand.Shuffle(len(undone), func(i, j int) { undone[i], undone[j] = undone[j], undone[i] })
+		rand.Shuffle(len(done), func(i, j int) { done[i], done[j] = done[j], done[i] })
+		if len(undone) >= count {
+			picked = append(picked, undone[:count]...)
+		} else {
+			picked = append(picked, undone...)
+			need := count - len(picked)
+			if need > len(done) {
+				need = len(done)
+			}
+			picked = append(picked, done[:need]...)
+		}
+	} else {
+		pool := append([]string(nil), candidates...)
+		rand.Shuffle(len(pool), func(i, j int) { pool[i], pool[j] = pool[j], pool[i] })
+		if len(pool) > count {
+			pool = pool[:count]
+		}
+		picked = append(picked, pool...)
+	}
+
+	rows, err := qv2LoadQuestionsByQIDs(ctx, bankDB, picked)
+	if err != nil {
+		return nil, err
+	}
+	byQID := make(map[string]qv2QuestionRow, len(rows))
+	groupOf := make(map[string]string, len(rows))
+	for _, r := range rows {
+		byQID[r.QID] = r
+		if g := strings.TrimSpace(r.GroupKey); g != "" {
+			groupOf[r.QID] = g
+		}
+	}
+	ordered := qv2GroupAdjacent(picked, groupOf)
+	orderedRows := make([]qv2QuestionRow, 0, len(ordered))
+	for _, qid := range ordered {
+		if r, ok := byQID[qid]; ok {
+			orderedRows = append(orderedRows, r)
+		}
+	}
+	// Keep sub-questions of the same contiguous shared-stem group in natural GroupSeq order.
+	// 同一相邻题组内的子题按 group_seq 升序排列，保证病例串题阅读顺畅。
+	for i := 0; i < len(orderedRows); {
+		gk := strings.TrimSpace(orderedRows[i].GroupKey)
+		if gk == "" {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(orderedRows) && strings.TrimSpace(orderedRows[j].GroupKey) == gk {
+			j++
+		}
+		if j-i > 1 {
+			sub := orderedRows[i:j]
+			sort.SliceStable(sub, func(a, b int) bool {
+				if sub[a].GroupSeq != sub[b].GroupSeq {
+					return sub[a].GroupSeq < sub[b].GroupSeq
+				}
+				return sub[a].SortOrder < sub[b].SortOrder
+			})
+		}
+		i = j
+	}
+
+	questions, err := s.qv2Decorate(ctx, profileID, orderedRows)
+	if err != nil {
+		return nil, err
+	}
+	return &dto.QuizRandomResp{
+		TotalInScope: totalInScope,
+		Count:        len(questions),
+		Questions:    questions,
+	}, nil
+}
+
+// ── Plan Analytics & AI Advice ───────────────────────────────────────────────────────────
+
+type qv2ScopeMeta struct {
+	QID         string
+	BankKey     string
+	SubjectID   string
+	SubjectName string
+	ChapterID   string
+	ChapterName string
+}
+
+type qv2AnalyticsState struct {
+	Status        int
+	AttemptCount  int
+	WrongCount    int
+	StreakCorrect int
+	IsWrongBook   bool
+}
+
+type qv2DailyLogRow struct {
+	NewDone     int
+	ReviewDone  int
+	CorrectDone int
+	WrongDone   int
+}
+
+// qv2PlanScopeMetas returns the lightweight per-question taxonomy metadata for one plan scope.
+//
+// qv2PlanScopeMetas 返回一个计划范围内每道题的轻量分类元数据，供掌握度与薄弱章节聚合使用。
+func (s *QuizV2Service) qv2PlanScopeMetas(ctx context.Context, bankDB *sql.DB, plan dto.QuizPlanDTO) ([]qv2ScopeMeta, error) {
+	w := &qv2Where{}
+	qv2ApplyScope(w, "", plan.Scope)
+	qv2ApplyModes(w, plan.QModes, plan.TypeStrs)
+	q := `SELECT qid, COALESCE(bank_key, ''), COALESCE(subject_id, ''), COALESCE(subject_name, ''),
+	             COALESCE(chapter_id, ''), COALESCE(chapter_name, '')
+	        FROM quiz_questions` + w.clause() + ` ORDER BY ` + qv2DefaultOrder + ` LIMIT ?`
+	args := append(append([]any{}, w.args...), qv2CandidateLimit)
+	rows, err := bankDB.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]qv2ScopeMeta, 0, 256)
+	for rows.Next() {
+		var m qv2ScopeMeta
+		if err := rows.Scan(&m.QID, &m.BankKey, &m.SubjectID, &m.SubjectName, &m.ChapterID, &m.ChapterName); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// GetPlanAnalytics computes the four-chart analytics dashboard for one study plan:
+// mastery distribution, 14-day trend, 7-day FSRS forecast, top-8 weak nodes and KPI summary.
+//
+// GetPlanAnalytics 计算一个学习任务的四图分析仪表盘：掌握度四档分布、近 14 天学习趋势、
+// 未来 7 天 FSRS 负荷预测、薄弱章节 Top 8 与汇总 KPI。
+func (s *QuizV2Service) GetPlanAnalytics(ctx context.Context, profileID, planID string) (*dto.QuizPlanAnalyticsDTO, error) {
+	profileID = strings.TrimSpace(profileID)
+	planID = strings.TrimSpace(planID)
+	if profileID == "" || planID == "" {
+		return nil, errors.New("quiz v2: profile id and plan id required")
+	}
+	row, err := s.qv2LoadPlanRow(ctx, profileID, planID)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil {
+		return nil, fmt.Errorf("%w: %s", ErrQuizPlanNotFound, planID)
+	}
+	bankDB, err := s.bank()
+	if err != nil {
+		return nil, err
+	}
+	userDB, err := s.user()
+	if err != nil {
+		return nil, err
+	}
+
+	snap, err := s.qv2LoadSnapshot(ctx, profileID)
+	if err != nil {
+		return nil, err
+	}
+	planDTO, err := s.qv2PlanStats(ctx, profileID, *row, snap)
+	if err != nil {
+		return nil, err
+	}
+	metas, err := s.qv2PlanScopeMetas(ctx, bankDB, planDTO)
+	if err != nil {
+		return nil, err
+	}
+
+	// Load full per-question states and SRS cards for this profile once.
+	// 一次性读取本档案的全部作答状态与 SRS 卡片。
+	stateMap := make(map[string]qv2AnalyticsState, len(snap.states))
+	stRows, err := userDB.QueryContext(ctx,
+		`SELECT qid, status, attempt_count, wrong_count, streak_correct, is_wrong_book
+		   FROM quiz_user_state WHERE profile_id = ?`, profileID)
+	if err != nil {
+		return nil, err
+	}
+	for stRows.Next() {
+		var qid string
+		var st qv2AnalyticsState
+		var wrongBook int
+		if err := stRows.Scan(&qid, &st.Status, &st.AttemptCount, &st.WrongCount, &st.StreakCorrect, &wrongBook); err != nil {
+			stRows.Close()
+			return nil, err
+		}
+		st.IsWrongBook = wrongBook != 0
+		stateMap[qid] = st
+	}
+	if err := stRows.Err(); err != nil {
+		stRows.Close()
+		return nil, err
+	}
+	stRows.Close()
+
+	cardMap := make(map[string]FSRSCard, len(snap.cards))
+	cRows, err := userDB.QueryContext(ctx,
+		`SELECT qid, state, stability, difficulty, reps, lapses, due_at, last_review_at
+		   FROM quiz_srs_cards WHERE profile_id = ?`, profileID)
+	if err != nil {
+		return nil, err
+	}
+	for cRows.Next() {
+		var qid string
+		var c FSRSCard
+		if err := cRows.Scan(&qid, &c.State, &c.Stability, &c.Difficulty, &c.Reps,
+			&c.Lapses, &c.DueAt, &c.LastReviewAt); err != nil {
+			cRows.Close()
+			return nil, err
+		}
+		cardMap[qid] = c
+	}
+	if err := cRows.Err(); err != nil {
+		cRows.Close()
+		return nil, err
+	}
+	cRows.Close()
+
+	nowTime := time.Now()
+	todayStart := time.Date(nowTime.Year(), nowTime.Month(), nowTime.Day(), 0, 0, 0, 0, nowTime.Location())
+	dayBounds := make([]int64, 8)
+	for i := 0; i < 8; i++ {
+		dayBounds[i] = todayStart.AddDate(0, 0, i).Unix()
+	}
+
+	forecast := make([]dto.QuizAnalyticsForecastDTO, 7)
+	forecastLabels := [7]string{"今日", "明天", "后天", "第4天", "第5天", "第6天", "第7天"}
+	for i := 0; i < 7; i++ {
+		forecast[i] = dto.QuizAnalyticsForecastDTO{
+			DayOffset: i,
+			Label:     forecastLabels[i],
+		}
+	}
+
+	// Count distinct subjects in scope so multi-subject plans disambiguate identically named
+	// chapters (e.g. "第一章 绪论") by prefixing the subject name.
+	// 统计范围内不同学科数，跨学科计划给章节名加上学科前缀以消除同名歧义。
+	distinctSubjects := make(map[string]struct{}, 8)
+	for _, m := range metas {
+		sk := qv2FirstNonEmpty(m.SubjectID, m.SubjectName)
+		if sk != "" {
+			distinctSubjects[sk] = struct{}{}
+		}
+	}
+	multiSubject := len(distinctSubjects) > 1
+
+	type nodeAgg struct {
+		nodeID       string
+		title        string
+		bankKey      string
+		totalCount   int
+		doneCount    int
+		correctCount int
+	}
+	nodeMap := make(map[string]*nodeAgg, 32)
+
+	mastery := dto.QuizAnalyticsMasteryDTO{Total: len(metas)}
+	var scopeDone, scopeCorrect, scopeWrongBook int
+
+	for _, m := range metas {
+		st, hasState := stateMap[m.QID]
+		attempted := hasState && st.AttemptCount > 0
+		card, hasCard := cardMap[m.QID]
+
+		// Exact 4-way mutually exclusive mastery classification; sum strictly equals Total.
+		// 精确互斥的四档掌握度分类，四者之和严格等于 Total。
+		switch {
+		case !hasCard && !attempted:
+			mastery.Unlearned++
+		case (hasCard && (card.Stability >= 21 ||
+			(card.DueAt > 0 && card.LastReviewAt > 0 && card.DueAt-card.LastReviewAt >= 21*fsrsDaySeconds))) ||
+			(!hasCard && hasState && st.Status == QuizStatusMastered && st.StreakCorrect >= 2):
+			mastery.Mastered++
+		case hasCard && card.State == FSRSStateReview:
+			mastery.Reviewing++
+		default:
+			mastery.Learning++
+		}
+
+		if attempted {
+			scopeDone++
+			if st.Status == QuizStatusMastered {
+				scopeCorrect++
+			}
+		}
+		if hasState && st.IsWrongBook {
+			scopeWrongBook++
+		}
+
+		// 7-day FSRS load forecast (exclude permanently graduated cards with stability >= 3000).
+		// 未来 7 天负荷预测（排除 stability >= 3000 的永久毕业卡）。
+		if hasCard && card.Stability < 3000 && card.DueAt > 0 {
+			if card.DueAt < dayBounds[1] {
+				forecast[0].DueCount++
+			} else if card.DueAt < dayBounds[7] {
+				for d := 1; d < 7; d++ {
+					if card.DueAt >= dayBounds[d] && card.DueAt < dayBounds[d+1] {
+						forecast[d].DueCount++
+						break
+					}
+				}
+			}
+		}
+
+		// Per-chapter aggregation for weak-node ranking.
+		// 按章节聚合薄弱节点统计。
+		var groupKey, nodeID, title string
+		switch {
+		case m.ChapterID != "":
+			groupKey = m.BankKey + "\x00c\x00" + m.SubjectID + "\x00" + m.ChapterID
+			nodeID = m.ChapterID
+		case m.ChapterName != "":
+			groupKey = m.BankKey + "\x00cn\x00" + m.SubjectID + "\x00" + m.ChapterName
+			nodeID = m.ChapterName
+		case m.SubjectID != "":
+			groupKey = m.BankKey + "\x00s\x00" + m.SubjectID
+			nodeID = m.SubjectID
+		default:
+			groupKey = m.BankKey + "\x00b"
+			nodeID = qv2FirstNonEmpty(m.SubjectName, m.BankKey)
+		}
+		agg, ok := nodeMap[groupKey]
+		if !ok {
+			if m.ChapterName != "" {
+				if multiSubject && m.SubjectName != "" && m.SubjectName != m.ChapterName {
+					title = m.SubjectName + " · " + m.ChapterName
+				} else {
+					title = m.ChapterName
+				}
+			} else {
+				title = qv2FirstNonEmpty(m.ChapterID, m.SubjectName, m.SubjectID, m.BankKey)
+			}
+			agg = &nodeAgg{
+				nodeID:  nodeID,
+				title:   title,
+				bankKey: m.BankKey,
+			}
+			nodeMap[groupKey] = agg
+		}
+		agg.totalCount++
+		if attempted {
+			agg.doneCount++
+			if st.Status == QuizStatusMastered {
+				agg.correctCount++
+			}
+		}
+	}
+
+	weakNodes := make([]dto.QuizAnalyticsNodeStatDTO, 0, len(nodeMap))
+	for _, agg := range nodeMap {
+		if agg.doneCount < 1 {
+			continue
+		}
+		wrongCnt := agg.doneCount - agg.correctCount
+		acc := qv2Round2(float64(agg.correctCount) * 100.0 / float64(agg.doneCount))
+		weakNodes = append(weakNodes, dto.QuizAnalyticsNodeStatDTO{
+			NodeID:       agg.nodeID,
+			Title:        agg.title,
+			BankKey:      agg.bankKey,
+			TotalCount:   agg.totalCount,
+			DoneCount:    agg.doneCount,
+			CorrectCount: agg.correctCount,
+			WrongCount:   wrongCnt,
+			Accuracy:     acc,
+		})
+	}
+	sort.Slice(weakNodes, func(i, j int) bool {
+		if weakNodes[i].Accuracy != weakNodes[j].Accuracy {
+			return weakNodes[i].Accuracy < weakNodes[j].Accuracy
+		}
+		if weakNodes[i].WrongCount != weakNodes[j].WrongCount {
+			return weakNodes[i].WrongCount > weakNodes[j].WrongCount
+		}
+		if weakNodes[i].DoneCount != weakNodes[j].DoneCount {
+			return weakNodes[i].DoneCount > weakNodes[j].DoneCount
+		}
+		return weakNodes[i].NodeID < weakNodes[j].NodeID
+	})
+	if len(weakNodes) > 8 {
+		weakNodes = weakNodes[:8]
+	}
+
+	// Daily logs for 14-day trend, active-day average, and streak calculation.
+	// 读取每日学习日志，用于近 14 天趋势、学习日均题量与连续学习天数计算。
+	logsByDay := make(map[string]qv2DailyLogRow, 32)
+	logRows, err := userDB.QueryContext(ctx,
+		`SELECT day_ymd, COALESCE(new_done, 0), COALESCE(review_done, 0),
+		        COALESCE(correct_done, 0), COALESCE(wrong_done, 0)
+		   FROM quiz_plan_daily_logs
+		  WHERE profile_id = ? AND plan_id = ?`, profileID, planID)
+	if err != nil {
+		return nil, err
+	}
+	for logRows.Next() {
+		var ymd string
+		var l qv2DailyLogRow
+		if err := logRows.Scan(&ymd, &l.NewDone, &l.ReviewDone, &l.CorrectDone, &l.WrongDone); err != nil {
+			logRows.Close()
+			return nil, err
+		}
+		logsByDay[ymd] = l
+	}
+	if err := logRows.Err(); err != nil {
+		logRows.Close()
+		return nil, err
+	}
+	logRows.Close()
+
+	trend := make([]dto.QuizAnalyticsDayDTO, 0, 14)
+	activeDays14 := 0
+	totalDone14 := 0
+	for offset := -13; offset <= 0; offset++ {
+		day := todayStart.AddDate(0, 0, offset)
+		ymd := day.Format(qv2DayLayout)
+		l := logsByDay[ymd]
+		var acc float64
+		if denom := l.CorrectDone + l.WrongDone; denom > 0 {
+			acc = qv2Round2(float64(l.CorrectDone) * 100.0 / float64(denom))
+		}
+		if daySum := l.NewDone + l.ReviewDone; daySum > 0 {
+			activeDays14++
+			totalDone14 += daySum
+		}
+		trend = append(trend, dto.QuizAnalyticsDayDTO{
+			DayYmd:      ymd,
+			Label:       day.Format("01/02"),
+			NewDone:     l.NewDone,
+			ReviewDone:  l.ReviewDone,
+			CorrectDone: l.CorrectDone,
+			WrongDone:   l.WrongDone,
+			Accuracy:    acc,
+		})
+	}
+
+	dayActive := func(ymd string) bool {
+		l, ok := logsByDay[ymd]
+		return ok && (l.NewDone+l.ReviewDone > 0 || l.CorrectDone+l.WrongDone > 0)
+	}
+	streak := 0
+	startOffset := 0
+	if !dayActive(todayStart.Format(qv2DayLayout)) {
+		startOffset = -1
+	}
+	for offset := startOffset; ; offset-- {
+		ymd := todayStart.AddDate(0, 0, offset).Format(qv2DayLayout)
+		if !dayActive(ymd) {
+			break
+		}
+		streak++
+	}
+
+	summary := dto.QuizAnalyticsSummaryDTO{
+		TotalDone:        scopeDone,
+		StreakDays:       streak,
+		WrongBookInScope: scopeWrongBook,
+	}
+	if scopeDone > 0 {
+		summary.OverallAccuracy = qv2Round2(float64(scopeCorrect) * 100.0 / float64(scopeDone))
+	}
+	if activeDays14 > 0 {
+		summary.AvgDaily = qv2Round2(float64(totalDone14) / float64(activeDays14))
+	}
+	if mastery.Unlearned > 0 {
+		daily := planDTO.DailyNew
+		if daily < 1 {
+			daily = 1
+		}
+		summary.EstimatedFinishDays = int(math.Ceil(float64(mastery.Unlearned) / float64(daily)))
+	}
+
+	out := &dto.QuizPlanAnalyticsDTO{
+		Plan:       planDTO,
+		Summary:    summary,
+		Mastery:    mastery,
+		Trend14d:   trend,
+		Forecast7d: forecast,
+		WeakNodes:  weakNodes,
+	}
+	todayYmd := todayStart.Format(qv2DayLayout)
+	if advice, _, ok, err := s.GetPlanAIAdviceCache(ctx, profileID, planID, todayYmd); err == nil && ok {
+		out.CachedAdvice = advice
+		out.AdviceDayYmd = todayYmd
+	}
+	return out, nil
+}
+
+// GetPlanAIAdviceCache loads the cached AI study advice for a profile, plan and calendar day.
+//
+// GetPlanAIAdviceCache 读取某档案某计划在指定日期的 AI 诊断缓存。
+func (s *QuizV2Service) GetPlanAIAdviceCache(ctx context.Context, profileID, planID, dayYmd string) (advice string, model string, ok bool, err error) {
+	db, err := s.user()
+	if err != nil {
+		return "", "", false, err
+	}
+	err = db.QueryRowContext(ctx,
+		`SELECT COALESCE(advice_text, ''), COALESCE(model, '')
+		   FROM quiz_plan_ai_advice
+		  WHERE profile_id = ? AND plan_id = ? AND day_ymd = ?`,
+		profileID, planID, dayYmd).Scan(&advice, &model)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	if strings.TrimSpace(advice) == "" {
+		return "", "", false, nil
+	}
+	return advice, model, true, nil
+}
+
+// SavePlanAIAdviceCache upserts today's AI study diagnosis into quiz-user.sqlite3.
+//
+// SavePlanAIAdviceCache 将生成的 AI 学习诊断建议写入 quiz-user.sqlite3 缓存表。
+func (s *QuizV2Service) SavePlanAIAdviceCache(ctx context.Context, profileID, planID, dayYmd, advice, model string) error {
+	db, err := s.user()
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO quiz_plan_ai_advice (profile_id, plan_id, day_ymd, advice_text, model, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(profile_id, plan_id, day_ymd) DO UPDATE SET
+		   advice_text = excluded.advice_text,
+		   model = excluded.model,
+		   updated_at = excluded.updated_at`,
+		profileID, planID, dayYmd, advice, model, time.Now().Unix())
+	return err
 }

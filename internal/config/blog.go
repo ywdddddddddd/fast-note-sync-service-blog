@@ -165,6 +165,13 @@ type BlogConfig struct {
 	// QuizPassphrases 同时配置多个口令，每个口令对应一个互相隔离的档案。
 	// 删掉其中一条，用该口令签发的 Cookie 会在下一次请求时立即失效。
 	QuizPassphrases []string `yaml:"quiz-passphrases"`
+
+	// AITipQRPath is the static tip QR image served publicly at /blog/ai-tip-qr.jpg for both
+	// the blog Q&A panel and the quiz AI diagnostic card.
+	//
+	// AITipQRPath 是 /blog/ai-tip-qr.jpg 公开提供的赞赏二维码图片路径，供全站博客「问道 AI」
+	// 与刷题 AI 诊断卡片共同展示。
+	AITipQRPath string `yaml:"ai-tip-qr-path" default:"storage/uploads/blog-ai-tip-qr.jpg"`
 }
 
 // DislikeBurst reports whether the dislike burst is enabled, defaulting to on.
@@ -212,6 +219,7 @@ const (
 const (
 	DefaultQuizBankPath   = "storage/database/quiz-bank.sqlite3"
 	DefaultQuizUserDBPath = "storage/database/quiz-user.sqlite3"
+	DefaultAITipQRPath    = "storage/uploads/blog-ai-tip-qr.jpg"
 )
 
 // AllQuizPassphrases merges the single passphrase and the list form into one ordered, trimmed,
@@ -261,4 +269,14 @@ func (b BlogConfig) QuizUserDBFile() string {
 		return p
 	}
 	return DefaultQuizUserDBPath
+}
+
+// AITipQRFile returns the tip QR image path, falling back to the documented default.
+//
+// AITipQRFile 返回赞赏二维码图片路径，未配置时回退到文档中的默认值。
+func (b BlogConfig) AITipQRFile() string {
+	if p := strings.TrimSpace(b.AITipQRPath); p != "" {
+		return p
+	}
+	return DefaultAITipQRPath
 }

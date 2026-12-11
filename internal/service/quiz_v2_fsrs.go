@@ -25,10 +25,11 @@ import (
 //
 // FSRS 评分档位。数字就是浏览器发送的值，不可重新编号。
 const (
-	FSRSRatingAgain = 1 // 重来 / 不会 / 答错
-	FSRSRatingHard  = 2 // 模糊 / 蒙对
-	FSRSRatingGood  = 3 // 良好 / 答对 / 已掌握
-	FSRSRatingEasy  = 4 // 太简单
+	FSRSRatingAgain    = 1 // 重来 / 不会 / 答错
+	FSRSRatingHard     = 2 // 模糊 / 蒙对
+	FSRSRatingGood     = 3 // 良好 / 答对 / 已掌握
+	FSRSRatingEasy     = 4 // 太简单
+	FSRSRatingMastered = 5 // 直接掌握 / 毕业不再推送
 )
 
 // FSRS card states.
@@ -67,6 +68,9 @@ const (
 
 	fsrsMinIntervalDays = 1
 	fsrsMaxIntervalDays = 365
+
+	fsrsMasteredDays      = 3650
+	fsrsMasteredLabelDays = 365 * 5
 
 	fsrsMinStability = 0.1
 )
@@ -143,7 +147,7 @@ func fsrsInitialIntervalDays(rating int) int {
 // FSRSSchedule 返回评分后的卡片。从未复习过的卡片（stability 或 LastReviewAt 为零）走初始值；
 // 之后的每一次评分都走更新规则。
 func FSRSSchedule(prev FSRSCard, rating int, now int64) FSRSCard {
-	if rating < FSRSRatingAgain || rating > FSRSRatingEasy {
+	if rating < FSRSRatingAgain || rating > FSRSRatingMastered {
 		rating = FSRSRatingGood
 	}
 	if now <= 0 {
@@ -152,6 +156,23 @@ func FSRSSchedule(prev FSRSCard, rating int, now int64) FSRSCard {
 
 	next := prev
 	next.LastReviewAt = now
+
+	// Direct mastery / graduation: retire the card for 10 years so it never clogs future reviews.
+	//
+	// 直接掌握 / 毕业：卡片稳定度拉到 10 年，不再进入日常复习队列。
+	if rating == FSRSRatingMastered {
+		d0 := fsrsClamp(prev.Difficulty, 1.0, 10.0)
+		reps := prev.Reps + 1
+		if reps < 1 {
+			reps = 1
+		}
+		next.State = FSRSStateReview
+		next.Reps = reps
+		next.Difficulty = fsrsClamp(d0-1.5, 1.0, 10.0)
+		next.Stability = float64(fsrsMasteredDays)
+		next.DueAt = now + int64(fsrsMasteredDays)*fsrsDaySeconds
+		return next
+	}
 
 	// First learn: no history to build on.
 	//
@@ -259,6 +280,9 @@ func FormatNextInterval(now, dueAt int64) string {
 		return "本轮回炉"
 	}
 	days := int(math.Round(float64(delta) / float64(fsrsDaySeconds)))
+	if days >= fsrsMasteredLabelDays {
+		return "已掌握，不再推送"
+	}
 	if days <= 1 {
 		return "明天复习"
 	}

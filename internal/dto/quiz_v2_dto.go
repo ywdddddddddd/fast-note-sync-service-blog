@@ -156,12 +156,32 @@ type QuizQuestionDTO struct {
 //
 // QuizUserPrefs 是按档案隔离的界面偏好。以 JSON 存储，因此新增偏好无需迁移。
 type QuizUserPrefs struct {
-	AutoNext       bool   `json:"autoNext"`
-	ShuffleOptions bool   `json:"shuffleOptions"`
-	FontSize       string `json:"fontSize"`
-	ReciteDefault  bool   `json:"reciteDefault"`
-	ActivePlanID   string `json:"activePlanId"`
-	ThemeHint      string `json:"themeHint"`
+	AutoNext       bool              `json:"autoNext"`
+	ShuffleOptions bool              `json:"shuffleOptions"`
+	FontSize       string            `json:"fontSize"`
+	ReciteDefault  bool              `json:"reciteDefault"`
+	ActivePlanID   string            `json:"activePlanId"`
+	ThemeHint      string            `json:"themeHint"`
+	RandomConfig   *QuizRandomConfig `json:"randomConfig,omitempty"`
+}
+
+// QuizRandomConfig is the cloud-remembered scope and sampling settings for quick random drills.
+//
+// QuizRandomConfig 是快速随机刷题的范围与抽题配置（可随偏好云端记忆）。
+type QuizRandomConfig struct {
+	Scope        QuizPlanScope `json:"scope"`
+	QModes       []int         `json:"qModes"`
+	Count        int           `json:"count"`        // 默认 20，夹取 5..100
+	PreferUndone bool          `json:"preferUndone"` // 默认 true，优先抽未做题，不够再用已做题补足
+}
+
+// QuizRandomResp is one batch of randomly sampled questions plus the total pool size.
+//
+// QuizRandomResp 是一批随机抽题结果及其范围总题数。
+type QuizRandomResp struct {
+	TotalInScope int               `json:"totalInScope"`
+	Count        int               `json:"count"`
+	Questions    []QuizQuestionDTO `json:"questions"`
 }
 
 // QuizPlanScope is the question selection of a plan. The three lists are a union: picking a
@@ -184,9 +204,10 @@ type QuizPlanDTO struct {
 	Scope           QuizPlanScope `json:"scope"`
 	QModes          []int         `json:"qModes"`
 	TypeStrs        []string      `json:"typeStrs"`
-	DailyNew        int           `json:"dailyNew"`
-	DailyReview     int           `json:"dailyReview"`
-	IsActive        bool          `json:"isActive"`
+	DailyNew                 int           `json:"dailyNew"`
+	DailyReview              int           `json:"dailyReview"`
+	SkipTomorrowOnFirstRight bool          `json:"skipTomorrowOnFirstRight"`
+	IsActive                 bool          `json:"isActive"`
 	TotalInScope    int           `json:"totalInScope"`
 	LearnedCount    int           `json:"learnedCount"`
 	DueCount        int           `json:"dueCount"`
@@ -217,9 +238,10 @@ type QuizPlanUpsertReq struct {
 	Scope       QuizPlanScope `json:"scope"`
 	QModes      []int         `json:"qModes"`
 	TypeStrs    []string      `json:"typeStrs"`
-	DailyNew    int           `json:"dailyNew"`
-	DailyReview int           `json:"dailyReview"`
-	SetActive   bool          `json:"setActive"`
+	DailyNew                 int           `json:"dailyNew"`
+	DailyReview              int           `json:"dailyReview"`
+	SkipTomorrowOnFirstRight *bool         `json:"skipTomorrowOnFirstRight,omitempty"`
+	SetActive                bool          `json:"setActive"`
 }
 
 // QuizPlanQueueResp is today's queue: how many reviews and new questions it holds, and the
@@ -438,4 +460,98 @@ type QuizMigrateResp struct {
 	Received  int `json:"received"`
 	Matched   int `json:"matched"`
 	Unmatched int `json:"unmatched"`
+}
+
+// ── Plan Analytics & AI Advice ─────────────────────────────────────────────────────────────
+
+// QuizAnalyticsMasteryDTO splits a plan's question pool into four mutually exclusive buckets.
+//
+// QuizAnalyticsMasteryDTO 把计划候选池拆分为四档互不重叠的掌握度，四者之和严格等于 Total。
+type QuizAnalyticsMasteryDTO struct {
+	Unlearned int `json:"unlearned"`
+	Learning  int `json:"learning"`
+	Reviewing int `json:"reviewing"`
+	Mastered  int `json:"mastered"`
+	Total     int `json:"total"`
+}
+
+// QuizAnalyticsDayDTO is one calendar day on the 14-day study trend chart.
+//
+// QuizAnalyticsDayDTO 是近 14 天学习趋势图上的一个自然日。
+type QuizAnalyticsDayDTO struct {
+	DayYmd      string  `json:"dayYmd"`
+	Label       string  `json:"label"` // 如 "12/11"
+	NewDone     int     `json:"newDone"`
+	ReviewDone  int     `json:"reviewDone"`
+	CorrectDone int     `json:"correctDone"`
+	WrongDone   int     `json:"wrongDone"`
+	Accuracy    float64 `json:"accuracy"` // 0..100
+}
+
+// QuizAnalyticsForecastDTO is one day of the 7-day FSRS review load forecast.
+//
+// QuizAnalyticsForecastDTO 是未来 7 天 FSRS 复习负荷预测的一天。
+type QuizAnalyticsForecastDTO struct {
+	DayOffset int    `json:"dayOffset"` // 0=今天剩余到期, 1=明天, 2=后天...6
+	Label     string `json:"label"`     // "今日", "明天", "后天", "第4天"...
+	DueCount  int    `json:"dueCount"`
+}
+
+// QuizAnalyticsNodeStatDTO is one weak chapter/subject row ranked by accuracy.
+//
+// QuizAnalyticsNodeStatDTO 是按正确率排序的一个薄弱章节/学科条目。
+type QuizAnalyticsNodeStatDTO struct {
+	NodeID       string  `json:"nodeId"`
+	Title        string  `json:"title"`
+	BankKey      string  `json:"bankKey"`
+	TotalCount   int     `json:"totalCount"`
+	DoneCount    int     `json:"doneCount"`
+	CorrectCount int     `json:"correctCount"`
+	WrongCount   int     `json:"wrongCount"`
+	Accuracy     float64 `json:"accuracy"` // 0..100
+}
+
+// QuizAnalyticsSummaryDTO holds the headline KPIs of a plan analytics dashboard.
+//
+// QuizAnalyticsSummaryDTO 保存计划分析仪表盘的核心汇总指标。
+type QuizAnalyticsSummaryDTO struct {
+	TotalDone           int     `json:"totalDone"`
+	OverallAccuracy     float64 `json:"overallAccuracy"`
+	StreakDays          int     `json:"streakDays"`
+	AvgDaily            float64 `json:"avgDaily"`
+	EstimatedFinishDays int     `json:"estimatedFinishDays"`
+	WrongBookInScope    int     `json:"wrongBookInScope"`
+}
+
+// QuizPlanAnalyticsDTO is the full analytics payload for one study plan.
+//
+// QuizPlanAnalyticsDTO 是一个学习任务的完整数据分析载荷。
+type QuizPlanAnalyticsDTO struct {
+	Plan         QuizPlanDTO                `json:"plan"`
+	Summary      QuizAnalyticsSummaryDTO    `json:"summary"`
+	Mastery      QuizAnalyticsMasteryDTO    `json:"mastery"`
+	Trend14d     []QuizAnalyticsDayDTO      `json:"trend14d"`
+	Forecast7d   []QuizAnalyticsForecastDTO `json:"forecast7d"`
+	WeakNodes    []QuizAnalyticsNodeStatDTO `json:"weakNodes"`
+	CachedAdvice string                     `json:"cachedAdvice,omitempty"`
+	AdviceDayYmd string                     `json:"adviceDayYmd,omitempty"`
+	AIEnabled    bool                       `json:"aiEnabled"`
+}
+
+// QuizPlanAIAdviceReq asks the AI coach to generate or refresh today's study advice.
+//
+// QuizPlanAIAdviceReq 请求 AI 诊断生成或刷新今日学习建议。
+type QuizPlanAIAdviceReq struct {
+	Refresh bool `json:"refresh"`
+}
+
+// QuizPlanAIAdviceResp carries the generated or cached AI study diagnosis.
+//
+// QuizPlanAIAdviceResp 承载生成或缓存的 AI 学习诊断建议。
+type QuizPlanAIAdviceResp struct {
+	Advice    string `json:"advice"`
+	DayYmd    string `json:"dayYmd"`
+	Cached    bool   `json:"cached"`
+	Model     string `json:"model,omitempty"`
+	ElapsedMs int64  `json:"elapsedMs,omitempty"`
 }

@@ -1233,12 +1233,13 @@ func askExpandHeaderValue(v string) string {
 	return strings.ReplaceAll(v, "${uuid}", uuid.NewString())
 }
 
-func (s *shareService) askCallRoute(ctx context.Context, r AskRoute, msgs []upstreamMessage,
-	onDelta func(string) bool, onReasoning func(string) bool) (started bool, err error) {
-
-	if r.Timeout <= 0 {
-		r.Timeout = 300 * time.Second
-	}
+// askBuildChatPayload constructs the OpenAI-compatible /chat/completions request body for one
+// route, merging r.ExtraBody last so explicit provider-specific keys (such as
+// reasoning_effort: "medium") pass through verbatim and win over built-in defaults.
+//
+// askBuildChatPayload 为一条线路构造 OpenAI 兼容的 /chat/completions 请求体，最后合并
+// r.ExtraBody，确保厂商专属字段（如 reasoning_effort: "medium"）原样透传并优先于内置默认值。
+func askBuildChatPayload(r AskRoute, msgs []upstreamMessage, stream bool) map[string]any {
 	maxTokens := r.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = 3000
@@ -1247,7 +1248,7 @@ func (s *shareService) askCallRoute(ctx context.Context, r AskRoute, msgs []upst
 	payload := map[string]any{
 		"model":       r.Model,
 		"messages":    msgs,
-		"stream":      true,
+		"stream":      stream,
 		"max_tokens":  maxTokens,
 		"temperature": 0.1,
 	}
@@ -1312,7 +1313,65 @@ func (s *shareService) askCallRoute(ctx context.Context, r AskRoute, msgs []upst
 	for k, v := range r.ExtraBody {
 		payload[k] = v
 	}
+	return payload
+}
 
+// askReadSSE parses an OpenAI-compatible SSE body, forwarding content and reasoning deltas.
+//
+// askReadSSE 解析 OpenAI 兼容 SSE 流，按片段回调正文与推理内容。
+func askReadSSE(body io.Reader, routeName string,
+	onDelta func(string) bool, onReasoning func(string) bool) (started bool, err error) {
+
+	reader := bufio.NewReaderSize(body, 64*1024)
+	for {
+		line, readErr := reader.ReadString('\n')
+		if len(line) > 0 {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "data:") {
+				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+				if payload != "" && payload != "[DONE]" {
+					var chunk upstreamChunk
+					if json.Unmarshal([]byte(payload), &chunk) == nil {
+						if chunk.Error != nil && chunk.Error.Message != "" {
+							if !started {
+								return false, fmt.Errorf("upstream %s: %s", routeName, chunk.Error.Message)
+							}
+							return true, fmt.Errorf("upstream %s: %s", routeName, chunk.Error.Message)
+						}
+						for _, ch := range chunk.Choices {
+							if ch.Delta.ReasoningContent != "" && onReasoning != nil {
+								if !onReasoning(ch.Delta.ReasoningContent) {
+									return started, nil
+								}
+							}
+							if ch.Delta.Content == "" {
+								continue
+							}
+							started = true
+							if !onDelta(ch.Delta.Content) {
+								return true, nil
+							}
+						}
+					}
+				}
+			}
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				return started, nil
+			}
+			return started, readErr
+		}
+	}
+}
+
+func (s *shareService) askCallRoute(ctx context.Context, r AskRoute, msgs []upstreamMessage,
+	onDelta func(string) bool, onReasoning func(string) bool) (started bool, err error) {
+
+	if r.Timeout <= 0 {
+		r.Timeout = 300 * time.Second
+	}
+	payload := askBuildChatPayload(r, msgs, true)
 	body, _ := json.Marshal(payload)
 	url := strings.TrimRight(r.BaseURL, "/") + "/chat/completions"
 
@@ -1344,47 +1403,188 @@ func (s *shareService) askCallRoute(ctx context.Context, r AskRoute, msgs []upst
 			strings.TrimSpace(string(raw)))
 	}
 
-	reader := bufio.NewReaderSize(resp.Body, 64*1024)
-	for {
-		line, readErr := reader.ReadString('\n')
-		if len(line) > 0 {
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "data:") {
-				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
-				if payload != "" && payload != "[DONE]" {
-					var chunk upstreamChunk
-					if json.Unmarshal([]byte(payload), &chunk) == nil {
-						if chunk.Error != nil && chunk.Error.Message != "" {
-							if !started {
-								return false, fmt.Errorf("upstream %s: %s", r.Name, chunk.Error.Message)
-							}
-							return true, fmt.Errorf("upstream %s: %s", r.Name, chunk.Error.Message)
-						}
-						for _, ch := range chunk.Choices {
-							if ch.Delta.ReasoningContent != "" && onReasoning != nil {
-								if !onReasoning(ch.Delta.ReasoningContent) {
-									return started, nil
-								}
-							}
-							if ch.Delta.Content == "" {
-								continue
-							}
-							started = true
-							if !onDelta(ch.Delta.Content) {
-								return true, nil
-							}
-						}
-					}
+	return askReadSSE(resp.Body, r.Name, onDelta, onReasoning)
+}
+
+// askDirectCallRoute executes one OpenAI-compatible completion request using the shared payload
+// builder and accepts either SSE streaming or non-streaming JSON responses.
+//
+// askDirectCallRoute 复用共用请求构造逻辑执行单次 OpenAI 兼容补全调用，同时兼容 SSE 流式与
+// 非流式 JSON 响应。
+func askDirectCallRoute(ctx context.Context, r AskRoute, msgs []upstreamMessage) (string, error) {
+	if r.Timeout <= 0 {
+		r.Timeout = 300 * time.Second
+	}
+	payload := askBuildChatPayload(r, msgs, true)
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	url := strings.TrimRight(r.BaseURL, "/") + "/chat/completions"
+
+	callCtx, cancel := context.WithTimeout(ctx, r.Timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if wantStream, ok := payload["stream"].(bool); ok && !wantStream {
+		req.Header.Set("Accept", "application/json")
+	} else {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+	req.Header.Set("Authorization", "Bearer "+r.APIKey)
+	for name, value := range r.Headers {
+		req.Header.Set(name, askExpandHeaderValue(value))
+	}
+
+	resp, err := askHTTPClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	routeLabel := r.Name
+	if routeLabel == "" {
+		routeLabel = r.Model
+	}
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return "", fmt.Errorf("upstream %s HTTP %d: %s", routeLabel, resp.StatusCode,
+			strings.TrimSpace(string(raw)))
+	}
+
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/event-stream") {
+		var sb strings.Builder
+		_, err := askReadSSE(resp.Body, routeLabel, func(s string) bool {
+			sb.WriteString(s)
+			return true
+		}, nil)
+		if err != nil {
+			return "", err
+		}
+		text := strings.TrimSpace(sb.String())
+		if text == "" {
+			return "", fmt.Errorf("upstream %s returned empty content", routeLabel)
+		}
+		return text, nil
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return "", err
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var parsed struct {
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+				Text string `json:"text"`
+			} `json:"choices"`
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(trimmed, &parsed); err != nil {
+			return "", fmt.Errorf("upstream %s decode json: %w", routeLabel, err)
+		}
+		if parsed.Error != nil && parsed.Error.Message != "" {
+			return "", fmt.Errorf("upstream %s: %s", routeLabel, parsed.Error.Message)
+		}
+		for _, ch := range parsed.Choices {
+			if txt := strings.TrimSpace(ch.Message.Content); txt != "" {
+				return txt, nil
+			}
+			if txt := strings.TrimSpace(ch.Text); txt != "" {
+				return txt, nil
+			}
+		}
+		return "", fmt.Errorf("upstream %s returned empty content", routeLabel)
+	}
+
+	// Fallback: some upstreams stream SSE frames without an explicit text/event-stream header.
+	// 兜底：部分上游未声明 text/event-stream 响应头却输出 SSE 帧。
+	var sb strings.Builder
+	if _, err := askReadSSE(bytes.NewReader(raw), routeLabel, func(s string) bool {
+		sb.WriteString(s)
+		return true
+	}, nil); err != nil {
+		return "", err
+	}
+	text := strings.TrimSpace(sb.String())
+	if text == "" {
+		return "", fmt.Errorf("upstream %s returned empty content", routeLabel)
+	}
+	return text, nil
+}
+
+// AskDirectCompletion sends a single non-RAG system+user prompt through the configured OpenAI-
+// compatible routes with automatic retries, ExtraBody forwarding and route failover.
+//
+// AskDirectCompletion 直接把一对 system+user 提示词送入已配置的 OpenAI 兼容线路，复用重试、
+// ExtraBody 透传、自定义头替换与多线路故障转移，供刷题 AI 诊断等场景使用。
+func AskDirectCompletion(ctx context.Context, routes []AskRoute, systemPrompt, userPrompt string, maxTokens int) (text string, model string, err error) {
+	if len(routes) == 0 {
+		return "", "", fmt.Errorf("no AI routes configured")
+	}
+	msgs := make([]upstreamMessage, 0, 2)
+	if s := strings.TrimSpace(systemPrompt); s != "" {
+		msgs = append(msgs, upstreamMessage{Role: "system", Content: s})
+	}
+	msgs = append(msgs, upstreamMessage{Role: "user", Content: strings.TrimSpace(userPrompt)})
+
+	var lastErr error
+	for _, route := range routes {
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		if strings.TrimSpace(route.BaseURL) == "" || strings.TrimSpace(route.Model) == "" {
+			continue
+		}
+		r := route
+		if maxTokens > 0 {
+			r.MaxTokens = maxTokens
+		}
+		attempts := 1 + r.Retries
+		if attempts < 1 {
+			attempts = 1
+		}
+		for attempt := 0; attempt < attempts; attempt++ {
+			if attempt > 0 {
+				timer := time.NewTimer(500 * time.Millisecond)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return "", "", ctx.Err()
 				}
 			}
-		}
-		if readErr != nil {
-			if readErr == io.EOF {
-				return started, nil
+			out, callErr := askDirectCallRoute(ctx, r, msgs)
+			if callErr == nil {
+				usedModel := strings.TrimSpace(r.Model)
+				if usedModel == "" {
+					usedModel = r.Name
+				}
+				return out, usedModel, nil
 			}
-			return started, readErr
+			lastErr = callErr
+			if ctx.Err() != nil {
+				return "", "", ctx.Err()
+			}
+			if strings.Contains(callErr.Error(), "HTTP 429") {
+				break
+			}
 		}
 	}
+	if lastErr != nil {
+		return "", "", lastErr
+	}
+	return "", "", fmt.Errorf("no usable AI routes configured")
 }
 
 // askHTTPClient is shared so keep-alive connections are reused across questions.

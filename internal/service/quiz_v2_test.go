@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1634,5 +1637,521 @@ func TestQuizV2ScopeIDReducesTreeNodeIDs(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("qv2ScopeIDs = %v, want %v", got, want)
 		}
+	}
+}
+
+// ── Wave 1 Backend Enhancements ──────────────────────────────────────────────────────────
+
+func TestQuizV2ConfigAITipQR(t *testing.T) {
+	var cfg config.BlogConfig
+	if got := cfg.AITipQRFile(); got != config.DefaultAITipQRPath {
+		t.Fatalf("default AITipQRFile = %q, want %q", got, config.DefaultAITipQRPath)
+	}
+	cfg.AITipQRPath = "   "
+	if got := cfg.AITipQRFile(); got != config.DefaultAITipQRPath {
+		t.Fatalf("blank AITipQRFile = %q, want default", got)
+	}
+	cfg.AITipQRPath = " storage/uploads/custom-tip.png "
+	if got := cfg.AITipQRFile(); got != "storage/uploads/custom-tip.png" {
+		t.Fatalf("custom AITipQRFile = %q, want trimmed path", got)
+	}
+}
+
+func TestFSRSMasteredAndFormat(t *testing.T) {
+	now := int64(1_700_000_000)
+
+	// Fresh card graduated directly with FSRSRatingMastered (5).
+	fresh := FSRSSchedule(FSRSCard{}, FSRSRatingMastered, now)
+	if fresh.State != FSRSStateReview {
+		t.Fatalf("fresh mastered state = %d, want %d", fresh.State, FSRSStateReview)
+	}
+	if fresh.Reps != 1 {
+		t.Fatalf("fresh mastered reps = %d, want 1", fresh.Reps)
+	}
+	if fresh.Stability != 3650 {
+		t.Fatalf("fresh mastered stability = %v, want 3650", fresh.Stability)
+	}
+	if fresh.DueAt != now+3650*86400 {
+		t.Fatalf("fresh mastered dueAt = %d, want %d", fresh.DueAt, now+3650*86400)
+	}
+	if fresh.LastReviewAt != now {
+		t.Fatalf("fresh mastered lastReviewAt = %d, want %d", fresh.LastReviewAt, now)
+	}
+	if fresh.Difficulty < 1.0 || fresh.Difficulty > 10.0 {
+		t.Fatalf("fresh mastered difficulty out of range: %v", fresh.Difficulty)
+	}
+	if got := FormatNextInterval(now, fresh.DueAt); got != "已掌握，不再推送" {
+		t.Fatalf("mastered label = %q, want 已掌握，不再推送", got)
+	}
+
+	// Existing card drops difficulty by 1.5 (clamped to [1,10]) and bumps reps.
+	prev := FSRSCard{State: FSRSStateLearning, Stability: 2.0, Difficulty: 6.0, Reps: 3, LastReviewAt: now - 86400}
+	grad := FSRSSchedule(prev, FSRSRatingMastered, now)
+	if grad.Reps != 4 || grad.Difficulty != 4.5 || grad.Stability != 3650 || grad.State != FSRSStateReview {
+		t.Fatalf("graduated card = %+v", grad)
+	}
+
+	// Threshold boundary for FormatNextInterval: >= 5 years => "已掌握，不再推送", < 5 years => years.
+	if got := FormatNextInterval(now, now+365*5*86400); got != "已掌握，不再推送" {
+		t.Fatalf("5y label = %q, want 已掌握，不再推送", got)
+	}
+	if got := FormatNextInterval(now, now+365*4*86400); got != "4 年后复习" {
+		t.Fatalf("4y label = %q, want 4 年后复习", got)
+	}
+}
+
+func TestQuizV2SkipTomorrowOnFirstRightAndMigration(t *testing.T) {
+	dir := t.TempDir()
+	bankPath := filepath.Join(dir, "quiz-bank.sqlite3")
+	userPath := filepath.Join(dir, "quiz-user.sqlite3")
+	qv2BuildTestBank(t, bankPath)
+
+	// Simulate an existing production database built before skip_tomorrow existed.
+	legacyDB, err := sql.Open(gosqlite.DriverName, qv2DSN(userPath, "journal_mode(WAL)", "busy_timeout(5000)"))
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	_, err = legacyDB.Exec(`CREATE TABLE quiz_plans (
+		plan_id        TEXT PRIMARY KEY,
+		profile_id     TEXT NOT NULL,
+		name           TEXT NOT NULL DEFAULT '',
+		scope_json     TEXT NOT NULL DEFAULT '{}',
+		q_modes_json   TEXT NOT NULL DEFAULT '[]',
+		type_strs_json TEXT NOT NULL DEFAULT '[]',
+		daily_new      INTEGER NOT NULL DEFAULT 0,
+		daily_review   INTEGER NOT NULL DEFAULT 0,
+		is_active      INTEGER NOT NULL DEFAULT 0,
+		created_at     INTEGER NOT NULL DEFAULT 0,
+		updated_at     INTEGER NOT NULL DEFAULT 0
+	)`)
+	if err != nil {
+		t.Fatalf("create legacy table: %v", err)
+	}
+	_, err = legacyDB.Exec(`INSERT INTO quiz_plans
+		(plan_id, profile_id, name, scope_json, daily_new, daily_review, is_active, created_at, updated_at)
+		VALUES ('legacy-plan', 'p1', '老计划', '{"banks":["oral"]}', 10, 20, 1, 100, 100)`)
+	if err != nil {
+		t.Fatalf("insert legacy plan: %v", err)
+	}
+	_ = legacyDB.Close()
+
+	cfg := &config.BlogConfig{QuizBankPath: bankPath, QuizUserDBPath: userPath}
+	svc := NewQuizV2Service(cfg, "secret", zap.NewNop())
+	t.Cleanup(func() { _ = svc.Close() })
+	ctx := context.Background()
+
+	// Migrated legacy plan must default SkipTomorrowOnFirstRight to true.
+	plans, err := svc.ListPlans(ctx, "p1")
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("list migrated plans = %d, err = %v", len(plans), err)
+	}
+	if !plans[0].SkipTomorrowOnFirstRight {
+		t.Fatal("legacy plan must default SkipTomorrowOnFirstRight=true after migration")
+	}
+
+	// First-learn objective right answer on skip_tomorrow=true plan => promoted to Easy (4 days).
+	ans1, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{
+		QID: "q1", Choice: "A", PlanID: "legacy-plan",
+	})
+	if err != nil {
+		t.Fatalf("submit q1 right: %v", err)
+	}
+	if ans1.SRS == nil || ans1.SRS.NextLabel != "4 天后复习" || ans1.SRS.Stability != 4.0 {
+		t.Fatalf("first-right with skip_tomorrow=true should promote to Easy (4d), got %+v", ans1.SRS)
+	}
+
+	// First-learn objective wrong answer stays Again (10 min); subsequent right answer has existing card => NOT promoted!
+	ans2Wrong, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{
+		QID: "q2", Choice: "A", PlanID: "legacy-plan",
+	})
+	if err != nil {
+		t.Fatalf("submit q2 wrong: %v", err)
+	}
+	if ans2Wrong.SRS == nil || ans2Wrong.SRS.NextLabel != "本轮回炉" {
+		t.Fatalf("first-wrong should requeue in 10m, got %+v", ans2Wrong.SRS)
+	}
+	ans2Right, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{
+		QID: "q2", Choice: "AB", PlanID: "legacy-plan",
+	})
+	if err != nil {
+		t.Fatalf("submit q2 right on 2nd try: %v", err)
+	}
+	if ans2Right.SRS == nil || ans2Right.SRS.NextLabel != "明天复习" {
+		t.Fatalf("retry right after wrong should NOT skip tomorrow, got %+v", ans2Right.SRS)
+	}
+
+	// First-learn subjective Good with active plan (no PlanID passed) => promoted to 4 days!
+	ans4, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{
+		QID: "q4", Rating: FSRSRatingGood,
+	})
+	if err != nil {
+		t.Fatalf("submit subjective q4 good: %v", err)
+	}
+	if ans4.SRS == nil || ans4.SRS.NextLabel != "4 天后复习" {
+		t.Fatalf("subjective first-good under active skip_tomorrow plan should be 4d, got %+v", ans4.SRS)
+	}
+
+	// Update plan explicitly disabling SkipTomorrowOnFirstRight, then update again with nil (must preserve false).
+	disabled, err := svc.UpsertPlan(ctx, "p1", dto.QuizPlanUpsertReq{
+		PlanID:                   "legacy-plan",
+		Name:                     "老计划-关减负",
+		Scope:                    dto.QuizPlanScope{Banks: []string{"oral"}},
+		DailyNew:                 10,
+		DailyReview:              20,
+		SkipTomorrowOnFirstRight: qv2BoolPtr(false),
+	})
+	if err != nil || disabled.SkipTomorrowOnFirstRight {
+		t.Fatalf("disabled plan = %+v, err = %v", disabled, err)
+	}
+	preserved, err := svc.UpsertPlan(ctx, "p1", dto.QuizPlanUpsertReq{
+		PlanID:      "legacy-plan",
+		Name:        "老计划-保留原值",
+		Scope:       dto.QuizPlanScope{Banks: []string{"oral"}},
+		DailyNew:    12,
+		DailyReview: 20,
+	})
+	if err != nil || preserved.SkipTomorrowOnFirstRight {
+		t.Fatalf("nil SkipTomorrowOnFirstRight on update must preserve false, got %+v, err=%v", preserved, err)
+	}
+
+	// First-learn objective right when skip_tomorrow=false => stays Good (明天复习).
+	ans3, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{
+		QID: "q3", Choice: "B", PlanID: "legacy-plan",
+	})
+	if err != nil {
+		t.Fatalf("submit q3 right: %v", err)
+	}
+	if ans3.SRS == nil || ans3.SRS.NextLabel != "明天复习" || ans3.SRS.Stability != 1.0 {
+		t.Fatalf("first-right with skip_tomorrow=false should be tomorrow, got %+v", ans3.SRS)
+	}
+
+	// AdjustSRS rating=5 (Mastered) on both an existing wrong card and a brand-new card.
+	if _, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q5", Choice: "A"}); err != nil {
+		t.Fatalf("wrong q5: %v", err)
+	}
+	adj5, err := svc.AdjustSRS(ctx, "p1", dto.QuizSRSAdjustReq{QID: "q5", Rating: FSRSRatingMastered})
+	if err != nil {
+		t.Fatalf("adjust q5 mastered: %v", err)
+	}
+	if adj5.NextLabel != "已掌握，不再推送" || adj5.Stability != 3650 {
+		t.Fatalf("adj5 = %+v", adj5)
+	}
+	st5, err := svc.qv2LoadState(ctx, "p1", "q5")
+	if err != nil || st5 == nil || st5.Status != QuizStatusMastered || st5.IsWrongBook {
+		t.Fatalf("q5 state after rating=5 = %+v, err=%v", st5, err)
+	}
+
+	// AdjustSRS rating=5 on q7 (never answered before) must also write status=1, is_wrong_book=0.
+	adj7, err := svc.AdjustSRS(ctx, "p1", dto.QuizSRSAdjustReq{QID: "q7", Rating: FSRSRatingMastered})
+	if err != nil || adj7.NextLabel != "已掌握，不再推送" {
+		t.Fatalf("adj7 = %+v, err=%v", adj7, err)
+	}
+	st7, err := svc.qv2LoadState(ctx, "p1", "q7")
+	if err != nil || st7 == nil || st7.Status != QuizStatusMastered || st7.IsWrongBook {
+		t.Fatalf("q7 state after rating=5 = %+v, err=%v", st7, err)
+	}
+	if _, err := svc.AdjustSRS(ctx, "p1", dto.QuizSRSAdjustReq{QID: "q7", Rating: 6}); err == nil {
+		t.Fatal("rating 6 must be rejected")
+	}
+}
+
+func TestQuizV2RandomQuestionsAndPrefs(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	// Cloud prefs round-trip with RandomConfig.
+	wantCfg := &dto.QuizRandomConfig{
+		Scope:        dto.QuizPlanScope{Banks: []string{"oral"}, Subjects: []string{"S1"}},
+		QModes:       []int{QuizQModeSingle, QuizQModeMulti},
+		Count:        25,
+		PreferUndone: true,
+	}
+	if err := svc.SavePrefs(ctx, "p1", dto.QuizUserPrefs{
+		AutoNext:     true,
+		FontSize:     "md",
+		RandomConfig: wantCfg,
+	}); err != nil {
+		t.Fatalf("save prefs with randomConfig: %v", err)
+	}
+	loadedPrefs, err := svc.qv2LoadPrefs(ctx, "p1")
+	if err != nil || loadedPrefs.RandomConfig == nil {
+		t.Fatalf("load prefs randomConfig = %+v, err=%v", loadedPrefs.RandomConfig, err)
+	}
+	if loadedPrefs.RandomConfig.Count != 25 || !loadedPrefs.RandomConfig.PreferUndone || len(loadedPrefs.RandomConfig.QModes) != 2 {
+		t.Fatalf("randomConfig mismatch = %+v", loadedPrefs.RandomConfig)
+	}
+
+	// Mark 3 questions done (q1, q2, q3); 4 remain undone (q4, q5, q6, q7).
+	for _, qid := range []string{"q1", "q2", "q3"} {
+		if _, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: qid, Choice: "A"}); err != nil {
+			t.Fatalf("answer %s: %v", qid, err)
+		}
+	}
+	// Request count=2 (clamped to 5) with PreferUndone=true => all 4 undone MUST be present + 1 done!
+	resp, err := svc.RandomQuestions(ctx, "p1", dto.QuizRandomConfig{
+		Scope:        dto.QuizPlanScope{Banks: []string{"oral"}},
+		Count:        2,
+		PreferUndone: true,
+	})
+	if err != nil {
+		t.Fatalf("random questions: %v", err)
+	}
+	if resp.TotalInScope != 7 || resp.Count != 5 || len(resp.Questions) != 5 {
+		t.Fatalf("random resp = total %d count %d len %d, want 7/5/5", resp.TotalInScope, resp.Count, len(resp.Questions))
+	}
+	pos := map[string]int{}
+	for i, q := range resp.Questions {
+		pos[q.QID] = i
+	}
+	for _, undoneQ := range []string{"q4", "q5", "q6", "q7"} {
+		if _, ok := pos[undoneQ]; !ok {
+			t.Fatalf("PreferUndone=true missed undone question %s; got %v", undoneQ, pos)
+		}
+	}
+	// q5 and q6 belong to group g-a34 => must be adjacent and q5 before q6.
+	if pos["q6"]-pos["q5"] != 1 {
+		t.Fatalf("group g-a34 members not adjacent in order: q5=%d, q6=%d", pos["q5"], pos["q6"])
+	}
+
+	// Mode filter + scope check: only subjective in S1 => TotalInScope=1, Count=1.
+	subjResp, err := svc.RandomQuestions(ctx, "p1", dto.QuizRandomConfig{
+		Scope:        dto.QuizPlanScope{Subjects: []string{"S1"}},
+		QModes:       []int{QuizQModeSubjective},
+		Count:        20,
+		PreferUndone: false,
+	})
+	if err != nil {
+		t.Fatalf("random subjective: %v", err)
+	}
+	if subjResp.TotalInScope != 1 || subjResp.Count != 1 || subjResp.Questions[0].QID != "q4" {
+		t.Fatalf("random subjective = %+v", subjResp)
+	}
+}
+
+func TestQuizV2PlanAnalytics(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	plan, err := svc.UpsertPlan(ctx, "p1", dto.QuizPlanUpsertReq{
+		Name:        "口腔全科冲刺",
+		Scope:       dto.QuizPlanScope{Banks: []string{"oral"}},
+		DailyNew:    2,
+		DailyReview: 10,
+		SetActive:   true,
+	})
+	if err != nil {
+		t.Fatalf("upsert plan: %v", err)
+	}
+
+	nowTime := time.Now()
+	now := nowTime.Unix()
+	todayStart := time.Date(nowTime.Year(), nowTime.Month(), nowTime.Day(), 0, 0, 0, 0, nowTime.Location())
+
+	db, err := svc.user()
+	if err != nil {
+		t.Fatalf("user db: %v", err)
+	}
+
+	// Seed states and SRS cards covering every single mastery bucket and forecast window:
+	// q1 (C1): mastered via stability=3650 (excluded from forecast7d!)
+	// q2 (C1): reviewing (state=2, stability=6), due tomorrow (offset=1)
+	// q3 (C2): learning (state=1, stability=1), due today/overdue (offset=0)
+	// q4 (C2): mastered via no-SRS-card rule (status=1, streak_correct=2)
+	// q5 (C3): mastered via stability=25, due in 4 days (offset=4)
+	// q6 (C3): learning wrong (state=3, stability=0.2, status=3, is_wrong_book=1), due in 10 min (offset=0)
+	// q7 (C3): unlearned (no state, no card)
+	seedState := func(qid string, status, attempts, wrong, streak, isWrong int) {
+		t.Helper()
+		_, err := db.Exec(`INSERT INTO quiz_user_state
+			(profile_id, qid, status, last_choice, last_correct, attempt_count, wrong_count, streak_correct, is_wrong_book, is_favorite, note_text, updated_at)
+			VALUES ('p1', ?, ?, '', ?, ?, ?, ?, ?, 0, '', ?)`,
+			qid, status, qv2BoolToInt(status == QuizStatusMastered), attempts, wrong, streak, isWrong, now)
+		if err != nil {
+			t.Fatalf("seed state %s: %v", qid, err)
+		}
+	}
+	seedCard := func(qid string, state int, stability float64, dueAt, lastRev int64) {
+		t.Helper()
+		_, err := db.Exec(`INSERT INTO quiz_srs_cards
+			(profile_id, qid, state, stability, difficulty, reps, lapses, due_at, last_review_at)
+			VALUES ('p1', ?, ?, ?, 5.0, 2, 0, ?, ?)`,
+			qid, state, stability, dueAt, lastRev)
+		if err != nil {
+			t.Fatalf("seed card %s: %v", qid, err)
+		}
+	}
+
+	seedState("q1", QuizStatusMastered, 1, 0, 1, 0)
+	seedCard("q1", FSRSStateReview, 3650, now+3650*86400, now)
+
+	seedState("q2", QuizStatusMastered, 2, 0, 2, 0)
+	seedCard("q2", FSRSStateReview, 6, todayStart.AddDate(0, 0, 1).Unix()+3600, now-86400)
+
+	seedState("q3", QuizStatusMastered, 1, 0, 1, 0)
+	seedCard("q3", FSRSStateLearning, 1, todayStart.Unix()-120, now-86400)
+
+	seedState("q4", QuizStatusMastered, 2, 0, 2, 0)
+
+	seedState("q5", QuizStatusMastered, 3, 0, 3, 0)
+	seedCard("q5", FSRSStateReview, 25, todayStart.AddDate(0, 0, 4).Unix()+3600, now-86400)
+
+	seedState("q6", QuizStatusWrong, 1, 1, 0, 1)
+	seedCard("q6", FSRSStateRelearning, 0.2, todayStart.Unix()+600, now)
+
+	// Seed daily logs: today, yesterday, 2 days ago (streak = 3), plus 5 days ago (4 active days in 14d).
+	seedLog := func(offsetDays, newDone, revDone, okDone, badDone int) {
+		t.Helper()
+		ymd := todayStart.AddDate(0, 0, offsetDays).Format(qv2DayLayout)
+		_, err := db.Exec(`INSERT INTO quiz_plan_daily_logs
+			(profile_id, plan_id, day_ymd, new_done, review_done, correct_done, wrong_done)
+			VALUES ('p1', ?, ?, ?, ?, ?, ?)`, plan.PlanID, ymd, newDone, revDone, okDone, badDone)
+		if err != nil {
+			t.Fatalf("seed log %d: %v", offsetDays, err)
+		}
+	}
+	seedLog(0, 2, 2, 3, 1)  // total 4, acc 75%
+	seedLog(-1, 3, 1, 4, 0) // total 4, acc 100%
+	seedLog(-2, 1, 1, 1, 1) // total 2, acc 50%
+	seedLog(-5, 2, 0, 2, 0) // total 2, acc 100%
+
+	// Seed today's AI advice cache.
+	todayYmd := todayStart.Format(qv2DayLayout)
+	if err := svc.SavePlanAIAdviceCache(ctx, "p1", plan.PlanID, todayYmd, "1. 重点复习病例串题", "deepseek-chat"); err != nil {
+		t.Fatalf("save advice cache: %v", err)
+	}
+
+	got, err := svc.GetPlanAnalytics(ctx, "p1", plan.PlanID)
+	if err != nil {
+		t.Fatalf("GetPlanAnalytics: %v", err)
+	}
+
+	// Mastery exact 4-bucket invariant.
+	m := got.Mastery
+	if m.Total != 7 || m.Unlearned != 1 || m.Learning != 2 || m.Reviewing != 1 || m.Mastered != 3 {
+		t.Fatalf("Mastery = %+v, want total=7 unlearned=1 learning=2 reviewing=1 mastered=3", m)
+	}
+	if m.Unlearned+m.Learning+m.Reviewing+m.Mastered != m.Total {
+		t.Fatalf("Mastery buckets do not sum to Total: %+v", m)
+	}
+
+	// Forecast 7d: offset 0 = 2 (q3+q6), offset 1 = 1 (q2), offset 4 = 1 (q5); q1 (stability 3650) excluded.
+	if len(got.Forecast7d) != 7 {
+		t.Fatalf("Forecast7d len = %d, want 7", len(got.Forecast7d))
+	}
+	if got.Forecast7d[0].Label != "今日" || got.Forecast7d[0].DueCount != 2 {
+		t.Fatalf("Forecast7d[0] = %+v, want 今日/2", got.Forecast7d[0])
+	}
+	if got.Forecast7d[1].Label != "明天" || got.Forecast7d[1].DueCount != 1 {
+		t.Fatalf("Forecast7d[1] = %+v, want 明天/1", got.Forecast7d[1])
+	}
+	if got.Forecast7d[2].Label != "后天" || got.Forecast7d[3].Label != "第4天" {
+		t.Fatalf("Forecast7d labels = %q, %q", got.Forecast7d[2].Label, got.Forecast7d[3].Label)
+	}
+	if got.Forecast7d[4].DueCount != 1 {
+		t.Fatalf("Forecast7d[4] = %+v, want dueCount=1", got.Forecast7d[4])
+	}
+
+	// Trend 14d: continuous 14 days ending today.
+	if len(got.Trend14d) != 14 {
+		t.Fatalf("Trend14d len = %d, want 14", len(got.Trend14d))
+	}
+	lastDay := got.Trend14d[13]
+	if lastDay.DayYmd != todayYmd || lastDay.NewDone != 2 || lastDay.ReviewDone != 2 || lastDay.Accuracy != 75 {
+		t.Fatalf("Trend14d[13] = %+v", lastDay)
+	}
+
+	// Summary KPIs.
+	if got.Summary.TotalDone != 6 || got.Summary.WrongBookInScope != 1 || got.Summary.StreakDays != 3 {
+		t.Fatalf("Summary = %+v, want totalDone=6 wrongBook=1 streak=3", got.Summary)
+	}
+	if got.Summary.AvgDaily != 3 { // (4+4+2+2)/4 = 3.0
+		t.Fatalf("AvgDaily = %v, want 3", got.Summary.AvgDaily)
+	}
+	if got.Summary.EstimatedFinishDays != 1 { // ceil(1 / 2) = 1
+		t.Fatalf("EstimatedFinishDays = %d, want 1", got.Summary.EstimatedFinishDays)
+	}
+	if got.Summary.OverallAccuracy != qv2Round2(500.0/6.0) {
+		t.Fatalf("OverallAccuracy = %v, want %.2f", got.Summary.OverallAccuracy, qv2Round2(500.0/6.0))
+	}
+
+	// WeakNodes sorted by accuracy ASC, wrongCount DESC => C3 (50%, wrong 1) must be first.
+	if len(got.WeakNodes) != 3 {
+		t.Fatalf("WeakNodes len = %d, want 3: %+v", len(got.WeakNodes), got.WeakNodes)
+	}
+	if got.WeakNodes[0].NodeID != "C3" || got.WeakNodes[0].Accuracy != 50 || got.WeakNodes[0].WrongCount != 1 {
+		t.Fatalf("WeakNodes[0] = %+v, want C3 acc=50 wrong=1", got.WeakNodes[0])
+	}
+
+	// Cached AI advice populated.
+	if got.CachedAdvice != "1. 重点复习病例串题" || got.AdviceDayYmd != todayYmd {
+		t.Fatalf("cached advice = (%q, %q)", got.CachedAdvice, got.AdviceDayYmd)
+	}
+}
+
+func TestAskDirectCompletionExtraBodyAndFailover(t *testing.T) {
+	// Route 1 fails with HTTP 429 (should immediately failover to route 2).
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+	}))
+	defer failSrv.Close()
+
+	var capturedBody map[string]any
+	var capturedSession string
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedSession = r.Header.Get("x-opencode-session")
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &capturedBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"1. 建议先复盘牙周章节\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer okSrv.Close()
+
+	routes := []AskRoute{
+		{Name: "primary", BaseURL: failSrv.URL, APIKey: "k1", Model: "m1", Retries: 1},
+		{
+			Name:    "deepseek-official",
+			BaseURL: okSrv.URL,
+			APIKey:  "k2",
+			Model:   "deepseek-chat",
+			Headers: map[string]string{"x-opencode-session": "${uuid}"},
+			ExtraBody: map[string]any{
+				"reasoning_effort": "medium",
+			},
+		},
+	}
+
+	text, model, err := AskDirectCompletion(context.Background(), routes, "系统指令", "用户摘要", 1024)
+	if err != nil {
+		t.Fatalf("AskDirectCompletion: %v", err)
+	}
+	if text != "1. 建议先复盘牙周章节" || model != "deepseek-chat" {
+		t.Fatalf("got (%q, %q)", text, model)
+	}
+	if capturedBody["reasoning_effort"] != "medium" {
+		t.Fatalf("ExtraBody reasoning_effort was not forwarded: %+v", capturedBody)
+	}
+	if gotMax, ok := capturedBody["max_tokens"].(float64); !ok || int(gotMax) != 1024 {
+		t.Fatalf("max_tokens = %v, want 1024", capturedBody["max_tokens"])
+	}
+	if !askUUIDRe.MatchString(capturedSession) {
+		t.Fatalf("header ${uuid} was not expanded: %q", capturedSession)
+	}
+
+	// Non-streaming JSON upstream response must also be parsed cleanly.
+	jsonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"1. 非流式响应正常"}}]}`)
+	}))
+	defer jsonSrv.Close()
+
+	text2, model2, err := AskDirectCompletion(context.Background(), []AskRoute{
+		{Name: "json-route", BaseURL: jsonSrv.URL, APIKey: "k", Model: "m-json", ExtraBody: map[string]any{"stream": false}},
+	}, "sys", "usr", 512)
+	if err != nil || text2 != "1. 非流式响应正常" || model2 != "m-json" {
+		t.Fatalf("non-streaming AskDirectCompletion = (%q, %q, %v)", text2, model2, err)
 	}
 }

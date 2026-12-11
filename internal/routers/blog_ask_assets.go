@@ -88,6 +88,205 @@ const blogAskScript = `
     document.head.appendChild(st);
   }
 
+  // 首次使用 AI 提醒与微信赞赏码弹窗样式（与 blog_theme.go 三轨令牌保持一致）。
+  // 独立于 ask-new-style，避免改动「新对话」按钮守卫所检查的那段样式块。
+  if (!document.getElementById('ask-tip-style')) {
+    var tipStyle = document.createElement('style');
+    tipStyle.id = 'ask-tip-style';
+    tipStyle.textContent =
+      '.ask-foot-row{display:flex;align-items:center;justify-content:space-between;gap:.5rem;margin:.4rem 0 0}' +
+      '.ask-foot-row .ask-hint{margin:0;text-align:left;min-width:0}' +
+      '.ask-tip-btn{position:relative;flex:0 0 auto;margin:0;padding:.1rem .3rem;border:0;border-radius:.35rem;' +
+        'background:transparent;color:var(--muted-foreground);font:inherit;font-size:.6875rem;line-height:1.4;' +
+        'cursor:pointer;white-space:nowrap;transition:color .18s ease,background-color .18s ease}' +
+      '.ask-tip-btn::after{content:"";position:absolute;inset:-11px -6px}' +
+      '.ask-tip-btn:hover{color:var(--foreground);background:color-mix(in srgb,var(--muted) 45%,transparent)}' +
+      '.ask-tip-btn:active{background:color-mix(in srgb,var(--accent) 70%,var(--foreground) 12%)}' +
+      '.ask-tip-btn:focus-visible{outline:2px solid var(--primary);outline-offset:1px}' +
+      '.ask-tip-wrap{position:fixed;inset:0;z-index:220;display:flex;align-items:center;justify-content:center;' +
+        'padding:1rem;padding-top:calc(1rem + env(safe-area-inset-top,0px));' +
+        'padding-bottom:calc(1rem + env(safe-area-inset-bottom,0px));box-sizing:border-box;' +
+        'background:color-mix(in srgb,var(--foreground) 34%,transparent);' +
+        'backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);' +
+        'opacity:0;visibility:hidden;pointer-events:none;' +
+        'transition:opacity .24s ease,visibility 0s linear .24s}' +
+      '.ask-tip-wrap[hidden]{display:none}' +
+      '.ask-tip-wrap.is-in{opacity:1;visibility:visible;pointer-events:auto;' +
+        'transition:opacity .24s ease,visibility 0s}' +
+      '.ask-tip-card{position:relative;width:min(24rem,100%);max-height:100%;box-sizing:border-box;' +
+        'overflow-y:auto;overscroll-behavior:contain;padding:1.35rem 1.25rem 1.2rem;border-radius:1.1rem;' +
+        'background:var(--card);color:var(--foreground);border:1px solid var(--border);' +
+        'box-shadow:0 1.4rem 3.4rem -1.1rem color-mix(in srgb,var(--foreground) 36%,transparent);' +
+        'opacity:0;transform:translateY(14px);' +
+        'transition:opacity .28s ease,transform .38s cubic-bezier(.22,1,.36,1)}' +
+      '.ask-tip-wrap.is-in .ask-tip-card{opacity:1;transform:none}' +
+      '.ask-tip-x{position:absolute;top:.6rem;right:.6rem;display:inline-flex;align-items:center;' +
+        'justify-content:center;width:2rem;height:2rem;margin:0;padding:0;border:0;border-radius:.55rem;' +
+        'background:transparent;color:var(--muted-foreground);cursor:pointer;' +
+        'transition:color .16s ease,background-color .16s ease}' +
+      '.ask-tip-x::after{content:"";position:absolute;inset:-6px}' +
+      '.ask-tip-x:hover{color:var(--foreground);background:color-mix(in srgb,var(--muted) 45%,transparent)}' +
+      '.ask-tip-x:active{background:color-mix(in srgb,var(--accent) 70%,var(--foreground) 12%)}' +
+      '.ask-tip-x:focus-visible{outline:2px solid var(--primary);outline-offset:1px}' +
+      '.ask-tip-x svg{width:1rem;height:1rem}' +
+      '.ask-tip-title{margin:0 2rem .55rem 0;font-size:1.0625rem;font-weight:700;line-height:1.45;' +
+        'letter-spacing:-.01em;color:var(--foreground)}' +
+      '.ask-tip-desc{margin:0 0 1rem;font-size:.875rem;line-height:1.75;color:var(--muted-foreground)}' +
+      '.ask-tip-qr-box{display:flex;flex-direction:column;align-items:center;gap:.45rem;' +
+        'margin:0 0 1rem;padding:.75rem;border-radius:.85rem;border:1px solid var(--border);' +
+        'background:color-mix(in srgb,var(--muted) 38%,transparent)}' +
+      '.ask-tip-qr-box[hidden]{display:none}' +
+      '.ask-tip-qr-frame{display:inline-flex;align-items:center;justify-content:center;padding:.35rem;' +
+        'border-radius:.75rem;background:var(--background)}' +
+      '.ask-tip-qr{display:block;width:min(11.5rem,56vw);max-width:100%;max-height:14rem;height:auto;' +
+        'object-fit:contain;border-radius:.6rem}' +
+      '.ask-tip-qr-cap{font-size:.75rem;color:var(--muted-foreground);line-height:1.4}' +
+      '.ask-tip-ok{display:flex;align-items:center;justify-content:center;width:100%;min-height:44px;' +
+        'margin:0;padding:.65rem 1rem;border:0;border-radius:.7rem;background:var(--primary);' +
+        'color:var(--primary-foreground,#fff);font:inherit;font-size:.875rem;font-weight:600;' +
+        'line-height:1.4;cursor:pointer;transition:opacity .16s ease,background-color .16s ease}' +
+      '.ask-tip-ok:hover{opacity:.9}' +
+      '.ask-tip-ok:active{opacity:.82}' +
+      '.ask-tip-ok:focus-visible{outline:2px solid var(--primary);outline-offset:2px}' +
+      'html.dark .ask-tip-wrap{background:color-mix(in srgb,#000 62%,transparent)}' +
+      'html.dark .ask-tip-card{box-shadow:0 1.5rem 3.6rem -1rem color-mix(in srgb,#000 72%,transparent)}' +
+      'html.dark .ask-tip-qr-frame{background:var(--mark-tile)}' +
+      '@media (prefers-color-scheme:dark){' +
+        'html:not(.light) .ask-tip-wrap{background:color-mix(in srgb,#000 62%,transparent)}' +
+        'html:not(.light) .ask-tip-card{box-shadow:0 1.5rem 3.6rem -1rem color-mix(in srgb,#000 72%,transparent)}' +
+        'html:not(.light) .ask-tip-qr-frame{background:var(--mark-tile)}' +
+      '}' +
+      '@media (prefers-reduced-motion:reduce){' +
+        '.ask-tip-wrap,.ask-tip-card,.ask-tip-x,.ask-tip-ok,.ask-tip-btn{transition:none}' +
+      '}';
+    document.head.appendChild(tipStyle);
+  }
+
+  // ── 首次使用 AI 提醒与打赏弹窗（全站共享 fns_ai_tip_seen_v1，只弹一次） ──
+  var AI_TIP_STORAGE_KEY = 'fns_ai_tip_seen_v1';
+  var tipSeenMem = false;
+  var tipWrap = null;
+  var tipOkBtn = null;
+  var tipOpen = false;
+  var tipOnContinue = null;
+  var tipOpener = null;
+  var tipCloseTimer = 0;
+
+  function hasSeenAITip() {
+    try {
+      if (window.localStorage) return !!window.localStorage.getItem(AI_TIP_STORAGE_KEY);
+    } catch (e) {}
+    return tipSeenMem;
+  }
+
+  function markAITipSeen() {
+    tipSeenMem = true;
+    try {
+      if (window.localStorage) window.localStorage.setItem(AI_TIP_STORAGE_KEY, '1');
+    } catch (e) {}
+  }
+
+  function ensureTipModal() {
+    if (tipWrap) return;
+    tipWrap = document.createElement('div');
+    tipWrap.className = 'ask-tip-wrap';
+    tipWrap.hidden = true;
+    tipWrap.innerHTML =
+      '<div class="ask-tip-card" role="dialog" aria-modal="true" aria-labelledby="ask-tip-title">' +
+        '<button class="ask-tip-x" type="button" aria-label="关闭">' +
+          '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>' +
+        '</button>' +
+        '<h2 class="ask-tip-title" id="ask-tip-title">关于本站 AI 功能</h2>' +
+        '<p class="ask-tip-desc">AI 对话调用的是 DeepSeek 官方接口，每次提问都在消耗站主的钱包。请按需使用、不要滥用；如果它真的帮到了你，欢迎微信扫码随缘赞赏，支持这份 AI 功能继续免费运行。</p>' +
+        '<div class="ask-tip-qr-box">' +
+          '<div class="ask-tip-qr-frame">' +
+            '<img class="ask-tip-qr" src="/blog/ai-tip-qr.jpg" alt="微信赞赏码" decoding="async">' +
+          '</div>' +
+          '<span class="ask-tip-qr-cap">微信扫码 · 随缘赞赏</span>' +
+        '</div>' +
+        '<button class="ask-tip-ok" type="button">知道了，继续使用 AI</button>' +
+      '</div>';
+    document.body.appendChild(tipWrap);
+
+    var closeX = tipWrap.querySelector('.ask-tip-x');
+    var qrBox = tipWrap.querySelector('.ask-tip-qr-box');
+    var qrImg = tipWrap.querySelector('.ask-tip-qr');
+    tipOkBtn = tipWrap.querySelector('.ask-tip-ok');
+
+    if (qrImg && qrBox) {
+      qrImg.onerror = function () { qrBox.hidden = true; };
+      qrImg.onload = function () {
+        if (qrImg.naturalWidth === 0) qrBox.hidden = true;
+      };
+      if (qrImg.complete && qrImg.naturalWidth === 0) qrBox.hidden = true;
+    }
+
+    if (closeX) {
+      closeX.addEventListener('click', function () { closeTipModal(false); });
+    }
+    tipWrap.addEventListener('click', function (e) {
+      if (e.target === tipWrap) closeTipModal(false);
+    });
+    if (tipOkBtn) {
+      tipOkBtn.addEventListener('click', function () {
+        var cb = tipOnContinue;
+        if (cb) markAITipSeen();
+        closeTipModal(!!cb);
+        if (cb) cb();
+      });
+    }
+  }
+
+  function openTipModal(onContinue) {
+    ensureTipModal();
+    if (tipCloseTimer) { clearTimeout(tipCloseTimer); tipCloseTimer = 0; }
+    if (!tipOpen) tipOpener = document.activeElement || null;
+    tipOnContinue = typeof onContinue === 'function' ? onContinue : null;
+    if (tipOkBtn) {
+      tipOkBtn.textContent = tipOnContinue ? '知道了，继续使用 AI' : '关闭';
+    }
+    if (tipOpen) return;
+    tipOpen = true;
+    tipWrap.hidden = false;
+    if (reduce) {
+      tipWrap.classList.add('is-in');
+    } else {
+      requestAnimationFrame(function () {
+        requestAnimationFrame(function () {
+          if (tipOpen && tipWrap) tipWrap.classList.add('is-in');
+        });
+      });
+    }
+    setTimeout(function () {
+      if (tipOpen && tipOkBtn) {
+        try { tipOkBtn.focus(); } catch (e) {}
+      }
+    }, reduce ? 0 : 80);
+  }
+
+  function closeTipModal(skipFocusRestore) {
+    if (!tipWrap) return;
+    tipOpen = false;
+    tipOnContinue = null;
+    tipWrap.classList.remove('is-in');
+    if (tipCloseTimer) { clearTimeout(tipCloseTimer); tipCloseTimer = 0; }
+    var finish = function () {
+      tipCloseTimer = 0;
+      if (!tipOpen && tipWrap) tipWrap.hidden = true;
+    };
+    if (reduce) {
+      finish();
+    } else {
+      tipCloseTimer = setTimeout(finish, 260);
+    }
+    if (!skipFocusRestore && tipOpener && tipOpener.focus) {
+      try { tipOpener.focus(); } catch (e) {}
+    }
+    tipOpener = null;
+  }
+
+  window.fnsOpenAITipModal = openTipModal;
+
 // ── 三方互斥的唯一约定 ──────────────────────────────────────────────────────
 // 图谱、问答、抽屉是三个独立脚本，各自维护自己的开关状态。它们之间只需要一条消息：
 // 「我开了」。谁开都广播同一个事件，其余各方收到就关自己 —— 谁也不需要知道别人叫什么。
@@ -148,7 +347,10 @@ function broadcastOpen(who) {
             '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h13M12 5l7 7-7 7"/></svg>' +
           '</button>' +
         '</div>' +
-        '<p class="ask-hint">回答由模型依据笔记片段生成，请以原文为准</p>' +
+        '<div class="ask-foot-row">' +
+          '<p class="ask-hint">回答由模型依据笔记片段生成，请以原文为准</p>' +
+          '<button class="ask-tip-btn" type="button">赞赏支持</button>' +
+        '</div>' +
       '</form>' +
     '</section>';
 
@@ -162,6 +364,7 @@ function broadcastOpen(who) {
   var sendBtn  = host.querySelector('.ask-send');
   var closeBtn = host.querySelector('.ask-close');
   var newBtn   = host.querySelector('.ask-new');
+  var tipBtn   = host.querySelector('.ask-tip-btn');
 
   // The intro block is captured before anything can remove it: 新对话 restores exactly this
   // markup, which is why the chips keep working after a reset instead of becoming dead text.
@@ -197,6 +400,10 @@ function broadcastOpen(who) {
   // ── Open / close ───────────────────────────────────────────────────────────
   function open() {
     if (OPEN) return;
+    if (!hasSeenAITip()) {
+      openTipModal(open);
+      return;
+    }
     OPEN = true;
     backdrop.hidden = false;
     panel.hidden = false;
@@ -268,6 +475,7 @@ function broadcastOpen(who) {
     if (OPEN) input.focus();
   }
   if (newBtn) newBtn.addEventListener('click', resetConversation);
+  if (tipBtn) tipBtn.addEventListener('click', function () { openTipModal(null); });
   backdrop.addEventListener('click', close);
   // 别人打开了，我收自己。延迟 0 让它排在对方那轮同步代码之后 ——
   // 否则我在对方「已经打开但还没稳定」的中间态里执行关闭，动画会打架。
@@ -277,7 +485,10 @@ function broadcastOpen(who) {
     if (OPEN) { close(); }
   });
   document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && OPEN) close();
+    if (e.key === 'Escape' || e.key === 'Esc') {
+      if (tipOpen) { closeTipModal(false); return; }
+      if (OPEN) close();
+    }
   });
 
   // ── Soft-keyboard avoidance ────────────────────────────────────────────────

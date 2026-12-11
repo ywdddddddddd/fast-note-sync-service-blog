@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"html/template"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
@@ -86,6 +89,39 @@ func registerBlogQuizV2PageRoutes(r gin.IRoutes, appContainer *app.App) {
 	}
 	r.GET("/blog/quiz.js", script)
 	r.HEAD("/blog/quiz.js", script)
+
+	// Static tip QR image shared by the blog Q&A panel ("问道 AI") and the quiz AI coach card.
+	// Public by design — it carries no reader state and must remain visible on unlocked blog pages.
+	//
+	// 全站博客「问道 AI」与刷题 AI 诊断共用的赞赏二维码静态端点。
+	// 不走口令门禁，按配置路径实时读取并附带一天公开缓存。
+	tipQR := func(c *gin.Context) {
+		if _, ok := blogEnabled(c, appContainer); !ok {
+			return
+		}
+		p := appContainer.Config().Blog.AITipQRFile()
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() {
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+		c.Header("Cache-Control", "public, max-age=86400")
+		c.Header("Content-Type", quizTipQRContentType(p))
+		c.File(p)
+	}
+	r.GET("/blog/ai-tip-qr.jpg", tipQR)
+	r.HEAD("/blog/ai-tip-qr.jpg", tipQR)
+}
+
+func quizTipQRContentType(path string) string {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".png":
+		return "image/png"
+	case ".webp":
+		return "image/webp"
+	default:
+		return "image/jpeg"
+	}
 }
 
 // serveBlogQuizPage renders one workbench view, or the unlock page in front of it.
