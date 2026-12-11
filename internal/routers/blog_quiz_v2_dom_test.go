@@ -414,6 +414,17 @@ const ANALYTICS = {
   summary: { totalDone: 160, overallAccuracy: 0.82, streakDays: 7, avgDaily: 22.5, estimatedFinishDays: 27, wrongBookInScope: 14 },
   mastery: { unlearned: 480, learning: 60, reviewing: 80, mastered: 96, total: 716 },
   trend14d: [
+    { dayYmd: '2026-11-28', label: '11/28', newDone: 8, reviewDone: 4, correctDone: 10, wrongDone: 2, accuracy: 0.833 },
+    { dayYmd: '2026-11-29', label: '11/29', newDone: 10, reviewDone: 5, correctDone: 12, wrongDone: 3, accuracy: 0.8 },
+    { dayYmd: '2026-11-30', label: '11/30', newDone: 0, reviewDone: 0, correctDone: 0, wrongDone: 0, accuracy: 0 },
+    { dayYmd: '2026-12-01', label: '12/01', newDone: 12, reviewDone: 6, correctDone: 15, wrongDone: 3, accuracy: 0.833 },
+    { dayYmd: '2026-12-02', label: '12/02', newDone: 10, reviewDone: 8, correctDone: 14, wrongDone: 4, accuracy: 0.778 },
+    { dayYmd: '2026-12-03', label: '12/03', newDone: 14, reviewDone: 6, correctDone: 17, wrongDone: 3, accuracy: 0.85 },
+    { dayYmd: '2026-12-04', label: '12/04', newDone: 12, reviewDone: 10, correctDone: 18, wrongDone: 4, accuracy: 0.818 },
+    { dayYmd: '2026-12-05', label: '12/05', newDone: 16, reviewDone: 8, correctDone: 20, wrongDone: 4, accuracy: 0.833 },
+    { dayYmd: '2026-12-06', label: '12/06', newDone: 10, reviewDone: 8, correctDone: 15, wrongDone: 3, accuracy: 0.833 },
+    { dayYmd: '2026-12-07', label: '12/07', newDone: 18, reviewDone: 10, correctDone: 24, wrongDone: 4, accuracy: 0.857 },
+    { dayYmd: '2026-12-08', label: '12/08', newDone: 12, reviewDone: 8, correctDone: 16, wrongDone: 4, accuracy: 0.8 },
     { dayYmd: '2026-12-09', label: '12/09', newDone: 15, reviewDone: 10, correctDone: 20, wrongDone: 5, accuracy: 0.8 },
     { dayYmd: '2026-12-10', label: '12/10', newDone: 20, reviewDone: 12, correctDone: 28, wrongDone: 4, accuracy: 0.875 },
     { dayYmd: '2026-12-11', label: '12/11', newDone: 10, reviewDone: 8, correctDone: 15, wrongDone: 3, accuracy: 0.833 }
@@ -847,6 +858,15 @@ function menuClick(needle) {
     eq(svgs.length, 2, 'trend 14d and forecast 7d each render an SVG wrap');
     assert(svgs[0].innerHTML.indexOf('qz-acc-line') >= 0 && svgs[0].innerHTML.indexOf('qz-bar-new') >= 0,
       'trend 14d SVG contains stacked bars and accuracy path');
+    var xLbls = [];
+    svgs[0].innerHTML.replace(/<text[^>]*text-anchor="middle"[^>]*class="qz-svg-lbl">([^<]+)<\/text>/g, function (_, lbl) {
+      xLbls.push(lbl);
+      return '';
+    });
+    eq(xLbls.length, 5, 'trend 14d SVG renders exactly 5 spaced x-axis labels');
+    eq(xLbls.join(','), '11/28,12/01,12/04,12/07,12/11',
+      'trend 14d x-axis skips index 12 (12/10) to avoid colliding with final day 12/11');
+    assert(xLbls.indexOf('12/10') < 0, 'trend 14d x-axis omits penultimate day 12/10');
     assert(svgs[1].innerHTML.indexOf('qz-fbar-today') >= 0 && svgs[1].innerHTML.indexOf('明天') >= 0,
       'forecast 7d SVG contains today highlight and 明天 label');
   })();
@@ -1229,8 +1249,8 @@ func TestQuizV2ScriptUsesTheFontScaleNotInlineSizes(t *testing.T) {
 			t.Errorf("blogQuizV2Script never mentions %q", want)
 		}
 	}
-	if blogQuizV2AssetVer != "q7" {
-		t.Errorf("blogQuizV2AssetVer = %q, want q7", blogQuizV2AssetVer)
+	if blogQuizV2AssetVer != "q8" {
+		t.Errorf("blogQuizV2AssetVer = %q, want q8", blogQuizV2AssetVer)
 	}
 	if strings.Contains(blogQuizV2Script, "M12 2.6v3.1") {
 		t.Error("blogQuizV2Script still carries the old sun-ray gear icon path")

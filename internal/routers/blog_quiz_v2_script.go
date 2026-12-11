@@ -27,7 +27,7 @@ package routers
 // blogQuizV2AssetVer 是脚本 URL 上的版本令牌。手工递增而不是用进程启动时刻：
 // 这份脚本编译在二进制里，但它那一年的 immutable 缓存只在字节真的变化时才值得打破，
 // 一个每次重启都变的令牌会让读者在「根本没碰它」的部署后重新下载一遍。
-const blogQuizV2AssetVer = "q7"
+const blogQuizV2AssetVer = "q8"
 
 // blogQuizV2Script 是工作台的全部交互。
 //
@@ -4816,7 +4816,7 @@ const blogQuizV2Script = `
         penDown = false;
       }
 
-      if (j === 0 || j === n - 1 || j % 3 === 0) {
+      if ((j % 3 === 0 && j < n - 2) || j === n - 1) {
         var lbl = esc(String(pick(it, ['label', 'dayYmd'], '')));
         out.push('<text x="' + cx.toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle" class="qz-svg-lbl">' + lbl + '</text>');
       }
