@@ -122,6 +122,11 @@ const (
 // ErrQuizPlanNotFound 在本档案下找不到指定学习计划时返回。
 var ErrQuizPlanNotFound = errors.New("quiz v2: plan not found")
 
+// ErrQuizQuestionNotFound is returned when the question bank does not hold the requested qid.
+//
+// ErrQuizQuestionNotFound 在题库中找不到指定题目时返回。
+var ErrQuizQuestionNotFound = errors.New("quiz v2: question not found")
+
 // QuizV2Service is the practice engine. It is safe for concurrent use: the user database is
 // limited to one connection (SQLite allows a single writer anyway), and the bank connection is
 // guarded by bankMu because it is opened lazily, may be reopened when a deployment drops a new
@@ -148,6 +153,13 @@ type QuizV2Service struct {
 	userMu  sync.Mutex
 	userDB  *sql.DB
 	userErr error
+
+	// explainCalls merges concurrent AI explanation requests for the same qid into one model
+	// call: the first request generates, the rest wait and read its answer.
+	//
+	// explainCalls 把同一道题的并发 AI 讲解请求合并成一次模型调用：第一个请求生成，其余等待并读取它的结果。
+	explainMu    sync.Mutex
+	explainCalls map[string]*qv2ExplainCall
 }
 
 // NewQuizV2Service builds the engine. The user database is opened (and created) eagerly so a
@@ -307,9 +319,26 @@ var qv2UserSchema = []string{
 		prefs_json TEXT    NOT NULL DEFAULT '{}',
 		updated_at INTEGER NOT NULL DEFAULT 0
 	)`,
+	// quiz_question_ai_explain is shared by every profile: an explanation of a question is a
+	// property of the question, not of the reader who paid for it.
+	//
+	// quiz_question_ai_explain 由全部档案共享：一道题的讲解属于题目本身，而不是属于付费生成它的读者。
+	`CREATE TABLE IF NOT EXISTS quiz_question_ai_explain (
+		qid        TEXT PRIMARY KEY,
+		content    TEXT    NOT NULL,
+		verified   INTEGER NOT NULL DEFAULT 0,
+		model      TEXT    NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL DEFAULT 0,
+		created_by TEXT    NOT NULL DEFAULT ''
+	)`,
 	`CREATE INDEX IF NOT EXISTS idx_quiz_user_state_wrong ON quiz_user_state (profile_id, is_wrong_book, updated_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_quiz_user_state_fav ON quiz_user_state (profile_id, is_favorite, updated_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_quiz_user_state_status ON quiz_user_state (profile_id, status)`,
+	// The leaderboard aggregates the whole profile by updated_at; without this index every
+	// request would scan the table once per profile.
+	//
+	// 排行榜按 updated_at 聚合整个档案；没有这个索引，每次请求都要按档案扫一遍全表。
+	`CREATE INDEX IF NOT EXISTS idx_quiz_user_state_profile_updated ON quiz_user_state (profile_id, updated_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_quiz_srs_due ON quiz_srs_cards (profile_id, due_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_quiz_plans_active ON quiz_plans (profile_id, is_active)`,
 	`CREATE INDEX IF NOT EXISTS idx_quiz_plan_logs_day ON quiz_plan_daily_logs (profile_id, day_ymd)`,
@@ -1713,7 +1742,7 @@ func (s *QuizV2Service) qv2BankQuestion(ctx context.Context, qid string) (*qv2Qu
 	r, err := qv2ScanQuestion(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("quiz v2: question %q not found", qid)
+			return nil, fmt.Errorf("%w: %q", ErrQuizQuestionNotFound, qid)
 		}
 		return nil, err
 	}
@@ -2071,6 +2100,45 @@ func (s *QuizV2Service) qv2LoadGroups(ctx context.Context, db *sql.DB, keys []st
 	return out, nil
 }
 
+// qv2QuestionDTO maps one bank row plus its group to the wire form. It is the single mapping
+// shared by the profile-aware hydration below and the AI explainer's question read, so the two
+// can never disagree about what a question contains.
+//
+// qv2QuestionDTO 把一行题库数据与题组映射成传输形态。它是下方按档案水合与 AI 讲解读取共用的
+// 唯一映射，因此两者对「一道题包含什么」永远不会产生分歧。
+func qv2QuestionDTO(r qv2QuestionRow, groups map[string]dto.QuizGroupDTO) dto.QuizQuestionDTO {
+	q := dto.QuizQuestionDTO{
+		QID:            r.QID,
+		RawID:          r.RawID,
+		BankKey:        r.BankKey,
+		SubjectID:      r.SubjectID,
+		SubjectName:    r.SubjectName,
+		ChapterID:      r.ChapterID,
+		ChapterName:    r.ChapterName,
+		TypeStr:        r.TypeStr,
+		GroupKey:       r.GroupKey,
+		Stem:           r.Stem,
+		Answer:         r.Answer,
+		Explanation:    r.Explanation,
+		RestoreText:    r.RestoreText,
+		OutlineText:    r.OutlineText,
+		ExamYear:       r.ExamYear,
+		SchoolName:     r.SchoolName,
+		SortOrder:      r.SortOrder,
+		QMode:          r.QMode,
+		GroupSeq:       r.GroupSeq,
+		Difficulty:     r.Difficulty,
+		DupSchoolCount: r.DupSchoolCount,
+		Options:        qv2OptionsOrEmpty(qv2ParseOptions(r.OptionsJSON)),
+		DupSchools:     qv2StringsOrEmpty(qv2ParseStringList(r.DupSchoolsJSON)),
+	}
+	if g, ok := groups[r.GroupKey]; ok {
+		gg := g
+		q.Group = &gg
+	}
+	return q
+}
+
 // qv2Decorate turns bank rows into the wire form: options parsed, group attached, this
 // profile's state and card attached. It is the single place that decides what a question looks
 // like on the wire, so the practice page, the plan queue and the exam paper can never drift.
@@ -2105,44 +2173,23 @@ func (s *QuizV2Service) qv2Decorate(ctx context.Context, profileID string, rows 
 	if err != nil {
 		return nil, err
 	}
+	explained, err := s.qv2AIExplainQIDs(ctx, qids)
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().Unix()
 	out := make([]dto.QuizQuestionDTO, 0, len(rows))
 	for _, r := range rows {
-		q := dto.QuizQuestionDTO{
-			QID:            r.QID,
-			RawID:          r.RawID,
-			BankKey:        r.BankKey,
-			SubjectID:      r.SubjectID,
-			SubjectName:    r.SubjectName,
-			ChapterID:      r.ChapterID,
-			ChapterName:    r.ChapterName,
-			TypeStr:        r.TypeStr,
-			GroupKey:       r.GroupKey,
-			Stem:           r.Stem,
-			Answer:         r.Answer,
-			Explanation:    r.Explanation,
-			RestoreText:    r.RestoreText,
-			OutlineText:    r.OutlineText,
-			ExamYear:       r.ExamYear,
-			SchoolName:     r.SchoolName,
-			SortOrder:      r.SortOrder,
-			QMode:          r.QMode,
-			GroupSeq:       r.GroupSeq,
-			Difficulty:     r.Difficulty,
-			DupSchoolCount: r.DupSchoolCount,
-			Options:        qv2OptionsOrEmpty(qv2ParseOptions(r.OptionsJSON)),
-			DupSchools:     qv2StringsOrEmpty(qv2ParseStringList(r.DupSchoolsJSON)),
-		}
-		if g, ok := groups[r.GroupKey]; ok {
-			gg := g
-			q.Group = &gg
-		}
+		q := qv2QuestionDTO(r, groups)
 		if st, ok := states[r.QID]; ok {
 			stCopy := st
 			q.UserState = &stCopy
 		}
 		if c, ok := cards[r.QID]; ok {
 			q.SRS = qv2CardDTO(r.QID, c, now)
+		}
+		if _, ok := explained[r.QID]; ok {
+			q.HasAIExplain = true
 		}
 		out = append(out, q)
 	}
@@ -2774,6 +2821,26 @@ func qv2DefaultPrefs() dto.QuizUserPrefs {
 	}
 }
 
+// qv2SanitizeNickname makes a leaderboard nickname safe to store and to render: control
+// characters (newlines included) are dropped, the edges are trimmed, and the result is capped at
+// 16 runes so one profile cannot push every other row off the board.
+//
+// qv2SanitizeNickname 使排行榜昵称可以安全存储与渲染：控制字符（含换行）被丢弃、首尾空白被去掉，
+// 并按 rune 限制在 16 个字符以内，以免一个档案把其他行挤出榜单。
+func qv2SanitizeNickname(raw string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, raw)
+	cleaned = strings.TrimSpace(cleaned)
+	if utf8.RuneCountInString(cleaned) > 16 {
+		cleaned = string([]rune(cleaned)[:16])
+	}
+	return cleaned
+}
+
 // SavePrefs stores the preference blob. Unknown fields are preserved because the whole JSON is
 // replaced with what the client sent, which is what a settings panel expects.
 //
@@ -2786,6 +2853,7 @@ func (s *QuizV2Service) SavePrefs(ctx context.Context, profileID string, prefs d
 	if strings.TrimSpace(prefs.FontSize) == "" {
 		prefs.FontSize = "md"
 	}
+	prefs.Nickname = qv2SanitizeNickname(prefs.Nickname)
 	raw, err := json.Marshal(prefs)
 	if err != nil {
 		return err
@@ -4924,4 +4992,522 @@ func (s *QuizV2Service) SavePlanAIAdviceCache(ctx context.Context, profileID, pl
 		   updated_at = excluded.updated_at`,
 		profileID, planID, dayYmd, advice, model, time.Now().Unix())
 	return err
+}
+
+// ── Shared AI explanations ────────────────────────────────────────────────────────────────
+
+// qv2ExplainCall is one in-flight AI explanation shared by every concurrent request for the
+// same qid. resp and err are written before done is closed, so a waiter that receives from
+// done reads them without taking the mutex again.
+//
+// qv2ExplainCall 是同一道题的所有并发请求共享的一次 AI 讲解生成。resp 与 err 在 done 关闭之前写入，
+// 因此从 done 收到信号的等待者无需再次加锁即可读取。
+type qv2ExplainCall struct {
+	done chan struct{}
+	resp *dto.QuizQuestionAIExplainResp
+	err  error
+}
+
+// qv2AIExplainQIDs returns the qid set that already holds a shared AI explanation. The read is
+// chunked because SQLite caps the number of bound variables per statement.
+//
+// qv2AIExplainQIDs 返回已有共享 AI 讲解的 qid 集合。读取按批切分，因为 SQLite 限制单条语句的绑定变量数。
+func (s *QuizV2Service) qv2AIExplainQIDs(ctx context.Context, qids []string) (map[string]struct{}, error) {
+	out := make(map[string]struct{}, len(qids))
+	qids = qv2TrimList(qids)
+	if len(qids) == 0 {
+		return out, nil
+	}
+	db, err := s.user()
+	if err != nil {
+		return out, err
+	}
+	for _, chunk := range qv2Chunks(qids, 500) {
+		rows, err := db.QueryContext(ctx,
+			`SELECT qid FROM quiz_question_ai_explain WHERE qid IN `+qv2In(len(chunk)),
+			qv2AnyStrings(chunk)...)
+		if err != nil {
+			return out, err
+		}
+		for rows.Next() {
+			var qid string
+			if err := rows.Scan(&qid); err != nil {
+				rows.Close()
+				return out, err
+			}
+			out[qid] = struct{}{}
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+// GetQuestionByID loads one complete question from the read-only bank, including the shared stem
+// and shared options of its group. It carries no profile state: the AI explainer reasons about
+// the question itself, and every reader gets the same text.
+//
+// GetQuestionByID 从只读题库加载一道完整题目，含题组的共用题干与共用选项。它不携带档案状态：
+// AI 讲解推理的是题目本身，每位读者得到同一份正文。
+func (s *QuizV2Service) GetQuestionByID(ctx context.Context, qid string) (*dto.QuizQuestionDTO, error) {
+	qid = strings.TrimSpace(qid)
+	if qid == "" {
+		return nil, ErrQuizQuestionNotFound
+	}
+	row, err := s.qv2BankQuestion(ctx, qid)
+	if err != nil {
+		if errors.Is(err, ErrQuizQuestionNotFound) {
+			return nil, ErrQuizQuestionNotFound
+		}
+		return nil, err
+	}
+	db, err := s.bank()
+	if err != nil {
+		return nil, err
+	}
+	groups, err := s.qv2LoadGroups(ctx, db, []string{row.GroupKey})
+	if err != nil {
+		return nil, err
+	}
+	q := qv2QuestionDTO(*row, groups)
+	return &q, nil
+}
+
+// qv2LoadAIExplain reads one cached explanation without touching the Cached flag, which is
+// request-scoped and decided by the caller.
+//
+// qv2LoadAIExplain 读取一条缓存的讲解，但不改动 Cached 标志——那个标志属于单次请求，由调用方决定。
+func (s *QuizV2Service) qv2LoadAIExplain(ctx context.Context, qid string) (*dto.QuizQuestionAIExplainResp, bool, error) {
+	qid = strings.TrimSpace(qid)
+	if qid == "" {
+		return nil, false, nil
+	}
+	db, err := s.user()
+	if err != nil {
+		return nil, false, err
+	}
+	var content, model string
+	var verified int
+	var createdAt int64
+	err = db.QueryRowContext(ctx,
+		`SELECT content, verified, model, created_at FROM quiz_question_ai_explain WHERE qid = ?`,
+		qid).Scan(&content, &verified, &model, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return &dto.QuizQuestionAIExplainResp{
+		QID:       qid,
+		Content:   content,
+		Verified:  verified != 0,
+		Model:     model,
+		CreatedAt: createdAt,
+	}, true, nil
+}
+
+// GetQuestionAIExplain returns the shared explanation of one question, if any. found is false
+// when the question simply has not been explained yet; that is not an error.
+//
+// GetQuestionAIExplain 返回某道题的共享讲解（若已存在）。found 为 false 只表示还没有人生成过，
+// 这不是错误。
+func (s *QuizV2Service) GetQuestionAIExplain(ctx context.Context, qid string) (*dto.QuizQuestionAIExplainResp, bool, error) {
+	resp, ok, err := s.qv2LoadAIExplain(ctx, qid)
+	if err != nil || !ok {
+		return resp, ok, err
+	}
+	resp.Cached = true
+	return resp, true, nil
+}
+
+// SaveQuestionAIExplain stores a generated explanation and returns the created_at of the row
+// that actually took effect. ON CONFLICT DO NOTHING makes the first writer win: a second
+// generator racing on the same qid never overwrites an explanation readers may already have seen.
+//
+// SaveQuestionAIExplain 保存生成的讲解，并返回真正生效那一行的 created_at。
+// ON CONFLICT DO NOTHING 让第一个写入者胜出：同一道题上竞争的第二位生成者绝不会覆盖读者可能已经看过的讲解。
+func (s *QuizV2Service) SaveQuestionAIExplain(ctx context.Context, qid, content string, verified bool, model, createdBy string) (int64, error) {
+	qid = strings.TrimSpace(qid)
+	if qid == "" {
+		return 0, ErrQuizQuestionNotFound
+	}
+	db, err := s.user()
+	if err != nil {
+		return 0, err
+	}
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO quiz_question_ai_explain (qid, content, verified, model, created_at, created_by)
+		 VALUES (?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(qid) DO NOTHING`,
+		qid, content, qv2BoolToInt(verified), model, time.Now().Unix(), createdBy)
+	if err != nil {
+		return 0, err
+	}
+	var createdAt int64
+	if err := db.QueryRowContext(ctx,
+		`SELECT created_at FROM quiz_question_ai_explain WHERE qid = ?`, qid).Scan(&createdAt); err != nil {
+		return 0, err
+	}
+	return createdAt, nil
+}
+
+// GetOrGenerateQuestionAIExplain returns the shared explanation of a question, generating it
+// once when the cache is cold. Concurrent requests for the same qid are merged: the first one
+// generates, the rest wait for its answer instead of paying for a second model call.
+//
+// GetOrGenerateQuestionAIExplain 返回某道题的共享讲解，缓存未命中时生成一次。同一道题的并发请求
+// 会被合并：第一个生成，其余等待它的结果，而不是再付一次模型调用。
+func (s *QuizV2Service) GetOrGenerateQuestionAIExplain(ctx context.Context, routes []AskRoute, qid, createdBy string, selfVerify bool) (*dto.QuizQuestionAIExplainResp, error) {
+	qid = strings.TrimSpace(qid)
+	if qid == "" {
+		return nil, ErrQuizQuestionNotFound
+	}
+	cached, found, err := s.GetQuestionAIExplain(ctx, qid)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		return cached, nil
+	}
+
+	s.explainMu.Lock()
+	if s.explainCalls == nil {
+		s.explainCalls = make(map[string]*qv2ExplainCall)
+	}
+	if call, running := s.explainCalls[qid]; running {
+		s.explainMu.Unlock()
+		select {
+		case <-call.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if call.err != nil {
+			return nil, call.err
+		}
+		if call.resp == nil {
+			return nil, errors.New("quiz v2: AI explanation unavailable")
+		}
+		resp := *call.resp
+		resp.Cached = true
+		return &resp, nil
+	}
+	call := &qv2ExplainCall{done: make(chan struct{})}
+	s.explainCalls[qid] = call
+	s.explainMu.Unlock()
+
+	resp, genErr := s.qv2GenerateQuestionAIExplain(ctx, routes, qid, createdBy, selfVerify)
+
+	s.explainMu.Lock()
+	delete(s.explainCalls, qid)
+	s.explainMu.Unlock()
+	call.resp, call.err = resp, genErr
+	close(call.done)
+
+	if genErr != nil {
+		return nil, genErr
+	}
+	return resp, nil
+}
+
+// qv2GenerateQuestionAIExplain runs the model, persists the result and returns the row that is
+// actually stored. Re-reading matters: if another process won the insert, the returned text has
+// to be the text the cache holds, not the one this process happened to generate.
+//
+// qv2GenerateQuestionAIExplain 调用模型、落盘并返回真正存入的那一行。重新读取很关键：
+// 若另一个进程抢先写入，返回的正文必须是缓存里的那一份，而不是本进程碰巧生成的那一份。
+func (s *QuizV2Service) qv2GenerateQuestionAIExplain(ctx context.Context, routes []AskRoute, qid, createdBy string, selfVerify bool) (*dto.QuizQuestionAIExplainResp, error) {
+	q, err := s.GetQuestionByID(ctx, qid)
+	if err != nil {
+		return nil, err
+	}
+	content, verified, model, err := GenerateQuestionAIExplain(ctx, routes, q, selfVerify)
+	if err != nil {
+		return nil, err
+	}
+	createdAt, err := s.SaveQuestionAIExplain(ctx, qid, content, verified, model, createdBy)
+	if err != nil {
+		// The reader waited for this text; a failed cache write must not throw it away.
+		// 读者已经等到了这份正文；缓存写入失败不该把它丢掉。
+		s.logger.Warn("quiz v2: AI explanation cache save failed",
+			zap.String("qid", qid), zap.Error(err))
+		return &dto.QuizQuestionAIExplainResp{
+			QID:      qid,
+			Content:  content,
+			Verified: verified,
+			Model:    model,
+		}, nil
+	}
+	if stored, ok, loadErr := s.qv2LoadAIExplain(ctx, qid); loadErr == nil && ok {
+		return stored, nil
+	}
+	return &dto.QuizQuestionAIExplainResp{
+		QID:       qid,
+		Content:   content,
+		Verified:  verified,
+		Model:     model,
+		CreatedAt: createdAt,
+	}, nil
+}
+
+// ── Leaderboard ──────────────────────────────────────────────────────────────────────────
+
+// qv2LeaderboardMinAccuracyDone is how many answered questions a profile needs before it can be
+// ranked by accuracy. Below it one lucky answer would top the board.
+//
+// qv2LeaderboardMinAccuracyDone 是按正确率排名所需的最少做题数。低于它时，一次蒙对就能登上榜首。
+const qv2LeaderboardMinAccuracyDone = 20
+
+// qv2MaskPassphrase masks one passphrase for public display. The plaintext must never leave the
+// server, so every branch returns a string that cannot be turned back into the passphrase.
+//
+// qv2MaskPassphrase 为公开展示脱敏一个口令。明文绝不能离开服务端，因此每个分支返回的字符串
+// 都无法还原成口令。
+func qv2MaskPassphrase(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "****"
+	}
+	runes := []rune(p)
+	firstDash, lastDash := -1, -1
+	for i, r := range runes {
+		if r == '-' {
+			if firstDash < 0 {
+				firstDash = i
+			}
+			lastDash = i
+		}
+	}
+	if firstDash > 0 {
+		prefix, suffix := runes[:firstDash], runes[lastDash+1:]
+		if len(prefix) <= 4 && len(suffix) >= 4 {
+			return string(prefix) + "-****-" + string(suffix)
+		}
+	}
+	if len(runes) > 4 {
+		return string(runes[:2]) + "****" + string(runes[len(runes)-2:])
+	}
+	return "****"
+}
+
+// qv2LeaderboardProfile is one active passphrase as the leaderboard sees it.
+//
+// qv2LeaderboardProfile 是排行榜视角下的一条活跃口令。
+type qv2LeaderboardProfile struct {
+	profileID string
+	slot      int
+	maskedKey string
+}
+
+// qv2LeaderboardRow is one profile's aggregated progress plus the identity shown on the board.
+//
+// qv2LeaderboardRow 是一个档案的聚合进度及其在榜单上展示的身份。
+type qv2LeaderboardRow struct {
+	profile  qv2LeaderboardProfile
+	nickname string
+	done     int
+	correct  int
+	accuracy float64
+}
+
+// qv2LeaderboardDisplayName picks the public name: the reader's nickname when set, otherwise the
+// masked passphrase with its slot number.
+//
+// qv2LeaderboardDisplayName 选择公开名称：有昵称用昵称，否则用带序号与脱敏口令的默认名。
+func qv2LeaderboardDisplayName(nickname string, slot int, maskedKey string) string {
+	if nickname != "" {
+		return nickname
+	}
+	return fmt.Sprintf("口令 #%d · %s", slot, maskedKey)
+}
+
+// GetLeaderboard aggregates every active passphrase into one ranking. Only profiles that are
+// still configured can appear: removing a passphrase revokes its cookies and its row.
+//
+// GetLeaderboard 把所有活跃口令聚合成一份排名。只有仍在配置中的档案能上榜：删掉一条口令会同时
+// 吊销它的 Cookie 与榜单行。
+func (s *QuizV2Service) GetLeaderboard(ctx context.Context, currentProfileID, rangeKey, sortKey string) (*dto.QuizLeaderboardResp, error) {
+	currentProfileID = strings.TrimSpace(currentProfileID)
+	if currentProfileID == "" {
+		currentProfileID = "default"
+	}
+	rangeKey = strings.ToLower(strings.TrimSpace(rangeKey))
+	if rangeKey != "7d" {
+		rangeKey = "all"
+	}
+	sortKey = strings.ToLower(strings.TrimSpace(sortKey))
+	if sortKey != "accuracy" {
+		sortKey = "done"
+	}
+
+	profiles := make([]qv2LeaderboardProfile, 0, 8)
+	byID := make(map[string]qv2LeaderboardProfile, 8)
+	for i, p := range s.cfg.AllQuizPassphrases() {
+		entry := qv2LeaderboardProfile{profileID: qv2ProfileID(p), slot: i + 1, maskedKey: qv2MaskPassphrase(p)}
+		profiles = append(profiles, entry)
+		byID[entry.profileID] = entry
+	}
+	if len(profiles) == 0 {
+		// No gate: everybody shares the default profile, and there is exactly one row to show.
+		// 未设门禁：所有人共用 default 档案，榜单上也只有这一行。
+		entry := qv2LeaderboardProfile{profileID: currentProfileID, slot: 1, maskedKey: "default"}
+		profiles = append(profiles, entry)
+		byID[entry.profileID] = entry
+	}
+	meProfile, meActive := byID[currentProfileID]
+	if !meActive {
+		// A direct service call may name a profile the config no longer holds. Its row is gone
+		// from the board, but Me still has to carry an identity rather than stay null.
+		// 直接调用服务时可能传入配置里已不存在的档案。它的榜单行已经消失，但 Me 仍要带上身份而不是留空。
+		meProfile = qv2LeaderboardProfile{profileID: currentProfileID, slot: 0, maskedKey: "****"}
+	}
+
+	db, err := s.user()
+	if err != nil {
+		return nil, err
+	}
+
+	ids := make([]string, 0, len(profiles))
+	for _, p := range profiles {
+		ids = append(ids, p.profileID)
+	}
+	nicknames := make(map[string]string, len(ids))
+	for _, chunk := range qv2Chunks(ids, qv2ChunkSize) {
+		rows, err := db.QueryContext(ctx,
+			`SELECT profile_id, prefs_json FROM quiz_user_prefs WHERE profile_id IN `+qv2In(len(chunk)),
+			qv2AnyStrings(chunk)...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, raw string
+			if err := rows.Scan(&id, &raw); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			var prefs dto.QuizUserPrefs
+			if json.Unmarshal([]byte(raw), &prefs) == nil {
+				nicknames[id] = qv2SanitizeNickname(prefs.Nickname)
+			}
+		}
+		rows.Close()
+	}
+
+	query := `SELECT profile_id, COUNT(*),
+	                 SUM(CASE WHEN last_correct = 1 THEN 1 ELSE 0 END)
+	            FROM quiz_user_state
+	           WHERE attempt_count > 0`
+	args := make([]any, 0, 1)
+	if rangeKey == "7d" {
+		query += ` AND updated_at >= ?`
+		args = append(args, time.Now().Unix()-7*86400)
+	}
+	query += ` GROUP BY profile_id`
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	stats := make(map[string][2]int, len(profiles))
+	for rows.Next() {
+		var id string
+		var done, correct int
+		if err := rows.Scan(&id, &done, &correct); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		stats[id] = [2]int{done, correct}
+	}
+	rows.Close()
+
+	all := make([]qv2LeaderboardRow, 0, len(profiles))
+	for _, p := range profiles {
+		st := stats[p.profileID]
+		row := qv2LeaderboardRow{profile: p, nickname: nicknames[p.profileID], done: st[0], correct: st[1]}
+		if row.done > 0 {
+			row.accuracy = float64(row.correct) / float64(row.done)
+		}
+		all = append(all, row)
+	}
+
+	sort.SliceStable(all, func(i, j int) bool {
+		a, b := all[i], all[j]
+		if sortKey == "accuracy" {
+			aQualified := a.done >= qv2LeaderboardMinAccuracyDone
+			bQualified := b.done >= qv2LeaderboardMinAccuracyDone
+			if aQualified != bQualified {
+				return aQualified
+			}
+			if aQualified {
+				if a.accuracy != b.accuracy {
+					return a.accuracy > b.accuracy
+				}
+				if a.done != b.done {
+					return a.done > b.done
+				}
+				return a.profile.slot < b.profile.slot
+			}
+		}
+		if a.done != b.done {
+			return a.done > b.done
+		}
+		if a.accuracy != b.accuracy {
+			return a.accuracy > b.accuracy
+		}
+		return a.profile.slot < b.profile.slot
+	})
+
+	out := &dto.QuizLeaderboardResp{
+		Range:           rangeKey,
+		Sort:            sortKey,
+		MinAccuracyDone: qv2LeaderboardMinAccuracyDone,
+		Items:           make([]dto.QuizLeaderboardEntryDTO, 0, len(all)),
+	}
+	rank := 0
+	for _, row := range all {
+		if row.done < 1 {
+			// An empty passphrase must not occupy the board.
+			// 没做过题的空口令不得占榜。
+			continue
+		}
+		qualified := true
+		if sortKey == "accuracy" {
+			qualified = row.done >= qv2LeaderboardMinAccuracyDone
+		}
+		entryRank := 0
+		if qualified {
+			rank++
+			entryRank = rank
+		}
+		entry := dto.QuizLeaderboardEntryDTO{
+			Rank:         entryRank,
+			DisplayName:  qv2LeaderboardDisplayName(row.nickname, row.profile.slot, row.profile.maskedKey),
+			MaskedKey:    row.profile.maskedKey,
+			Nickname:     row.nickname,
+			Slot:         row.profile.slot,
+			DoneCount:    row.done,
+			CorrectCount: row.correct,
+			Accuracy:     row.accuracy,
+			Qualified:    qualified,
+			IsMe:         row.profile.profileID == currentProfileID,
+		}
+		out.Items = append(out.Items, entry)
+		if entry.IsMe {
+			me := entry
+			out.Me = &me
+		}
+	}
+	out.TotalActive = len(out.Items)
+	if out.Me == nil {
+		// The caller has not answered a question yet, so it is not in Items; Me still has to
+		// carry its identity and a zero rank.
+		// 调用者还没做过题，因此不在 Items 中；Me 仍要带上它的身份与 0 名次。
+		out.Me = &dto.QuizLeaderboardEntryDTO{
+			Rank:        0,
+			DisplayName: qv2LeaderboardDisplayName(nicknames[currentProfileID], meProfile.slot, meProfile.maskedKey),
+			MaskedKey:   meProfile.maskedKey,
+			Nickname:    nicknames[currentProfileID],
+			Slot:        meProfile.slot,
+			IsMe:        true,
+		}
+	}
+	return out, nil
 }

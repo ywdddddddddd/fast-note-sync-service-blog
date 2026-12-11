@@ -28,7 +28,7 @@ package routers
 // blogQuizV2AssetVer 是脚本 URL 上的版本令牌。手工递增而不是用进程启动时刻：
 // 这份脚本编译在二进制里，但它那一年的 immutable 缓存只在字节真的变化时才值得打破，
 // 一个每次重启都变的令牌会让读者在「根本没碰它」的部署后重新下载一遍。
-const blogQuizV2AssetVer = "q9"
+const blogQuizV2AssetVer = "q10"
 
 // blogQuizV2Script 是工作台的全部交互。
 //
@@ -154,6 +154,33 @@ const blogQuizV2Script = `
     h = h.replace(/\r\n|\r|\n/g, '<br>');
     return h;
   }
+  /* richDoc 在 rich 的安全转义之上补三种块级标记：### 标题、> 引用与 - 列表项。
+     先按行切分、再逐行交给 rich()，因此行内的加粗与对错高亮照旧，而任何原始 HTML
+     都会先被 esc() 转义——AI 返回的文本同样不能直接写进 innerHTML。 */
+  function richDoc(s) {
+    var lines = String(s == null ? '' : s).replace(/\r\n|\r/g, '\n').split('\n');
+    var out = '';
+    var quote = [];
+    function flushQuote() {
+      if (!quote.length) { return; }
+      out += '<blockquote class="qz-ask-quote">' + quote.join('<br>') + '</blockquote>';
+      quote = [];
+    }
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i];
+      if (/^>/.test(ln)) { quote.push(rich(ln.replace(/^>\s?/, ''))); continue; }
+      flushQuote();
+      if (/^#{1,4}\s+/.test(ln)) {
+        out += '<h3 class="qz-ask-h3">' + rich(ln.replace(/^#{1,4}\s+/, '')) + '</h3>';
+      } else if (/^\s*[-*]\s+/.test(ln)) {
+        out += '<div class="qz-ask-li">' + rich(ln.replace(/^\s*[-*]\s+/, '')) + '</div>';
+      } else {
+        out += rich(ln) + '<br>';
+      }
+    }
+    flushQuote();
+    return out;
+  }
   function letters(s) {
     var out = '';
     var t = String(s == null ? '' : s).toUpperCase();
@@ -244,7 +271,7 @@ const blogQuizV2Script = `
   }
 
   var initialTab = String(root.getAttribute('data-initial-tab') || '').trim();
-  if (!/^(home|plan|chapter|exam|search|wrong|fav)$/.test(initialTab)) { initialTab = 'plan'; }
+  if (!/^(home|plan|chapter|exam|search|wrong|fav|rank)$/.test(initialTab)) { initialTab = 'plan'; }
 
   var S = {
     /* 'home' 是默认首页（每日随机 20 题）；/blog/quiz 传入的旧 data-initial-tab="plan" 也落到首页，
@@ -255,7 +282,7 @@ const blogQuizV2Script = `
     boot: null,
     prefs: {
       autoNext: false, shuffleOptions: false, fontSize: 'md',
-      reciteDefault: false, activePlanID: '', themeHint: 'system',
+      reciteDefault: false, activePlanID: '', themeHint: 'system', nickname: '',
       randomConfig: defaultRandomConfig()
     },
     recite: false,
@@ -276,17 +303,19 @@ const blogQuizV2Script = `
       tab: 'wrong', items: [], total: 0, offset: 0, loading: false,
       bank: '', typeStr: '', status: ''
     },
-    ask: { open: false, busy: false, ctrl: null, history: [], qid: '' }
+    ask: { open: false, busy: false, qid: '' },
+    rank: { range: 'all', sort: 'done', data: null, loading: false, error: '' }
   };
 
-  /* 首页底部的 6 项次级纯文字导航条。计划刷题收口为第一项，其余五项紧随其后。 */
+  /* 首页底部的 7 项次级纯文字导航条。计划刷题收口为第一项，其余六项紧随其后。 */
   var TABS = [
     { id: 'plan', label: '计划刷题' },
     { id: 'chapter', label: '章节刷题' },
     { id: 'exam', label: '模拟考场' },
     { id: 'search', label: '专项搜题' },
     { id: 'wrong', label: '错题本', count: 'wrongBookCount' },
-    { id: 'fav', label: '收藏夹', count: 'favoriteCount' }
+    { id: 'fav', label: '收藏夹', count: 'favoriteCount' },
+    { id: 'rank', label: '排行榜' }
   ];
 
   /* 题库里真实出现过的全部 type_str。少一个，计划编辑器与搜题页就永远筛不到那一类题；
@@ -372,6 +401,7 @@ const blogQuizV2Script = `
     S.prefs.reciteDefault = !!pick(p, ['reciteDefault'], false);
     S.prefs.activePlanID = String(pick(p, ['activePlanId', 'activePlanID'], ''));
     S.prefs.themeHint = String(pick(p, ['themeHint'], 'system'));
+    S.prefs.nickname = String(pick(p, ['nickname'], ''));
     if (p && p.randomConfig) {
       S.prefs.randomConfig = normRandomConfig(p.randomConfig);
     } else if (!S.prefs.randomConfig) {
@@ -387,6 +417,7 @@ const blogQuizV2Script = `
       reciteDefault: !!S.prefs.reciteDefault,
       activePlanId: S.prefs.activePlanID || '',
       themeHint: S.prefs.themeHint || 'system',
+      nickname: String(S.prefs.nickname || ''),
       randomConfig: normRandomConfig(S.prefs.randomConfig)
     }).catch(function () {
       toast('设置没能同步到云端，本次仍然生效', true);
@@ -551,6 +582,7 @@ const blogQuizV2Script = `
       case 'search': paintSearch(box); break;
       case 'wrong': paintBoard(box, 'wrong'); break;
       case 'fav': paintBoard(box, 'favorite'); break;
+      case 'rank': paintLeaderboard(box); break;
       default: paintHome(box); break;
     }
   }
@@ -1253,7 +1285,7 @@ const blogQuizV2Script = `
 
   /* ── 7.1 设置 ────────────────────────────────────────────────────── */
 
-  function openSettings() {
+  function openSettings(onClose) {
     var body = el('div');
 
     function toggleRow(label, hint, get, set) {
@@ -1296,6 +1328,29 @@ const blogQuizV2Script = `
       function () { return themeNow(); },
       function (v) { applyTheme(v); savePrefs(); }));
 
+    /* 排行榜昵称：留空就显示脱敏口令。写回点有三个——change、失焦与「完成」——
+       因为手机上输入完直接点完成时不会先触发 blur。 */
+    var nickField = el('div', 'qz-field');
+    nickField.appendChild(el('span', 'qz-label', '排行榜昵称'));
+    var nickIn = el('input', 'qz-input');
+    nickIn.type = 'text';
+    nickIn.maxLength = 16;
+    nickIn.placeholder = '留空则显示脱敏口令';
+    nickIn.value = S.prefs.nickname || '';
+    var nickPromise = null;
+    function commitNickname() {
+      var v = String(nickIn.value || '').trim().slice(0, 16);
+      nickIn.value = v;
+      if (S.prefs.nickname === v) { return nickPromise; }
+      S.prefs.nickname = v;
+      nickPromise = savePrefs();
+      return nickPromise;
+    }
+    on(nickIn, 'change', commitNickname);
+    on(nickIn, 'blur', commitNickname);
+    nickField.appendChild(nickIn);
+    body.appendChild(nickField);
+
     var hint = el('p', 'qz-sub');
     hint.textContent = '快捷键：1–5 / A–E 选项，Enter 确认或下一题，左右方向键切题，' +
       '空格 展开解析，S 收藏，G 答题卡，Esc 退出。';
@@ -1322,7 +1377,17 @@ const blogQuizV2Script = `
     foot.appendChild(close);
 
     var d = dialog('设置', body, foot);
-    on(close, 'click', function () { d.close(); });
+    on(close, 'click', function () {
+      var p = commitNickname();
+      d.close();
+      if (typeof onClose === 'function') {
+        if (p && typeof p.then === 'function') {
+          p.then(onClose, onClose);
+        } else {
+          onClose();
+        }
+      }
+    });
   }
 
   /* pillField 是「一行药丸」的通用写法：字号与主题共用它。
@@ -1957,7 +2022,7 @@ const blogQuizV2Script = `
       card.type = 'button';
       card.appendChild(el('span', 'qz-bank-t', b.name));
       card.appendChild(el('span', 'qz-bank-n',
-        b.done + ' / ' + b.total + ' 题' + (b.done ? ' · ' + pct(b.correct, b.done) + '%' : '')));
+        b.done + ' / ' + b.total + ' 题' + (b.done ? ' · 正确率 ' + pct(b.correct, b.done) + '%' : '')));
       var bar = el('div', 'qz-bar is-thin');
       var fill = el('i');
       fill.style.width = pct(b.done, b.total) + '%';
@@ -2044,8 +2109,8 @@ const blogQuizV2Script = `
       meta.appendChild(document.createTextNode(done + '/' + total));
       if (done) {
         meta.appendChild(withBadge
-          ? el('span', 'qz-badge is-ok', pct(correct, done) + '%')
-          : el('span', null, pct(correct, done) + '%'));
+          ? el('span', 'qz-badge is-ok', '正确率 ' + pct(correct, done) + '%')
+          : el('span', null, '正确率 ' + pct(correct, done) + '%'));
       }
       if (wrong) { meta.appendChild(el('span', 'qz-badge is-bad', '错 ' + wrong)); }
       return meta;
@@ -2229,6 +2294,8 @@ const blogQuizV2Script = `
     q.difficulty = num(pick(o, ['difficulty'], 0), 0);
     q.dupSchoolCount = num(pick(o, ['dupSchoolCount'], 0), 0);
     q.dupSchools = arr(pick(o, ['dupSchools'], []));
+    /* 服务端已按题缓存过全站共享解析时下发 hasAiExplain；按钮据此直接显示「查看」。 */
+    q.hasAiExplain = !!pick(o, ['hasAiExplain'], false);
 
     var g = o.group || null;
     q.group = String(g ? pick(g, ['sharedStem'], '') : pick(o, ['groupStem', 'caseStem'], ''));
@@ -2681,9 +2748,12 @@ const blogQuizV2Script = `
       return;
     }
 
-    var ask = el('button', 'qz-btn is-sm is-soft', '问 AI');
+    /* 解析全站共享：已经生成过的题直接标「查看」，不再走生成等待；
+       首次生成成功后由 markExplainCached 就地换掉这一个按钮。 */
+    var ask = el('button', 'qz-btn is-sm is-soft' + (q.hasAiExplain ? ' is-cached' : ''),
+      q.hasAiExplain ? '查看 AI 解析（已有）' : '问 AI');
     ask.type = 'button';
-    on(ask, 'click', function () { openAsk(q); });
+    on(ask, 'click', function () { openExplain(q, ask); });
     row.appendChild(ask);
 
     var next = el('button', 'qz-btn is-primary', last ? '完成本轮' : '下一题');
@@ -2908,14 +2978,6 @@ const blogQuizV2Script = `
 
     if (q.groupType === 'a3a4' && q.group) { card.appendChild(caseBlock(q)); }
     if (q.groupType === 'b1' && q.groupOptions.length) { card.appendChild(poolBlock(q)); }
-
-    /* 新 3 库的 A3/A4 在源导出里没有共用病例前缀（group 为空）。不提示的话，读者会以为
-       页面漏渲染了病例；这里只补一行淡色说明，不加图标、不做折叠。老库的单个降级题是
-       A2型题，不含 A3/A4 字样，因此不会被这条提示误伤。 */
-    if (!q.group && /A3|A4/.test(q.typeStr)) {
-      card.appendChild(el('div', 'qz-case-hint',
-        '此 A3/A4 题原导出未含共用病例前缀，部分病例线索可查看解析'));
-    }
 
     var stem = el('div', 'qz-qstem');
     stem.innerHTML = rich(q.stem);
@@ -5388,11 +5450,172 @@ const blogQuizV2Script = `
   }
 
 
-  /* ── 18. 问问道 AI 抽屉 ───────────────────────────────────────────
-     流式追问。桌面从右侧滑出，手机是底部半屏。
-     首轮自动带上题干、选项、答案与解析——读者点这个按钮时想问的永远是「这道题」，
-     让他再复述一遍题目是把成本推回给了用户。追问沿用同一份 history，所以「那 B 为什么错」
-     这种指代能被模型接住。 */
+  /* ── 17.7 排行榜 ──────────────────────────────────────────────────
+     只读服务端聚合出来的名次。两个维度（做题总数 / 正确率）与两个时间范围（全部 / 近 7 天）
+     都是查询参数，切换就重拉：浏览器不自己排序，否则两端的口径迟早会分叉。 */
+
+  function rankMe() {
+    var d = S.rank.data || {};
+    if (d.me && typeof d.me === 'object') { return d.me; }
+    var items = arr(d.items);
+    for (var i = 0; i < items.length; i++) {
+      if (items[i] && items[i].isMe) { return items[i]; }
+    }
+    return {};
+  }
+
+  function rankName(it) {
+    return String(pick(it, ['displayName', 'nickname', 'maskedKey'], '匿名读者'));
+  }
+
+  /* 有昵称时副行显示脱敏口令：昵称是自选的，口令才是读者能对上号的那个标识。 */
+  function rankSub(it) {
+    if (!String(pick(it, ['nickname'], '')).trim()) { return ''; }
+    return String(pick(it, ['maskedKey'], '')).trim();
+  }
+
+  function rankReason(me) {
+    var rank = num(pick(me, ['rank'], 0), 0);
+    if (rank > 0) { return '第 ' + rank + ' 名'; }
+    if (S.rank.sort === 'accuracy' && num(pick(me, ['doneCount', 'done'], 0), 0) < 20) {
+      return '满 20 题计入正确率榜';
+    }
+    return '暂未上榜';
+  }
+
+  function rankRow(it) {
+    var rank = num(pick(it, ['rank'], 0), 0);
+    var row = el('div', 'qz-rank-row' + (it.isMe ? ' is-me' : ''));
+    row.appendChild(el('span', 'qz-rank-num' + (rank >= 1 && rank <= 3 ? ' is-top' : ''),
+      rank > 0 ? String(rank) : '—'));
+
+    var who = el('div', 'qz-rank-who');
+    var line = el('div', 'qz-rank-name');
+    line.appendChild(el('span', null, rankName(it)));
+    if (it.isMe) { line.appendChild(el('span', 'qz-badge is-ok', '我')); }
+    who.appendChild(line);
+    var sub = rankSub(it);
+    if (sub) { who.appendChild(el('span', 'qz-dim qz-rank-sub', sub)); }
+    row.appendChild(who);
+
+    var stats = el('div', 'qz-rank-stat');
+    stats.appendChild(el('span', null, num(pick(it, ['doneCount', 'done'], 0), 0) + ' 题'));
+    stats.appendChild(el('span', null,
+      '正确率 ' + accPct(pick(it, ['accuracy', 'acc'], 0)) + '%'));
+    row.appendChild(stats);
+    return row;
+  }
+
+  function paintRankList(host) {
+    clear(host);
+    if (S.rank.loading) { loading(host, '读取排行榜'); return; }
+    if (S.rank.error) {
+      host.appendChild(emptyBox('排行榜没能加载', S.rank.error));
+      var again = el('button', 'qz-btn is-sm is-soft', '重试');
+      again.type = 'button';
+      on(again, 'click', fetchRank);
+      host.appendChild(again);
+      return;
+    }
+    var d = S.rank.data;
+    if (!d) { loading(host, '读取排行榜'); return; }
+    var items = arr(d.items);
+    if (!items.length) {
+      host.appendChild(emptyBox('还没有名次', '当前时间范围内还没有作答记录'));
+      return;
+    }
+    var qualified = [], unqualified = [];
+    items.forEach(function (it) {
+      if (!it) { return; }
+      if (it.qualified === false) { unqualified.push(it); } else { qualified.push(it); }
+    });
+    qualified.forEach(function (it) { host.appendChild(rankRow(it)); });
+    /* 正确率榜只收满 20 题的读者；未满的仍然列出来，但用一条分隔线说明它们不计名次。 */
+    if (S.rank.sort === 'accuracy' && unqualified.length) {
+      host.appendChild(el('div', 'qz-rank-div', '未满 20 题（暂不计入正确率排名）'));
+      unqualified.forEach(function (it) { host.appendChild(rankRow(it)); });
+    }
+  }
+
+  function fetchRank() {
+    S.rank.loading = true;
+    S.rank.error = '';
+    paintView();
+    apiGet(API + '/leaderboard?range=' + encodeURIComponent(S.rank.range) +
+      '&sort=' + encodeURIComponent(S.rank.sort)).then(function (r) {
+      S.rank.loading = false;
+      S.rank.data = r || {};
+      if (S.tab === 'rank') { paintView(); }
+    }).catch(function (err) {
+      S.rank.loading = false;
+      S.rank.error = (err && err.message) || '网络异常';
+      if (S.tab === 'rank') { paintView(); }
+    });
+  }
+
+  function setRankFilter(key, v) {
+    if (S.rank[key] === v) { return; }
+    S.rank[key] = v;
+    S.rank.data = null;
+    S.rank.error = '';
+    fetchRank();
+  }
+
+  function paintLeaderboard(host) {
+    host.appendChild(subTop('排行榜'));
+
+    var me = rankMe();
+    var meCard = el('div', 'qz-card qz-rank-me');
+    meCard.appendChild(el('span', 'qz-eyebrow', '我的排名'));
+    var head = el('div', 'qz-rank-me-top');
+    var who = el('div', 'qz-rank-me-who');
+    who.appendChild(el('span', 'qz-rank-me-name', rankName(me)));
+    var sub = rankSub(me);
+    if (sub) { who.appendChild(el('span', 'qz-dim', sub)); }
+    head.appendChild(who);
+    head.appendChild(el('span', 'qz-rank-me-pos', rankReason(me)));
+    meCard.appendChild(head);
+
+    var stats = el('div', 'qz-rank-me-stats');
+    stats.appendChild(el('span', null, num(pick(me, ['doneCount', 'done'], 0), 0) + ' 题'));
+    stats.appendChild(el('span', null,
+      '正确率 ' + accPct(pick(me, ['accuracy', 'acc'], 0)) + '%'));
+    var nick = el('button', 'qz-btn is-sm is-soft', '改昵称');
+    nick.type = 'button';
+    on(nick, 'click', function () {
+      openSettings(function () {
+        if (S.tab === 'rank') { S.rank.data = null; paintView(); }
+      });
+    });
+    stats.appendChild(nick);
+    meCard.appendChild(stats);
+    host.appendChild(meCard);
+
+    var bar = el('div', 'qz-rank-bar');
+    bar.appendChild(pillField('排序', [['done', '做题总数'], ['accuracy', '正确率']],
+      function () { return S.rank.sort; },
+      function (v) { setRankFilter('sort', v); }));
+    bar.appendChild(pillField('范围', [['all', '全部'], ['7d', '近 7 天']],
+      function () { return S.rank.range; },
+      function (v) { setRankFilter('range', v); }));
+    host.appendChild(bar);
+
+    var list = el('div', 'qz-card qz-rank-list');
+    host.appendChild(list);
+    paintRankList(list);
+
+    /* 首屏先画加载态、下一帧再发请求：在 paintView 里面同步再 paintView 一次
+       会把正在构建的这棵子树整个换掉。 */
+    if (!S.rank.data && !S.rank.loading && !S.rank.error) {
+      S.rank.loading = true;
+      setTimeout(fetchRank, 0);
+    }
+  }
+
+  /* ── 18. 全站共享 AI 解析抽屉 ─────────────────────────────────────
+     解析由服务端按题生成一次并全站共享，因此这里彻底关闭了追问：没有输入框、没有发送与
+     中止键，抽屉底部只留一条只读说明。额度只花在第一次生成上，之后每个读者拿到的都是
+     同一份缓存。桌面从右侧滑出，手机是底部半屏。 */
 
   var askNode = null;
 
@@ -5401,10 +5624,10 @@ const blogQuizV2Script = `
     var drawer = el('div', 'qz-drawer qz-float');
     drawer.id = 'qz-ask';
     drawer.setAttribute('role', 'dialog');
-    drawer.setAttribute('aria-label', '问问道 AI');
+    drawer.setAttribute('aria-label', 'AI 解题思路');
 
     var h = el('div', 'qz-drawer-h');
-    h.appendChild(document.createTextNode('问问道 AI'));
+    h.appendChild(document.createTextNode('AI 解题思路'));
     var hActs = el('div', 'qz-drawer-h-acts');
     var tipBtn = el('button', 'qz-tip-link', '赞赏支持');
     tipBtn.type = 'button';
@@ -5420,52 +5643,20 @@ const blogQuizV2Script = `
     body.id = 'qz-ask-body';
     drawer.appendChild(body);
 
-    var foot = el('div', 'qz-drawer-f');
-    var ta = el('textarea', 'qz-textarea');
-    ta.id = 'qz-ask-in';
-    ta.rows = 1;
-    ta.placeholder = '继续追问，例如「B 为什么错」';
-    on(ta, 'keydown', function (e) {
-      if (e.key === 'Enter' && !e.shiftKey) {
-        if (e.preventDefault) { e.preventDefault(); }
-        sendFromInput();
-      }
-    });
-    foot.appendChild(ta);
-
-    var send = el('button', 'qz-btn is-primary is-sm', '发送');
-    send.type = 'button';
-    on(send, 'click', sendFromInput);
-    foot.appendChild(send);
-
-    var stop = el('button', 'qz-btn is-sm is-danger', '中止');
-    stop.type = 'button';
-    on(stop, 'click', function () {
-      if (S.ask.ctrl) {
-        try { S.ask.ctrl.abort(); } catch (e) {}
-      }
-    });
-    foot.appendChild(stop);
+    var foot = el('div', 'qz-drawer-f is-readonly');
+    foot.appendChild(el('span', 'qz-ask-foot-note',
+      '全站共享解析 · 每题仅首次生成一次，已关闭追问窗口以节省额度'));
     drawer.appendChild(foot);
 
     document.body.appendChild(drawer);
     askNode = drawer;
-
-    function sendFromInput() {
-      var text = (ta.value || '').trim();
-      if (!text) { return; }
-      ta.value = '';
-      askSend(text, text);
-    }
     return drawer;
   }
 
   function closeAskNow() {
-    if (S.ask.ctrl) {
-      try { S.ask.ctrl.abort(); } catch (e) {}
-      S.ask.ctrl = null;
-    }
     S.ask.open = false;
+    S.ask.busy = false;
+    S.ask.qid = '';
     var node = askNode;
     askNode = null;
     if (node && node.parentNode) { node.parentNode.removeChild(node); }
@@ -5477,172 +5668,106 @@ const blogQuizV2Script = `
     askNode = null;
     node.classList.remove('is-open');
     S.ask.open = false;
-    if (S.ask.ctrl) {
-      try { S.ask.ctrl.abort(); } catch (e) {}
-      S.ask.ctrl = null;
-    }
+    S.ask.busy = false;
+    /* 抽屉实例被清理，下次打开任何一题都要重新拉取：留着 qid 会让同一个按钮
+       第二次打开时对着一个空抽屉直接 return。 */
+    S.ask.qid = '';
     setTimeout(function () {
       if (node.parentNode) { node.parentNode.removeChild(node); }
     }, 340);
   }
 
-  function askContext(q) {
-    var lines = [];
-    lines.push('题目：' + q.stem);
-    var opts = q.optionList && q.optionList.length ? q.optionList : q.groupOptions;
-    for (var i = 0; i < opts.length; i++) {
-      lines.push((opts[i].key || String.fromCharCode(65 + i)) + '. ' + opts[i].text);
+  /* markExplainCached 就地改按钮：首次生成成功后不该整条底栏重建，
+     否则读者正在读的解析会跳一下。 */
+  function markExplainCached(q, btn) {
+    q.hasAiExplain = true;
+    if (!btn) { return; }
+    btn.textContent = '查看 AI 解析（已有）';
+    btn.className = 'qz-btn is-sm is-soft is-cached';
+  }
+
+  function askMetaRow(r) {
+    var row = el('div', 'qz-ask-meta');
+    if (r && r.verified) { row.appendChild(el('span', 'qz-badge is-ok', '已通过答案一致性自验证')); }
+    row.appendChild(el('span', 'qz-badge',
+      r && r.cached ? '全站共享缓存' : '首次生成已全站共享'));
+    if (r && r.model) { row.appendChild(el('span', 'qz-dim', String(r.model))); }
+    return row;
+  }
+
+  function paintExplain(q, btn, r) {
+    var body = qs('#qz-ask-body');
+    if (!body) { return; }
+    clear(body);
+    body.appendChild(askMetaRow(r));
+    var ans = el('div', 'qz-ask-a');
+    ans.innerHTML = richDoc(r && r.content);
+    body.appendChild(ans);
+    body.scrollTop = 0;
+    markExplainCached(q, btn);
+  }
+
+  function explainFail(q, btn, err) {
+    var body = qs('#qz-ask-body');
+    if (!body) { return; }
+    clear(body);
+    body.appendChild(el('p', 'qz-dim',
+      '解析没能生成：' + ((err && err.message) || '网络异常')));
+    var retry = el('button', 'qz-btn is-sm is-soft', '重试');
+    retry.type = 'button';
+    on(retry, 'click', function () { loadExplain(q, btn, false); });
+    body.appendChild(retry);
+  }
+
+  /* loadExplain 是唯一发请求的地方。cached 为 true 时先走 GET：已经生成过的题立刻渲染，
+     不占生成等待；若服务端意外回了未缓存，再回退到 POST 生成一次。 */
+  function loadExplain(q, btn, cached) {
+    if (!q || !q.qid) { return; }
+    var body = qs('#qz-ask-body');
+    if (!body) { return; }
+    clear(body);
+    var stage = el('div', 'qz-ask-stage');
+    stage.appendChild(el('span', 'qz-dot'));
+    stage.appendChild(el('span', 'qz-dot'));
+    stage.appendChild(el('span', 'qz-dot'));
+    stage.appendChild(document.createTextNode(cached
+      ? ' 正在读取全站共享解析…'
+      : ' 正在按答案归因与自验证规则生成讲解，约需 10–25 秒…'));
+    body.appendChild(stage);
+    S.ask.busy = true;
+
+    var qid = q.qid;
+    function done(r) {
+      S.ask.busy = false;
+      if (S.ask.qid !== qid) { return; }
+      if (r && r.cached && r.content) { paintExplain(q, btn, r); return; }
+      if (cached) { loadExplain(q, btn, false); return; }
+      paintExplain(q, btn, r || {});
     }
-    if (q.answer) { lines.push('答案：' + q.answer); }
-    if (q.explain) { lines.push('解析：' + q.explain); }
-    return lines.join('\n');
+    function fail(err) {
+      S.ask.busy = false;
+      if (S.ask.qid !== qid) { return; }
+      explainFail(q, btn, err);
+    }
+    if (cached) {
+      apiGet(API + '/questions/ai-explain?qid=' + encodeURIComponent(qid)).then(done).catch(fail);
+      return;
+    }
+    apiPost(API + '/questions/ai-explain', { qid: qid }).then(done).catch(fail);
   }
 
-  function openAsk(q) {
-    guardAITip(function () { doOpenAsk(q); });
-  }
-
-  function doOpenAsk(q) {
+  function doOpenExplain(q, btn) {
     ensureAsk();
     raf2(function () { if (askNode) { askNode.classList.add('is-open'); } });
     S.ask.open = true;
     if (S.ask.qid === q.qid) { return; }
     S.ask.qid = q.qid;
-    S.ask.history = [];
-    var body = qs('#qz-ask-body');
-    clear(body);
-    var shown = '请讲解这道题：为什么这个答案是对的，其它选项错在哪里？';
-    askSend(shown + '\n\n' + askContext(q), shown);
+    loadExplain(q, btn, !!q.hasAiExplain);
   }
 
-  function askSend(text, shown) {
-    var body = qs('#qz-ask-body');
-    if (!body) { return; }
-    if (S.ask.busy) { toast('上一个问题还在回答'); return; }
-
-    body.appendChild(el('div', 'qz-ask-q', shown || text));
-    var stage = el('div', 'qz-ask-stage');
-    stage.appendChild(el('span', 'qz-dot'));
-    stage.appendChild(el('span', 'qz-dot'));
-    stage.appendChild(el('span', 'qz-dot'));
-    stage.appendChild(document.createTextNode(' 正在检索笔记…'));
-    body.appendChild(stage);
-
-    var ans = el('div', 'qz-ask-a');
-    body.appendChild(ans);
-    var srcBox = el('div', 'qz-ask-src');
-    body.appendChild(srcBox);
-    body.scrollTop = body.scrollHeight;
-
-    S.ask.busy = true;
-    S.ask.ctrl = window.AbortController ? new AbortController() : null;
-    var answerText = '';
-
-    function finish(errMsg) {
-      S.ask.busy = false;
-      if (stage.parentNode) { stage.parentNode.removeChild(stage); }
-      if (errMsg) { ans.appendChild(el('p', 'qz-dim', errMsg)); }
-      if (answerText) {
-        S.ask.history.push({ role: 'user', content: text });
-        S.ask.history.push({ role: 'assistant', content: answerText });
-        if (S.ask.history.length > 12) { S.ask.history = S.ask.history.slice(-12); }
-      }
-      body.scrollTop = body.scrollHeight;
-    }
-
-    function handle(ev) {
-      var t = ev && ev.type;
-      if (t === 'retrieval') {
-        stage.textContent = ev.stage || '正在检索笔记…';
-      } else if (t === 'delta') {
-        answerText += String(ev.text || '');
-        ans.innerHTML = rich(answerText);
-        body.scrollTop = body.scrollHeight;
-      } else if (t === 'citations') {
-        renderCitations(srcBox, arr(ev.citations));
-      } else if (t === 'done') {
-        if (ev.text && !answerText) {
-          answerText = String(ev.text);
-          ans.innerHTML = rich(answerText);
-        }
-      } else if (t === 'error') {
-        finish(ev.message || '回答中断');
-      }
-    }
-
-    function frame(raw) {
-      var lines = raw.split('\n');
-      var data = [];
-      for (var i = 0; i < lines.length; i++) {
-        var ln = lines[i];
-        if (ln.indexOf('data:') === 0) {
-          data.push(ln.slice(5).replace(/^\s/, ''));
-        }
-      }
-      if (!data.length) { return; }
-      var obj = null;
-      try { obj = JSON.parse(data.join('\n')); } catch (e) { return; }
-      handle(obj);
-    }
-
-    var opt = {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ question: text, history: S.ask.history.slice(-8) })
-    };
-    if (S.ask.ctrl) { opt.signal = S.ask.ctrl.signal; }
-
-    fetch('/api/blog/ask', opt).then(function (res) {
-      var ct = res.headers.get('content-type') || '';
-      if (ct.indexOf('text/event-stream') < 0) {
-        return res.text().then(function (t) {
-          var msg = t;
-          try {
-            var j = JSON.parse(t);
-            msg = j.error || j.message || t;
-          } catch (e) {}
-          finish(msg || ('HTTP ' + res.status));
-        });
-      }
-      if (!res.body || !res.body.getReader) {
-        finish('这个浏览器不支持流式回答，请换一个浏览器');
-        return;
-      }
-      var reader = res.body.getReader();
-      var dec = new TextDecoder('utf-8');
-      var buf = '';
-      function pump() {
-        return reader.read().then(function (r) {
-          if (r.done) { finish(''); return; }
-          buf += dec.decode(r.value, { stream: true });
-          var parts = buf.split('\n\n');
-          buf = parts.pop();
-          for (var i = 0; i < parts.length; i++) { frame(parts[i]); }
-          return pump();
-        });
-      }
-      return pump();
-    }).catch(function (err) {
-      if (err && err.name === 'AbortError') { finish('已中止'); return; }
-      finish(err && err.message ? err.message : '网络异常，稍后再试');
-    });
-  }
-
-  function renderCitations(host, items) {
-    if (!host || !items.length) { return; }
-    clear(host);
-    for (var i = 0; i < items.length; i++) {
-      var c = items[i] || {};
-      var url = String(pick(c, ['url', 'targetUrl'], ''));
-      if (!url) { continue; }
-      var a = el('a', null, '[' + num(pick(c, ['index'], i + 1), i + 1) + '] ' +
-        String(pick(c, ['title'], '笔记')));
-      a.href = url;
-      a.target = '_blank';
-      a.rel = 'noopener';
-      host.appendChild(a);
-    }
+  function openExplain(q, btn) {
+    if (q.hasAiExplain) { doOpenExplain(q, btn); return; }
+    guardAITip(function () { doOpenExplain(q, btn); });
   }
 
   /* ── 19. 键盘与手势 ────────────────────────────────────────────── */

@@ -134,6 +134,20 @@ type AskTurn struct {
 	Content string `json:"content"`
 }
 
+// AskDirectMessage is one turn of a direct (non-RAG) conversation. Roles follow the OpenAI
+// convention: "system", "user" or "assistant".
+//
+// Unlike AskTurn it is built by the service rather than received from the browser, so it carries
+// no sanitising contract; the caller decides what a conversation contains.
+//
+// AskDirectMessage 是直连（非检索）对话中的一轮消息。角色沿用 OpenAI 约定：system、user 或 assistant。
+//
+// 与 AskTurn 不同，它由服务层构造而不是来自浏览器，因此不承担清洗契约；对话内容由调用方决定。
+type AskDirectMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
 // askHistoryMaxTurns bounds how much conversation is replayed: the last four exchanges.
 //
 // Four is enough for a follow-up chain ("它是什么" → "有什么并发症" → "怎么处理" → "预后呢")
@@ -1523,20 +1537,37 @@ func askDirectCallRoute(ctx context.Context, r AskRoute, msgs []upstreamMessage)
 	return text, nil
 }
 
-// AskDirectCompletion sends a single non-RAG system+user prompt through the configured OpenAI-
-// compatible routes with automatic retries, ExtraBody forwarding and route failover.
+// AskDirectChat sends a whole conversation through the configured OpenAI-compatible routes with
+// automatic retries, ExtraBody forwarding and route failover. Blank messages are dropped; a nil
+// temperature leaves each route's own setting untouched.
 //
-// AskDirectCompletion 直接把一对 system+user 提示词送入已配置的 OpenAI 兼容线路，复用重试、
-// ExtraBody 透传、自定义头替换与多线路故障转移，供刷题 AI 诊断等场景使用。
-func AskDirectCompletion(ctx context.Context, routes []AskRoute, systemPrompt, userPrompt string, maxTokens int) (text string, model string, err error) {
+// AskDirectChat 把一整段对话送入已配置的 OpenAI 兼容线路，复用重试、ExtraBody 透传与多线路故障转移。
+// 空白消息会被丢弃；temperature 为 nil 时保留各线路自身的配置。
+func AskDirectChat(ctx context.Context, routes []AskRoute, messages []AskDirectMessage, maxTokens int, temperature *float64) (text string, model string, err error) {
+	msgs := make([]upstreamMessage, 0, len(messages))
+	for _, m := range messages {
+		role := strings.TrimSpace(m.Role)
+		content := strings.TrimSpace(m.Content)
+		if role == "" || content == "" {
+			continue
+		}
+		msgs = append(msgs, upstreamMessage{Role: role, Content: content})
+	}
+	if len(msgs) == 0 {
+		return "", "", fmt.Errorf("no messages to send")
+	}
+	return askDirectChatMessages(ctx, routes, msgs, maxTokens, temperature)
+}
+
+// askDirectChatMessages is the shared failover loop behind AskDirectChat. It takes already-built
+// upstream messages so the prompt assembly stays in one place and the loop stays one loop.
+//
+// askDirectChatMessages 是 AskDirectChat 背后的故障转移循环。它接收已构造好的上游消息，
+// 使提示词组装留在一个地方、循环也只有一个。
+func askDirectChatMessages(ctx context.Context, routes []AskRoute, msgs []upstreamMessage, maxTokens int, temperature *float64) (text string, model string, err error) {
 	if len(routes) == 0 {
 		return "", "", fmt.Errorf("no AI routes configured")
 	}
-	msgs := make([]upstreamMessage, 0, 2)
-	if s := strings.TrimSpace(systemPrompt); s != "" {
-		msgs = append(msgs, upstreamMessage{Role: "system", Content: s})
-	}
-	msgs = append(msgs, upstreamMessage{Role: "user", Content: strings.TrimSpace(userPrompt)})
 
 	var lastErr error
 	for _, route := range routes {
@@ -1549,6 +1580,10 @@ func AskDirectCompletion(ctx context.Context, routes []AskRoute, systemPrompt, u
 		r := route
 		if maxTokens > 0 {
 			r.MaxTokens = maxTokens
+		}
+		if temperature != nil {
+			v := *temperature
+			r.Temperature = &v
 		}
 		attempts := 1 + r.Retries
 		if attempts < 1 {
@@ -1585,6 +1620,20 @@ func AskDirectCompletion(ctx context.Context, routes []AskRoute, systemPrompt, u
 		return "", "", lastErr
 	}
 	return "", "", fmt.Errorf("no usable AI routes configured")
+}
+
+// AskDirectCompletion sends a single non-RAG system+user prompt through the configured OpenAI-
+// compatible routes with automatic retries, ExtraBody forwarding and route failover.
+//
+// AskDirectCompletion 直接把一对 system+user 提示词送入已配置的 OpenAI 兼容线路，复用重试、
+// ExtraBody 透传、自定义头替换与多线路故障转移，供刷题 AI 诊断等场景使用。
+func AskDirectCompletion(ctx context.Context, routes []AskRoute, systemPrompt, userPrompt string, maxTokens int) (text string, model string, err error) {
+	messages := make([]AskDirectMessage, 0, 2)
+	if s := strings.TrimSpace(systemPrompt); s != "" {
+		messages = append(messages, AskDirectMessage{Role: "system", Content: s})
+	}
+	messages = append(messages, AskDirectMessage{Role: "user", Content: strings.TrimSpace(userPrompt)})
+	return AskDirectChat(ctx, routes, messages, maxTokens, nil)
 }
 
 // askHTTPClient is shared so keep-alive connections are reused across questions.

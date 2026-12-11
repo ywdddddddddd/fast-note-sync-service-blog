@@ -717,10 +717,6 @@ html.dark .qz-textarea{color-scheme:dark}
   margin:0 0 1rem;overflow-wrap:anywhere;word-break:break-word;
 }
 .qz-qstem strong{font-weight:600}
-/* A3/A4 缺共用病例前缀时的轻量说明：一行淡色小字，不加图标、不做折叠。
-   字号走 --qz-fs-1（乘 --qz-scale，字号开关对它同样生效），颜色走 --muted-foreground，
-   三条主题轨道自动跟随，因此不需要再写一条 html.dark 覆盖。 */
-.qz-case-hint{margin:0 0 .55rem;font-size:var(--qz-fs-1);line-height:1.6;color:var(--muted-foreground)}
 /* 覆盖浏览器默认的刺眼荧光黄 #ffff00：解析、题干、搜题与 AI 抽屉统一走苍绿淡底；
    对错标记（（A对）/（B错））各自走局部语义色，浅色与双轨暗色共用同一套三轨变量。 */
 .fns-quiz mark,#qz-imm mark,.qz-float mark{
@@ -996,6 +992,36 @@ html.dark .qz-textarea{color-scheme:dark}
 .qz-ask-src a{font-size:var(--qz-fs-1);color:var(--muted-foreground);text-decoration:none;
   border:1px solid var(--border);border-radius:.35rem;padding:.05rem .35rem}
 .qz-ask-src a:hover{color:var(--foreground)}
+/* 已生成过的解析：按钮换成「查看」，不再走生成等待。 */
+.qz-btn.is-cached{
+  border-color:color-mix(in srgb,var(--qz-ok) 38%,var(--border));
+  background:var(--qz-ok-soft);color:var(--qz-ok);
+}
+/* 抽屉底部是只读说明，不再是输入行：追问已关闭，额度只花在首次生成上。 */
+.qz-drawer-f.is-readonly{align-items:center;justify-content:center}
+.qz-ask-foot-note{
+  font-size:var(--qz-fs-1);line-height:1.6;color:var(--muted-foreground);
+  text-align:center;overflow-wrap:anywhere;
+}
+.qz-ask-meta{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;margin:0 0 .7rem}
+.qz-ask-h3{
+  margin:.9rem 0 .45rem;font-size:var(--qz-fs-3);font-weight:600;
+  line-height:1.45;letter-spacing:-.01em;
+}
+.qz-ask-quote{
+  margin:.35rem 0 .6rem;padding:.45rem .7rem;
+  border-left:2px solid var(--border);border-radius:0 .45rem .45rem 0;
+  background:color-mix(in srgb,var(--foreground) 4%,transparent);
+  color:var(--muted-foreground);font-size:var(--qz-fs-2);line-height:1.7;
+}
+.qz-ask-li{
+  position:relative;padding-left:1rem;margin:.18rem 0;
+  font-size:var(--qz-fs-2);line-height:1.7;
+}
+.qz-ask-li::before{
+  content:"";position:absolute;left:.25rem;top:.72em;width:.3rem;height:.3rem;
+  border-radius:999px;background:var(--muted-foreground);
+}
 
 /* 浮层菜单（顶栏「更多」）：极简一列，进出都有过渡。 */
 .qz-menu{
@@ -1206,6 +1232,47 @@ html.dark .qz-textarea{color-scheme:dark}
 .qz-ai-meta{margin-top:.55rem;font-size:var(--qz-fs-1);color:var(--muted-foreground)}
 .qz-ai-cta{display:flex;flex-direction:column;align-items:flex-start;gap:.75rem}
 
+/* ── 排行榜 ────────────────────────────────────────────────────────── */
+.qz-rank-me{display:flex;flex-direction:column;gap:.65rem}
+.qz-rank-me-top{display:flex;align-items:flex-start;gap:.6rem;flex-wrap:wrap}
+.qz-rank-me-who{display:flex;flex-direction:column;gap:.1rem;flex:1 1 10rem;min-width:0}
+.qz-rank-me-name{font-size:var(--qz-fs-3);font-weight:600;line-height:1.4;overflow-wrap:anywhere}
+.qz-rank-me-pos{
+  flex:0 0 auto;font-size:var(--qz-fs-2);font-weight:600;line-height:1.5;
+  color:var(--graph-accent);font-variant-numeric:tabular-nums;
+}
+.qz-rank-me-stats{
+  display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;
+  font-size:var(--qz-fs-1);color:var(--muted-foreground);
+}
+.qz-rank-me-stats .qz-btn{margin-left:auto}
+.qz-rank-bar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.6rem;margin:0 0 1rem}
+.qz-rank-list{display:flex;flex-direction:column;gap:.15rem}
+.qz-rank-row{
+  display:flex;align-items:center;gap:.6rem;min-width:0;
+  padding:.55rem .15rem;border-radius:.6rem;
+}
+.qz-rank-row.is-me{background:color-mix(in srgb,var(--graph-accent) 8%,transparent)}
+.qz-rank-num{
+  flex:0 0 2rem;text-align:center;font-size:var(--qz-fs-2);font-weight:600;
+  color:var(--muted-foreground);font-variant-numeric:tabular-nums;
+}
+.qz-rank-num.is-top{color:var(--graph-accent)}
+.qz-rank-who{display:flex;flex-direction:column;gap:.1rem;flex:1 1 8rem;min-width:0}
+.qz-rank-name{
+  display:flex;align-items:center;gap:.3rem;flex-wrap:wrap;
+  font-size:var(--qz-fs-2);line-height:1.5;overflow-wrap:anywhere;
+}
+.qz-rank-sub{font-size:var(--qz-fs-1);line-height:1.5;overflow-wrap:anywhere}
+.qz-rank-stat{
+  flex:0 0 auto;display:flex;flex-direction:column;align-items:flex-end;gap:.1rem;
+  font-size:var(--qz-fs-1);color:var(--muted-foreground);font-variant-numeric:tabular-nums;
+}
+.qz-rank-div{
+  margin:.45rem 0 .2rem;padding:.35rem .15rem 0;border-top:1px dashed var(--border);
+  font-size:var(--qz-fs-1);color:var(--muted-foreground);line-height:1.6;
+}
+
 /* ── 首次 AI 打赏提醒弹窗 ───────────────────────────────────────────── */
 .qz-tip-body{display:flex;flex-direction:column;align-items:center;gap:.9rem;text-align:center}
 .qz-tip-msg{margin:0;font-size:var(--qz-fs-2);line-height:1.75;color:var(--foreground);text-align:left;width:100%}
@@ -1228,7 +1295,8 @@ html.dark .qz-textarea{color-scheme:dark}
   .qz-tools,.qz-filterbar,.qz-filters,.qz-explain-sec,.qz-pool,
   .qz-rel-list,.qz-res-row,.qz-tree,.qz-figures,.qz-guide,
   .qz-rand-focus,.qz-rand-scope-row,.qz-focus-head,.qz-kpi-grid,.qz-kpi,
-  .qz-dash-grid,.qz-chart-card,.qz-donut-wrap,.qz-weak-row,.qz-ai-card{min-width:0;max-width:100%}
+  .qz-dash-grid,.qz-chart-card,.qz-donut-wrap,.qz-weak-row,.qz-ai-card,
+  .qz-rank-me,.qz-rank-bar,.qz-rank-list,.qz-rank-row{min-width:0;max-width:100%}
   .qz-tabs{flex:1 1 100%;order:2;width:100%;max-width:100%;overflow-x:auto}
   .qz-home .qz-tabs{flex:0 0 auto;order:0;flex-wrap:wrap;justify-content:center;gap:.35rem .9rem;overflow:visible}
   .qz-tools{order:1;margin-left:auto;flex:1 1 100%;justify-content:flex-end}
@@ -1284,6 +1352,18 @@ html.dark .qz-textarea{color-scheme:dark}
   .qz-dash-grid{grid-template-columns:minmax(0,1fr);gap:.7rem}
   .qz-donut-wrap{flex-direction:column;align-items:stretch}
   .qz-donut-box{width:144px;height:144px}
+  .qz-rank-bar{grid-template-columns:minmax(0,1fr);gap:.35rem}
+  .qz-rank-row{gap:.45rem}
+  .qz-rank-stat{flex-direction:row;gap:.4rem;flex-wrap:wrap;justify-content:flex-end}
+  .qz-rank-me-stats .qz-btn{margin-left:0}
+}
+
+/* 窄屏（<=640px，覆盖 390×844 的真机）：名次列与内边距各让一档，
+   榜单行在 390px 上仍然保持一行，不产生横向滚动。 */
+@media (max-width:640px){
+  .qz-rank-num{flex:0 0 1.6rem}
+  .qz-rank-row{padding:.5rem .1rem}
+  .qz-rank-me-pos{font-size:var(--qz-fs-1)}
 }
 
 /* ── 降级：只对真的会动的选择器关掉 ───────────────────────────────────

@@ -330,17 +330,21 @@ func TestQuizV2RealBankEndToEnd(t *testing.T) {
 		t.Fatalf("query A3/A4: %v", err)
 	}
 	a34Seen := false
+	a34MultiSeen := false
 	for _, q := range a34.Questions {
 		if q.Group == nil {
 			continue
 		}
-		if q.Group.GroupType != "a3a4" || q.Group.SharedStem == "" || q.Group.TotalInGroup < 2 {
+		if q.Group.GroupType != "a3a4" || q.Group.SharedStem == "" || q.Group.TotalInGroup < 1 {
 			t.Errorf("A3/A4 group payload = %+v", q.Group)
 		}
 		a34Seen = true
+		if q.Group.TotalInGroup >= 2 {
+			a34MultiSeen = true
+		}
 	}
-	if !a34Seen {
-		t.Error("no A3/A4 question carried its shared case stem")
+	if !a34Seen || !a34MultiSeen {
+		t.Errorf("A3/A4 shared case groups missing: seen=%v multiSeen=%v", a34Seen, a34MultiSeen)
 	}
 
 	b1, err := svc.QueryQuestions(ctx, profile, dto.QuizQueryReq{TypeStrs: []string{"B型题"}, Limit: 50})

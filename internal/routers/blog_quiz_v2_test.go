@@ -1,6 +1,7 @@
 package routers
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"io"
@@ -1246,5 +1247,172 @@ func TestBlogQuizV2RandomAnalyticsAndAIAdviceOverHTTP(t *testing.T) {
 	_ = json.Unmarshal(anRec3.Body.Bytes(), &an3)
 	if an3.CachedAdvice == "" || an3.AdviceDayYmd == "" {
 		t.Fatalf("analytics missing cachedAdvice after generation: %+v", an3)
+	}
+}
+
+// TestBlogQuizV2AIExplainAndLeaderboardOverHTTP exercises the two new read endpoints and the
+// cached generation path over HTTP: the gate, a cache miss that returns no content, a shared hit
+// that costs no rate budget, the 503 when no AI route is configured, and a leaderboard whose Me
+// row survives an empty board.
+//
+// TestBlogQuizV2AIExplainAndLeaderboardOverHTTP 通过 HTTP 覆盖两个新的读接口与缓存生成路径：
+// 门禁、不返回正文的未命中、不消耗限流预算的共享命中、未配置 AI 线路时的 503，
+// 以及空榜单下仍然保留 Me 的排行榜。
+func TestBlogQuizV2AIExplainAndLeaderboardOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	quizAIAdviceLimiter.reset()
+	quizQuestionAILimiter.reset()
+	t.Cleanup(func() {
+		quizGateLimiter.reset()
+		quizAIAdviceLimiter.reset()
+		quizQuestionAILimiter.reset()
+	})
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+
+	gin.SetMode(gin.TestMode)
+	share := new(mocks.MockShareService)
+	share.On("GetBlogNav", mock.Anything, mock.Anything).Return(nil, nil)
+
+	svcs := &app.Services{ShareService: share}
+	container := app.NewTestApp(svcs)
+	enabled := true
+	container.Config().Blog.Enabled = &enabled
+	container.Config().Blog.QuizPassphrases = []string{quizTestPassphrase, "second-pass"}
+	container.Config().Blog.QuizBankPath = bankPath
+	container.Config().Blog.QuizUserDBPath = filepath.Join(t.TempDir(), "quiz-user.sqlite3")
+
+	svc := service.NewQuizV2Service(&container.Config().Blog, "quiz-test-secret", zap.NewNop())
+	t.Cleanup(func() { _ = svc.Close() })
+	svcs.QuizV2Service = svc
+
+	r := gin.New()
+	registerBlogQuizV2APIRoutes(r, container)
+
+	// Every new endpoint is behind the gate.
+	// 每个新接口都在门禁之后。
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/blog/quiz/questions/ai-explain?qid=bq1"},
+		{http.MethodPost, "/api/blog/quiz/questions/ai-explain"},
+		{http.MethodGet, "/api/blog/quiz/leaderboard"},
+	} {
+		if rec := quizDo(r, tc.method, tc.path, "{}", nil); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauth %s %s = %d, want 401", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth",
+		`{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	// Miss: 200 with cached=false and no content field.
+	// 未命中：200、cached=false，且没有 content 字段。
+	miss := quizDo(r, http.MethodGet, "/api/blog/quiz/questions/ai-explain?qid=bq1", "", cookie)
+	if miss.Code != http.StatusOK {
+		t.Fatalf("ai-explain miss = %d: %s", miss.Code, miss.Body.String())
+	}
+	var missBody map[string]any
+	if err := json.Unmarshal(miss.Body.Bytes(), &missBody); err != nil {
+		t.Fatalf("decode miss: %v", err)
+	}
+	if missBody["cached"] != false || missBody["qid"] != "bq1" {
+		t.Fatalf("miss body = %v", missBody)
+	}
+	if _, has := missBody["content"]; has {
+		t.Fatalf("miss must not carry content: %v", missBody)
+	}
+
+	// Seed the shared cache directly: this app has no AI route, which is exactly the state a
+	// reader of another profile's explanation should still be served from.
+	// 直接写入共享缓存：这个应用没有 AI 线路，而这正是「仍应读到别人生成的讲解」的状态。
+	if _, err := svc.SaveQuestionAIExplain(context.Background(), "bq1",
+		"### 一、答案归因\n共享讲解正文", true, "deepseek-chat", "seed"); err != nil {
+		t.Fatalf("seed explanation: %v", err)
+	}
+
+	hit := quizDo(r, http.MethodGet, "/api/blog/quiz/questions/ai-explain?qid=bq1", "", cookie)
+	if hit.Code != http.StatusOK {
+		t.Fatalf("ai-explain hit = %d: %s", hit.Code, hit.Body.String())
+	}
+	var hitResp dto.QuizQuestionAIExplainResp
+	if err := json.Unmarshal(hit.Body.Bytes(), &hitResp); err != nil {
+		t.Fatalf("decode hit: %v", err)
+	}
+	if !hitResp.Cached || !hitResp.Verified || hitResp.Content == "" || hitResp.CreatedAt == 0 {
+		t.Fatalf("hit response = %+v", hitResp)
+	}
+
+	// POST on a cached question answers immediately, without an AI route and without spending
+	// the rate budget.
+	// 已缓存题目的 POST 立刻回答，既不需要 AI 线路，也不消耗限流预算。
+	postHit := quizDo(r, http.MethodPost, "/api/blog/quiz/questions/ai-explain", `{"qid":"bq1"}`, cookie)
+	if postHit.Code != http.StatusOK {
+		t.Fatalf("ai-explain POST hit = %d: %s", postHit.Code, postHit.Body.String())
+	}
+	var postResp dto.QuizQuestionAIExplainResp
+	if err := json.Unmarshal(postHit.Body.Bytes(), &postResp); err != nil {
+		t.Fatalf("decode POST hit: %v", err)
+	}
+	if !postResp.Cached || postResp.Content != hitResp.Content {
+		t.Fatalf("POST hit = %+v, want the cached text", postResp)
+	}
+
+	// A cold POST with no AI route configured is a 503, not a model call.
+	// 未配置 AI 线路的冷 POST 是 503，而不是模型调用。
+	cold := quizDo(r, http.MethodPost, "/api/blog/quiz/questions/ai-explain", `{"qid":"bq2"}`, cookie)
+	if cold.Code != http.StatusServiceUnavailable {
+		t.Fatalf("cold POST = %d, want 503: %s", cold.Code, cold.Body.String())
+	}
+
+	// Empty board: no items, but Me is present with the masked passphrase.
+	// 空榜单：没有条目，但 Me 存在并带着脱敏口令。
+	boardRec := quizDo(r, http.MethodGet, "/api/blog/quiz/leaderboard?range=bogus&sort=bogus", "", cookie)
+	if boardRec.Code != http.StatusOK {
+		t.Fatalf("leaderboard = %d: %s", boardRec.Code, boardRec.Body.String())
+	}
+	var board dto.QuizLeaderboardResp
+	if err := json.Unmarshal(boardRec.Body.Bytes(), &board); err != nil {
+		t.Fatalf("decode leaderboard: %v", err)
+	}
+	if board.Range != "all" || board.Sort != "done" || board.MinAccuracyDone != 20 {
+		t.Fatalf("leaderboard meta = %+v", board)
+	}
+	if len(board.Items) != 0 || board.TotalActive != 0 {
+		t.Fatalf("empty board = %+v", board)
+	}
+	if board.Me == nil || !board.Me.IsMe || board.Me.Rank != 0 || board.Me.Slot != 1 {
+		t.Fatalf("empty board Me = %+v", board.Me)
+	}
+	if strings.Contains(board.Me.MaskedKey, quizTestPassphrase) {
+		t.Fatalf("leaderboard leaked the passphrase: %q", board.Me.MaskedKey)
+	}
+
+	// One correct answer puts this profile on the board.
+	// 一次正确作答把本档案送上榜单。
+	answerRec := quizDo(r, http.MethodPost, "/api/blog/quiz/answer", `{"qid":"bq1","choice":"A"}`, cookie)
+	if answerRec.Code != http.StatusOK {
+		t.Fatalf("answer = %d: %s", answerRec.Code, answerRec.Body.String())
+	}
+	boardRec = quizDo(r, http.MethodGet, "/api/blog/quiz/leaderboard?range=all&sort=accuracy", "", cookie)
+	var ranked dto.QuizLeaderboardResp
+	if err := json.Unmarshal(boardRec.Body.Bytes(), &ranked); err != nil {
+		t.Fatalf("decode ranked leaderboard: %v", err)
+	}
+	if len(ranked.Items) != 1 || ranked.TotalActive != 1 {
+		t.Fatalf("ranked board = %+v", ranked)
+	}
+	got := ranked.Items[0]
+	if !got.IsMe || got.DoneCount != 1 || got.CorrectCount != 1 || got.Accuracy != 1 {
+		t.Fatalf("ranked item = %+v", got)
+	}
+	if got.Qualified || got.Rank != 0 {
+		t.Fatalf("one answer must not qualify for accuracy ranking: %+v", got)
+	}
+	if ranked.Me == nil || !ranked.Me.IsMe || ranked.Me.DoneCount != 1 {
+		t.Fatalf("ranked Me = %+v", ranked.Me)
 	}
 }

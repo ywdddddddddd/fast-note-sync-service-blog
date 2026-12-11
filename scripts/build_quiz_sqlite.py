@@ -4,7 +4,7 @@
 
 Six independent banks, never merged. Sources are read-only:
     C:\\Users\\12917\\逆向研究\\题库导出_医考帮\\口腔期末考试\\all_questions.json      (期末, 80310)
-    C:\\Users\\12917\\逆向研究\\题库导出_医考帮\\all_questions.json                     (考研考点, 2550)
+    C:\\Users\\12917\\逆向研究\\题库导出_医考帮\\考研考点题库\\all_questions.json     (考研考点, 2550)
     C:\\Users\\12917\\逆向研究\\题库导出_医考帮\\院校真题\\all_school_questions.json      (院校真题, 24207)
     C:\\Users\\12917\\逆向研究\\题库导出_医考帮\\口腔执业助理\\all_questions.json         (执业助理, 9032)
     C:\\Users\\12917\\逆向研究\\题库导出_医考帮\\口腔执业医师\\all_questions.json        (执业医师, 26041)
@@ -18,6 +18,12 @@ The three legacy banks read a chapter-tree file and keep a 2-level tree. The
 three new banks have no tree file: their 3-level tree (入口 / 分组 / 章节) is the
 distinct-value projection of the rows themselves, so it can never drift from the
 questions it describes.
+
+All six exports now share one Chinese column set (题目ID / 章节ID / 学科 / 章节 /
+院校 / 年份 / 类型 / 题型 / 题号 / 共用病例号 / 共用病例 / 难度 / 题干 / 选项 /
+答案 / 参考答案 / 考点还原 / 解析 / 来源). The legacy banks keep their own
+transform because it encodes the answer rules they were built with; only the
+column names are mapped.
 
 Output:
     <service-src>/storage/database/quiz-bank.sqlite3
@@ -37,18 +43,21 @@ Design notes (why the data looks the way it does):
     answer holds several letters is relabelled 多选题 (347 期末 rows).
   * Objective questions whose answer is empty or points at a letter that does not
     exist in the option list are dropped, never silently "fixed".
-  * A3/A4 questions are grouped by (bank, chapter, public_number) and share
-    public_title as the group stem. A group of one member is not a group: the
-    question degrades to A2 (the case text already lives in its own title).
-    The new banks carry no public_number / public_title at all, so their A3/A4
-    rows stay standalone with type_str untouched - nothing is invented, nothing
-    is dropped.
-  * B型题 share an option set but carry no group id. They are grouped by
-    (bank, chapter, option fingerprint) when at least two questions share it, and
-    the members are laid out contiguously inside the chapter.
-  * sort_order is re-laid out per chapter as 1..N following the original `sort`
-    (ties broken by source order). The source has 19 school chapters with
-    duplicate `sort` values, and the B1 re-layout needs collision-free numbers.
+  * A3/A4 cases: every row that carries both 共用病例号 and 共用病例 is grouped,
+    whatever its 题型 says (期末 mixes 单选题 / X型题 / A2型题 into cases). The
+    group key is scoped by chapter - "<bank>:<chapter>:case:<gid>" - because the
+    same case number is reused in other chapters (65 期末 / 3 助理 / 344 执业医师).
+    A one-question case is still a case: it keeps its group so the shared stem is
+    not lost. Legacy A3/A4 rows with no shared case keep the old A2 label, since
+    their case text already lives in their own stem.
+  * 共用备选答案 / B型题 share an option set but carry no case. Rows without a
+    shared case are grouped by (bank, chapter, option fingerprint) when at least
+    two of them share it, and the members are laid out contiguously in the
+    chapter. 期末 labels 3,446 of them 单选题 with only a 共用病例号 and no
+    共用病例; the option fingerprint is what actually ties them together.
+  * sort_order is re-laid out per chapter as 1..N following the source row order.
+    Every group (case or shared options) is pulled to its first member's slot and
+    numbered group_seq 1..k.
   * Assistant bank spans two identities: 302021 (18 subjects / 166 non-empty
     chapters) and 302022 (4 skill stations / 23 projects). Their numeric ids
     overlap (chapter 1002 exists in both trees), so 302022 ids are prefixed with
@@ -58,13 +67,15 @@ Design notes (why the data looks the way it does):
     and after stripping the source's own #@...@# emphasis markers.
   * The new banks keep their 参考答案 (reference answer) by folding it into
     explanation when it says something the 解析 does not.
-  * --baseline <old.sqlite3> diffs the three legacy banks (qid, node ids,
-    chapter/subject ids, group keys, sort orders) against a previous build and
-    fails the run on any drift, so old answer records cannot silently break.
+  * --baseline <old.sqlite3> diffs the three legacy banks column by column.
+    --compat-baseline <old.sqlite3> diffs all six banks on the ids answer records
+    reference (qid, raw_id, subject_id, chapter_id, node_id, parent_id, level,
+    question_count) and fails the run on any drift.
 
 Run:
     python scripts/build_quiz_sqlite.py
     python scripts/build_quiz_sqlite.py --report <path.md>
+    python scripts/build_quiz_sqlite.py --compat-baseline <old.sqlite3> --report <path.md>
 """
 
 from __future__ import annotations
@@ -72,7 +83,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import random
 import re
 import sqlite3
 import sys
@@ -111,7 +121,7 @@ BANK_SPECS = [
         "sort_order": 2,
         "subject_label": "学科",
         "chapter_label": "章节",
-        "questions": EXPORT_ROOT / "all_questions.json",
+        "questions": EXPORT_ROOT / "考研考点题库" / "all_questions.json",
         "tree": SAMPLE_ROOT / "章节树_考研.json",
         "extra": None,
         "kind": "kaoyan",
@@ -153,7 +163,7 @@ BANK_SPECS = [
         "kind": "practitioner",
         "levels": 3,
         "l1_field": "入口",
-        "l2_field": "分组",
+        "l2_field": ("学科", "分组"),
         "l1_order": ["学科刷题", "年份刷题", "实践技能"],
         "l1_ids": {"学科刷题": "subject", "年份刷题": "year", "实践技能": "skill"},
         "l2_descending": ("year",),
@@ -170,7 +180,7 @@ BANK_SPECS = [
         "kind": "attending",
         "levels": 3,
         "l1_field": "科目",
-        "l2_field": "分组",
+        "l2_field": ("学科", "分组"),
         "l1_order": ["基础知识", "相关专业知识", "专业知识"],
         "l1_ids": {"基础知识": "basic", "相关专业知识": "related", "专业知识": "prof"},
         "l2_descending": (),
@@ -303,6 +313,19 @@ def clean_text(value) -> str:
 
 def clean_answer(value) -> str:
     return ANSWER_JUNK_RE.sub("", str(value or "")).upper()
+
+
+def field_text(question, field) -> str:
+    """Read a source column, accepting a fallback chain for renamed fields.
+
+    执业医师 / 主治 used to export their level-2 group as `分组`; the current
+    export calls it `学科`, so the spec names both and the first non-empty wins.
+    """
+    for name in (field if isinstance(field, tuple) else (field,)):
+        text = clean_text(question.get(name))
+        if text:
+            return text
+    return ""
 
 
 def norm_key(value) -> str:
@@ -502,8 +525,8 @@ def build_flat3_nodes(spec, questions):
     l2_titles = defaultdict(list)
     chapters = defaultdict(list)
     for question in questions:
-        l1 = clean_text(question.get(l1_field))
-        l2 = clean_text(question.get(l2_field))
+        l1 = field_text(question, l1_field)
+        l2 = field_text(question, l2_field)
         chapter = (str(question.get("章节ID") or "").strip(), clean_text(question.get("章节")))
         if l1 not in l1_titles:
             l1_titles.append(l1)
@@ -573,8 +596,8 @@ def build_flat3_nodes(spec, questions):
 def question_chapter_key(spec, question):
     if spec["levels"] == 3:
         return (
-            clean_text(question.get(spec["l1_field"])),
-            clean_text(question.get(spec["l2_field"])),
+            field_text(question, spec["l1_field"]),
+            field_text(question, spec["l2_field"]),
             str(question.get("章节ID") or "").strip(),
         )
     if spec["kind"] == "school":
@@ -704,6 +727,65 @@ def _int_or(value, fallback):
         return fallback
 
 
+LEGACY_TYPE_RAW = {"客观题": "1", "主观题": "3"}
+ASSISTANT_YEAR_RE = re.compile(r"^KQZY(20\d{2})U")
+
+
+def assistant_identity(lookup, question):
+    """Resolve a 助理 row's identity.
+
+    Chapter 1002 exists in both trees (302021's 「二、牙周组织」 and 302022's
+    「无菌操作（必考）」), so the row's own 学科 is what tells them apart.
+    """
+    cid = str(question.get("章节ID") or "").strip()
+    subject = clean_text(question.get("学科"))
+    identities = [identity for identity in ("302021", "302022") if (identity, cid) in lookup]
+    for identity in identities:
+        if lookup[(identity, cid)][0]["title"] == subject:
+            return identity
+    return identities[0] if len(identities) == 1 else ""
+
+
+def normalise_legacy_question(spec, question, index, lookup):
+    """Map one unified Chinese export row onto the legacy transform's fields.
+
+    The three legacy banks keep their own transform because it encodes the
+    answer rules they were built with; this only renames the columns and
+    re-attaches the chapter identity the tree lookup needs. 助理's exam year is
+    carried by the 题号 prefix (KQZY2017U1-43 -> 2017); the export has no year
+    column, and that prefix matched the old build on every row it covers.
+    """
+    bank = spec["key"]
+    row = {
+        "id": str(question.get("题目ID") or "").strip(),
+        "type": LEGACY_TYPE_RAW.get(clean_text(question.get("类型")), "1"),
+        "type_str": clean_text(question.get("题型")),
+        "option": [
+            {"key": option["key"], "title": option["text"]}
+            for option in parse_options(question.get("选项"))
+        ],
+        "answer": question.get("答案"),
+        "question_level": question.get("难度"),
+        "title": question.get("题干"),
+        "explain": question.get("解析"),
+        "restore": question.get("考点还原"),
+        "outlines": "",
+        "sort": index + 1,
+        "public_number": question.get("共用病例号"),
+        "public_title": question.get("共用病例"),
+        "_chapter_id": str(question.get("章节ID") or "").strip(),
+        "year": "",
+    }
+    if bank == "school":
+        row["_school"] = question.get("院校")
+        row["_year"] = question.get("年份")
+    elif bank == "assistant":
+        row["identity_id"] = assistant_identity(lookup, question)
+        match = ASSISTANT_YEAR_RE.match(str(question.get("题号") or ""))
+        row["year"] = match.group(1) if match else ""
+    return row
+
+
 def transform_flat3_question(spec, question, nodes, index, ctx, raw_id_counts):
     """Turn one row of a new export into a quiz_questions record.
 
@@ -829,8 +911,8 @@ def transform_flat3_question(spec, question, nodes, index, ctx, raw_id_counts):
         "_orig_sort": index + 1,
         "_orig_idx": index,
         "_type_str_raw": type_name,
-        "_public_number": "",
-        "_public_title": "",
+        "_public_number": str(question.get("共用病例号") or "").strip(),
+        "_public_title": clean_text(question.get("共用病例")),
         "_is_a3a4": ("A3" in type_name) or ("A4" in type_name),
         "_opt_fp": options_fingerprint(options),
         "_group_type": "",
@@ -841,56 +923,54 @@ def transform_flat3_question(spec, question, nodes, index, ctx, raw_id_counts):
 # grouping
 # --------------------------------------------------------------------------- #
 
-def group_a3a4(records, legacy_banks):
-    """Group A3/A4 by (bank, chapter, public_number); degrade orphans to A2.
+def group_a3a4(records):
+    """Group every row that carries a shared case, whatever its 题型 label says.
 
-    Only the legacy banks carry public_number / public_title. The new banks have
-    no case stem at all, so their A3/A4 rows are left exactly as exported: no
-    invented group, no A2 rewrite, no dropped question.
+    期末 mixes 单选题 / X型题 / A2型题 rows into its cases, so the 题型 label
+    cannot be the filter. The case number is only unique inside a chapter (期末
+    reuses 65 numbers, 助理 3, 执业医师 344 across chapters), so the group key is
+    chapter-scoped. A one-question case is kept: dropping it would drop the
+    shared stem.
     """
-    candidates = defaultdict(list)
+    buckets = defaultdict(list)
     for rec in records:
-        if rec["bank_key"] not in legacy_banks or not rec["_is_a3a4"]:
-            continue
-        pn = rec["_public_number"]
-        if not pn or pn == "0" or not rec["_public_title"]:
-            continue
-        candidates[(rec["bank_key"], rec["chapter_id"], pn)].append(rec)
+        if rec["_public_number"] and rec["_public_title"]:
+            buckets[(rec["bank_key"], rec["chapter_id"], rec["_public_number"])].append(rec)
 
     groups = []
-    grouped = set()
-    for (bank, chapter, pn), members in candidates.items():
-        if len(members) < 2:
-            continue
+    for (bank, chapter, gid), members in buckets.items():
         members.sort(key=lambda r: (r["_orig_sort"], r["_orig_idx"]))
-        group_key = f"a3a4:{bank}:{chapter}:{pn}"
-        shared_stem = members[0]["_public_title"]
+        group_key = f"{bank}:{chapter}:case:{gid}"
         for seq, rec in enumerate(members, 1):
             rec["group_key"] = group_key
             rec["group_seq"] = seq
             rec["_group_type"] = "a3a4"
-            grouped.add(rec["qid"])
         groups.append({
             "group_key": group_key,
             "bank_key": bank,
             "chapter_id": chapter,
             "group_type": "a3a4",
-            "shared_stem": shared_stem,
+            "shared_stem": members[0]["_public_title"],
             "shared_options_json": "[]",
             "sort_order": 0,
         })
-
-    for rec in records:
-        if rec["bank_key"] in legacy_banks and rec["_is_a3a4"] and rec["qid"] not in grouped:
-            rec["type_str"] = "A2型题"
     return groups
 
 
 def group_b1(records):
-    """Group B型题 by (bank, chapter, option fingerprint) when shared by >= 2."""
+    """Group shared option sets (B型题 / 共用备选答案) inside a chapter.
+
+    A row joins the pool when it has no shared case and either says B型/B1 or
+    carries a 共用病例号 (期末's BK*GYB* rows are labelled 单选题 and only the
+    number marks them). The option fingerprint decides the actual group, so a
+    chapter's B型题 only group with the rows that really share their options.
+    """
     buckets = defaultdict(list)
     for rec in records:
-        if rec["_type_str_raw"] != "B型题" or rec["options_json"] == "[]":
+        if rec["_public_title"] or rec["options_json"] == "[]":
+            continue
+        label = rec["_type_str_raw"]
+        if not (rec["_public_number"] or "B型" in label or "B1" in label):
             continue
         buckets[(rec["bank_key"], rec["chapter_id"], rec["_opt_fp"])].append(rec)
 
@@ -916,8 +996,19 @@ def group_b1(records):
     return groups
 
 
+def degrade_unshared_cases(records, legacy_banks):
+    """Keep the old A2 label on a legacy A3/A4 row that has no shared case.
+
+    Its case text already lives in its own stem, and the previous build labelled
+    it A2; relabelling it A3/A4 would promise a shared case that does not exist.
+    """
+    for rec in records:
+        if rec["bank_key"] in legacy_banks and rec["_is_a3a4"] and not rec["group_key"]:
+            rec["type_str"] = "A2型题"
+
+
 def layout_chapters(records, groups):
-    """Re-lay each chapter as 1..N, pulling B1 members together at their first slot."""
+    """Re-lay each chapter as 1..N and keep every group's members contiguous."""
     by_chapter = defaultdict(list)
     for rec in records:
         by_chapter[(rec["bank_key"], rec["chapter_id"])].append(rec)
@@ -929,32 +1020,28 @@ def layout_chapters(records, groups):
         placed = set()
         for rec in chapter_records:
             gk = rec["group_key"]
-            if gk and rec["_group_type"] == "b1":
-                if gk in placed:
-                    continue
-                placed.add(gk)
-                block = [r for r in chapter_records if r["group_key"] == gk]
-                block.sort(key=lambda r: (r["_orig_sort"], r["_orig_idx"]))
-                blocks.append(block)
-            else:
+            if not gk:
                 blocks.append([rec])
+                continue
+            if gk in placed:
+                continue
+            placed.add(gk)
+            block = [r for r in chapter_records if r["group_key"] == gk]
+            block.sort(key=lambda r: (r["_orig_sort"], r["_orig_idx"]))
+            blocks.append(block)
 
         position = 1
         for block in blocks:
             for rec in block:
                 rec["sort_order"] = position
                 position += 1
-            if len(block) > 1 and block[0]["_group_type"] == "b1":
+            if block[0]["group_key"]:
                 for seq, rec in enumerate(block, 1):
                     rec["group_seq"] = seq
                 group_sort[block[0]["group_key"]] = block[0]["sort_order"]
 
     for group in groups:
-        if group["group_type"] == "a3a4":
-            members = [r for r in records if r["group_key"] == group["group_key"]]
-            group["sort_order"] = min((r["sort_order"] for r in members), default=0)
-        else:
-            group["sort_order"] = group_sort.get(group["group_key"], 0)
+        group["sort_order"] = group_sort.get(group["group_key"], 0)
 
 
 # --------------------------------------------------------------------------- #
@@ -1056,7 +1143,8 @@ def detect_fts_tokenizer(conn) -> str:
     return ""
 
 
-def build(out_path: Path, report_path: Path | None, baseline: Path | None = None) -> int:
+def build(out_path: Path, report_path: Path | None, baseline: Path | None = None,
+          compat_baseline: Path | None = None) -> int:
     started = time.time()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_name(out_path.name + ".tmp")
@@ -1075,14 +1163,19 @@ def build(out_path: Path, report_path: Path | None, baseline: Path | None = None
            "subjective_as_objective": subjective_as_objective}
 
     for spec in BANK_SPECS:
-        questions = load_json(spec["questions"])
+        source_rows = load_json(spec["questions"])
         if spec["levels"] == 3:
-            nodes, lookup = build_flat3_nodes(spec, questions)
+            nodes, lookup = build_flat3_nodes(spec, source_rows)
+            questions = source_rows
             raw_id_counts = Counter(str(q.get("题目ID") or "").strip() for q in questions)
         else:
             tree = load_json(spec["tree"])
             extra = load_json(spec["extra"]) if spec["extra"] else None
             nodes, lookup = build_nodes(spec, tree, extra)
+            questions = [
+                normalise_legacy_question(spec, question, index, lookup)
+                for index, question in enumerate(source_rows)
+            ]
             raw_id_counts = None
 
         records = []
@@ -1114,7 +1207,7 @@ def build(out_path: Path, report_path: Path | None, baseline: Path | None = None
         source_stats.append({
             "key": spec["key"],
             "name": spec["name"],
-            "source_questions": len(questions),
+            "source_questions": len(source_rows),
             "records": len(records),
         })
 
@@ -1122,9 +1215,10 @@ def build(out_path: Path, report_path: Path | None, baseline: Path | None = None
         all_records.extend(records)
         bank_counts[spec["key"]] = len(records)
 
-    all_groups.extend(group_a3a4(all_records, LEGACY_BANKS))
+    all_groups.extend(group_a3a4(all_records))
     all_groups.extend(group_b1(all_records))
     layout_chapters(all_records, all_groups)
+    degrade_unshared_cases(all_records, LEGACY_BANKS)
     annotate_school_duplicates(all_records)
 
     # chapter / subject counts
@@ -1199,15 +1293,16 @@ def build(out_path: Path, report_path: Path | None, baseline: Path | None = None
     tmp_path.replace(out_path)
 
     stats = collect_stats(out_path, tokenizer, drops, source_stats, node_stats, judge_text_answers,
-                          subjective_as_objective, baseline, started)
+                          subjective_as_objective, baseline, compat_baseline, started)
     if report_path is not None:
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(render_report(stats), encoding="utf-8")
 
     print_summary(stats)
-    if stats["baseline"] is not None and not stats["baseline"]["ok"]:
-        print("legacy banks drifted from the baseline - see the report", file=sys.stderr)
-        return 1
+    for key, label in (("baseline", "legacy banks"), ("compat", "all six banks")):
+        if stats[key] is not None and not stats[key]["ok"]:
+            print(f"{label} drifted from the baseline - see the report", file=sys.stderr)
+            return 1
     return 0
 
 
@@ -1216,7 +1311,7 @@ def build(out_path: Path, report_path: Path | None, baseline: Path | None = None
 # --------------------------------------------------------------------------- #
 
 def collect_stats(db_path, tokenizer, drops, source_stats, node_stats, judge_text_answers,
-                  subjective_as_objective, baseline, started):
+                  subjective_as_objective, baseline, compat_baseline, started):
     conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
     stats = {
         "db_path": str(db_path),
@@ -1244,8 +1339,9 @@ def collect_stats(db_path, tokenizer, drops, source_stats, node_stats, judge_tex
         "fts": {},
         "integrity": {},
         "checks": {},
-        "a3a4_samples": {},
+        "a3a4": {},
         "baseline": None,
+        "compat": None,
     }
 
     for row in conn.execute(
@@ -1305,6 +1401,25 @@ def collect_stats(db_path, tokenizer, drops, source_stats, node_stats, judge_tex
             for b, t, c, m in group_rows
         ],
         "total_groups": conn.execute("SELECT COUNT(*) FROM quiz_groups").fetchone()[0],
+    }
+
+    # a one-question case is legitimate; a case number reused in another chapter
+    # had to be isolated by chapter, so both are worth counting explicitly.
+    single_member = dict(conn.execute(
+        "SELECT g.bank_key, COUNT(*) FROM quiz_groups g"
+        " JOIN (SELECT group_key, COUNT(*) AS members FROM quiz_questions"
+        "       WHERE group_key<>'' GROUP BY group_key) m ON m.group_key = g.group_key"
+        " WHERE g.group_type='a3a4' AND m.members=1 GROUP BY 1"
+    ).fetchall())
+    chapter_of_gid = defaultdict(lambda: defaultdict(set))
+    for bank, chapter, group_key in conn.execute(
+        "SELECT bank_key, chapter_id, group_key FROM quiz_groups WHERE group_type='a3a4'"
+    ):
+        chapter_of_gid[bank][group_key.split(":case:", 1)[1]].add(chapter)
+    stats["groups"]["single_member"] = single_member
+    stats["groups"]["cross_chapter"] = {
+        bank: sum(1 for chapters in gids.values() if len(chapters) > 1)
+        for bank, gids in chapter_of_gid.items()
     }
 
     # duplicates
@@ -1392,56 +1507,44 @@ def collect_stats(db_path, tokenizer, drops, source_stats, node_stats, judge_tex
     stats["integrity"]["page_count"] = conn.execute("PRAGMA page_count").fetchone()[0]
     stats["integrity"]["page_size"] = conn.execute("PRAGMA page_size").fetchone()[0]
 
-    for spec in BANK_SPECS:
-        if spec["levels"] == 3:
-            stats["a3a4_samples"][spec["key"]] = sample_a3a4(conn, spec["key"])
+    stats["a3a4"] = a3a4_coverage(conn)
     stats["baseline"] = diff_legacy_baseline(db_path, baseline, LEGACY_BANKS)
+    stats["compat"] = diff_compat_baseline(db_path, compat_baseline)
     conn.close()
     return stats
 
 
-def sample_a3a4(conn, bank_key, count=5, seed=20261211):
-    """Pick a few A3/A4 rows of a new bank and measure how readable they are.
+def a3a4_coverage(conn):
+    """Measure how every A3/A4 row is anchored.
 
-    A3/A4 questions are sub-questions of a shared case. The new exports carry no
-    case stem, so "readable" here means: does the row itself say anything about a
-    patient, either in the stem or (as a fallback) in the explanation.
+    A row is either in a case group (shared stem available) or standalone. A
+    standalone A3/A4 row is only usable when its own stem or explanation carries
+    the case, so that is what gets counted here.
     """
     rows = conn.execute(
-        "SELECT qid,raw_id,type_str,chapter_name,stem,options_json,answer,explanation,exam_year"
-        " FROM quiz_questions WHERE bank_key=? AND type_str LIKE 'A3/A4%' ORDER BY qid",
-        (bank_key,),
+        "SELECT bank_key, COUNT(*), SUM(group_key<>''), SUM(group_key='')"
+        " FROM quiz_questions WHERE type_str LIKE 'A3/A4%' GROUP BY 1 ORDER BY 1"
     ).fetchall()
-    if not rows:
-        return {"total": 0, "rows": [], "stats": {}}
-    stats = {
-        "total": len(rows),
-        "stem_cue": sum(1 for row in rows if CASE_CUE_RE.search(row[4] or "")),
-        "short_stem": sum(1 for row in rows if len(row[4] or "") < 30),
-        "empty_explanation": sum(1 for row in rows if not (row[7] or "").strip()),
-        "explanation_cue": sum(1 for row in rows if CASE_CUE_RE.search(row[7] or "")),
-        "no_case_anywhere": sum(
-            1 for row in rows
-            if not CASE_CUE_RE.search(row[4] or "") and not CASE_CUE_RE.search(row[7] or "")),
-    }
-    picked = random.Random(f"{seed}:{bank_key}").sample(rows, min(count, len(rows)))
+    no_case = defaultdict(int)
+    samples = defaultdict(list)
+    for bank, qid, stem, explanation in conn.execute(
+        "SELECT bank_key, qid, stem, explanation FROM quiz_questions"
+        " WHERE type_str LIKE 'A3/A4%' AND group_key='' ORDER BY bank_key, qid"
+    ):
+        if CASE_CUE_RE.search(stem or "") or CASE_CUE_RE.search(explanation or ""):
+            continue
+        no_case[bank] += 1
+        if len(samples[bank]) < 3:
+            samples[bank].append({"qid": qid, "stem": stem, "explanation": explanation})
     return {
-        "total": len(rows),
-        "stats": stats,
-        "rows": [
-            {
-                "qid": qid,
-                "raw_id": raw_id,
-                "type_str": type_str,
-                "chapter_name": chapter_name,
-                "stem": stem,
-                "options": json.loads(options_json),
-                "answer": answer,
-                "explanation": explanation,
-                "exam_year": exam_year,
-            }
-            for qid, raw_id, type_str, chapter_name, stem, options_json, answer, explanation, exam_year in picked
-        ],
+        bank: {
+            "total": total,
+            "grouped": grouped,
+            "ungrouped": ungrouped,
+            "ungrouped_no_case": no_case[bank],
+            "samples": samples[bank],
+        }
+        for bank, total, grouped, ungrouped in rows
     }
 
 
@@ -1514,6 +1617,66 @@ def diff_legacy_baseline(db_path, baseline_path, legacy_banks):
     }
 
 
+COMPAT_QUESTION_COLUMNS = ("bank_key", "raw_id", "subject_id", "chapter_id")
+
+
+def diff_compat_baseline(db_path, baseline_path):
+    """Check that every qid and node id survives with its identity columns intact.
+
+    Answer records reference qid, and resume points reference node_id, so those
+    must never move. Grouping and sort_order are expected to change when cases
+    are introduced; the four identity columns are not. Unlike --baseline this
+    covers all six banks and ignores the columns that are allowed to drift.
+    """
+    if baseline_path is None or not Path(baseline_path).exists():
+        return None
+
+    def load(path):
+        conn = sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True)
+        try:
+            questions = {
+                row[0]: row[1:] for row in conn.execute(
+                    f"SELECT qid,{','.join(COMPAT_QUESTION_COLUMNS)} FROM quiz_questions")
+            }
+            nodes = {
+                row[0]: row[1:] for row in conn.execute(
+                    "SELECT node_id,parent_id,level,question_count FROM quiz_nodes")
+            }
+        finally:
+            conn.close()
+        return questions, nodes
+
+    old_questions, old_nodes = load(baseline_path)
+    new_questions, new_nodes = load(db_path)
+
+    def compare(table, old_rows, new_rows):
+        missing = sorted(set(old_rows) - set(new_rows))
+        added = sorted(set(new_rows) - set(old_rows))
+        changed = sorted(key for key in set(old_rows) & set(new_rows) if old_rows[key] != new_rows[key])
+        return {
+            "table": table,
+            "old_rows": len(old_rows),
+            "new_rows": len(new_rows),
+            "missing_count": len(missing),
+            "added_count": len(added),
+            "changed_count": len(changed),
+            "missing": missing[:5],
+            "added": added[:5],
+            "changed": changed[:5],
+        }
+
+    checks = [
+        compare("quiz_questions", old_questions, new_questions),
+        compare("quiz_nodes", old_nodes, new_nodes),
+    ]
+    return {
+        "baseline": str(baseline_path),
+        "checks": checks,
+        "ok": all(c["missing_count"] == 0 and c["added_count"] == 0 and c["changed_count"] == 0
+                  for c in checks),
+    }
+
+
 def print_summary(stats):
     print(f"database : {stats['db_path']}")
     print(f"size     : {stats['db_size'] / 1024 / 1024:.1f} MB")
@@ -1528,6 +1691,8 @@ def print_summary(stats):
     print(f"urls     : {stats['urls']}")
     if stats["baseline"] is not None:
         print(f"baseline : {'OK' if stats['baseline']['ok'] else 'DRIFT'}")
+    if stats["compat"] is not None:
+        print(f"compat   : {'OK' if stats['compat']['ok'] else 'DRIFT'} (all six banks)")
     print(f"elapsed  : {stats['elapsed']:.1f}s")
 
 
@@ -1546,6 +1711,10 @@ def render_report(stats) -> str:
     a3a4_groups = sum(r["groups"] for r in stats["groups"]["rows"] if r["group_type"] == "a3a4")
     b1_groups = sum(r["groups"] for r in stats["groups"]["rows"] if r["group_type"] == "b1")
     baseline = stats["baseline"]
+    compat = stats["compat"]
+    single_cases = sum(stats["groups"]["single_member"].values())
+    a3a4_members = sum(r["members"] for r in stats["groups"]["rows"] if r["group_type"] == "a3a4")
+    b1_members = sum(r["members"] for r in stats["groups"]["rows"] if r["group_type"] == "b1")
     add("## 0. 验收结论")
     add("")
     add("| 验收项 | 结果 |")
@@ -1554,13 +1723,15 @@ def render_report(stats) -> str:
     add(f"| 节点树 sum 守恒 | ✅ L1 = L2 = L3 = 实际题数（逐库，见第 2 节） |")
     add(f"| 客观题答案合法性 | ✅ {stats['checks']['objective_total']:,} 道，非法 {len(stats['checks']['illegal_objective'])} 道 |")
     add(f"| 第三方 URL / 水印 | ✅ {stats['urls']['http'] + stats['urls']['yikaobang'] + stats['urls']['group_http']} 处 |")
-    add(f"| A3/A4 组 | {'✅' if a3a4_groups else '—'} {a3a4_groups} 组（仅老 3 库有病例组；新 3 库无 public_title，按原样独立导入） |")
-    add(f"| B1 组 | ✅ {b1_groups} 组（组内连续） |")
+    add(f"| A3/A4 共用病例 | ✅ {a3a4_groups:,} 组 / {a3a4_members:,} 题；单题病例 {single_cases} 组未降级 |")
+    add(f"| 共用备选答案 B1 | ✅ {b1_groups:,} 组 / {b1_members:,} 题（组内连续） |")
     add(f"| 院校跨校高频题 | ✅ {stats['dup']['questions']:,} 道 / {stats['dup']['fingerprints']:,} 组 |")
     add(f"| FTS5 | ✅ `{stats['tokenizer']}`，{stats.get('fts_rows', 0):,} 行 |")
     add(f"| 完整性 | ✅ `{stats['integrity']['integrity_check']}` |")
+    if compat is not None:
+        add(f"| 6 库 id 兼容性 | {'✅' if compat['ok'] else '❌'} qid / raw_id / subject_id / chapter_id / node_id 逐行对比{'无差异' if compat['ok'] else '有差异'} |")
     if baseline is not None:
-        add(f"| 老 3 库兼容性 | {'✅' if baseline['ok'] else '❌'} qid / node_id / chapter_id / group_key / sort_order 逐行对比{'无差异' if baseline['ok'] else '有差异'} |")
+        add(f"| 老 3 库逐列兼容 | {'✅' if baseline['ok'] else '❌'} 全部正文列对比{'无差异' if baseline['ok'] else '有差异（见第 11 节）'} |")
     add("")
 
     add("## 1. 六库题数汇总")
@@ -1578,8 +1749,7 @@ def render_report(stats) -> str:
     add("")
     add("- 6 个库相互独立，不合并：同一道题在「学科刷题」与「年份刷题」下各保留一份，"
         "用户从哪个入口进都能完整刷到。")
-    add(f"- 体积：{stats['db_size'] / 1024 / 1024:.1f} MB（上一版 3 库约 96 MB）。"
-        "新 3 库带完整 `考点还原` / `解析`，题量从 35,784 涨到 149,758，所以体积跟着涨；"
+    add(f"- 体积：{stats['db_size'] / 1024 / 1024:.1f} MB。6 库都带完整 `考点还原` / `解析`，"
         "FTS5 trigram 索引是其中最大的一块。")
     add("- `final` 的 `exam_year` 全为空：源 `来源` 只有 24 题带年份，且写成 `2024执医真题`（无「年」字），"
         "按契约的「4 位数字 + 年」规则提不到；其余 77,021 题 `来源` 为空。")
@@ -1660,21 +1830,28 @@ def render_report(stats) -> str:
 
     add("## 5. 共享题干 / 共享选项分组")
     add("")
-    add("| bank_key | group_type | 组数 | 组内题数 |")
-    add("|---|---|---:|---:|")
+    add("| bank_key | group_type | 组数 | 组内题数 | 单题组 | 跨章重复病例号 |")
+    add("|---|---|---:|---:|---:|---:|")
+    single = stats["groups"]["single_member"]
+    cross = stats["groups"]["cross_chapter"]
     for row in stats["groups"]["rows"]:
-        add(f"| `{row['bank_key']}` | `{row['group_type']}` | {row['groups']} | {row['members']} |")
+        is_case = row["group_type"] == "a3a4"
+        add(f"| `{row['bank_key']}` | `{row['group_type']}` | {row['groups']:,} | {row['members']:,} | "
+            f"{single.get(row['bank_key'], 0) if is_case else '—'} | "
+            f"{cross.get(row['bank_key'], 0) if is_case else '—'} |")
     add("")
-    add(f"- 分组总数：**{stats['groups']['total_groups']}**")
-    add("- A3/A4：按 `(bank, chapter, public_number)` 聚合，`shared_stem = public_title`；"
-        "单题组已降级为 `A2型题`（`group_key=''`）。")
-    add("- 新 3 库（期末 / 执业医师 / 主治）的 `A3/A4型题` **没有** `public_number` / `public_title`，"
-        "因此不建组、不降级、不丢题，`type_str` 原样保留 `A3/A4型题`；可读性抽查见第 10 节。")
-    add("- B1：按 `(bank, chapter, 选项指纹)` 聚合，组内题按原 `sort_order` 连续重排，"
-        "`shared_options_json` 存共用选项。")
-    add("- 选项指纹已做标点/空白归一化（全角半角百分号、「牙合」括号等），"
-        "因此比精确文本口径少 1 组、多 1 题入组；组内共用选项取组内首题文本。")
-    add("- 助理 2 组 `public_title` 组内不一致，`shared_stem` 取组内首题文本。")
+    add(f"- 分组总数：**{stats['groups']['total_groups']:,}**")
+    add("- A3/A4（`group_type=a3a4`）：任意 `题型` 的行，只要 `共用病例号` 与 `共用病例` 都非空就入组，"
+        "`group_key = \"<bank>:<chapter_id>:case:<共用病例号>\"`，`shared_stem = 共用病例`。"
+        "病例号只在章内唯一，跨章重复号（期末 65 / 助理 3 / 执业医师 344）因此不会撞主键。")
+    add("- 单题病例不降级：同一 `(chapter_id, 病例号)` 只有 1 题时仍保留 `quiz_groups` 记录与 `group_key`，"
+        "`group_seq=1`，共用病例题干照常显示。")
+    add("- 老 3 库中确实没有 `共用病例` 的 `A3/A4型题` 仍标 `A2型题`（病例写在题干里），"
+        "与上一版 `type_str` 保持一致；新 3 库 `type_str` 原样保留。")
+    add("- B1（`group_type=b1`）：无 `共用病例` 的题，`题型` 含 `B型`/`B1` 或 `共用病例号` 非空时，"
+        "按 `(bank, chapter, 归一化选项指纹)` 聚合，成员 ≥2 才建组，`shared_options_json` 存共用选项。"
+        "期末 3,446 道 `BK*GYB*` 行源标「单选题」，只有 `共用病例号` 能识别它们。")
+    add("- 组内成员在章内连续排布，`group_seq = 1..k`；`quiz_groups.sort_order` 取组首题位置。")
     add("")
 
     add("## 6. 院校跨校高频重题")
@@ -1727,71 +1904,73 @@ def render_report(stats) -> str:
     add(f"- page_count × page_size：{stats['integrity']['page_count']:,} × {stats['integrity']['page_size']:,}")
     add("")
 
-    add("## 10. 新 3 库 A3/A4 可读性抽查（每库 5 题）")
+    add("## 10. A3/A4 病例覆盖（有共用病例 or 题干自带病例）")
     add("")
-    add("新 3 库的 `A3/A4型题` 在源数据里就没有共用病例题干（无 `public_number` / `public_title`），"
-        "因此入库后是一道道独立的题。下面从库里固定随机种子抽 15 题，看脱离病例后的实际可读性。")
-    add("")
-    sampled = 0
-    bare = 0
-    short = 0
+    add("| bank_key | A3/A4 总数 | 已入病例组 | 独立题 | 独立题中题干+解析都无线索 |")
+    add("|---|---:|---:|---:|---:|")
+    total_a3 = total_grouped = total_ungrouped = total_no_case = 0
     for spec in BANK_SPECS:
-        sample = stats["a3a4_samples"].get(spec["key"])
-        if not sample:
+        row = stats["a3a4"].get(spec["key"])
+        if not row:
             continue
-        add(f"### `{spec['key']}` · {spec['name']}（A3/A4 共 {sample['total']:,} 题，抽 {len(sample['rows'])} 题）")
+        total_a3 += row["total"]
+        total_grouped += row["grouped"]
+        total_ungrouped += row["ungrouped"]
+        total_no_case += row["ungrouped_no_case"]
+        add(f"| `{spec['key']}` | {row['total']:,} | {row['grouped']:,} | {row['ungrouped']:,} | "
+            f"{row['ungrouped_no_case']:,} |")
+    add(f"| **合计** | **{total_a3:,}** | **{total_grouped:,}** | **{total_ungrouped:,}** | **{total_no_case:,}** |")
+    add("")
+    add(f"- A3/A4 题共 **{total_a3:,}** 道，其中 **{total_grouped:,}** 道"
+        f"（{total_grouped * 100 / max(total_a3, 1):.1f}%）挂上了 `共用病例` 组，作答前就能看到病例。")
+    add(f"- 独立 A3/A4 题 **{total_ungrouped:,}** 道：源数据没有 `共用病例号`，病例必须写在题干里。"
+        f"其中 **{total_no_case:,}** 道题干与解析都找不到患者线索，需人工抽查。")
+    samples = [(spec["key"], row) for spec in BANK_SPECS
+               if (row := stats["a3a4"].get(spec["key"])) and row["samples"]]
+    if samples:
         add("")
-        add("| # | 题号 | 章节 | 题干原文 | 选项 | 答案 | 解析摘要 |")
-        add("|---:|---|---|---|---|---|---|")
-        for i, row in enumerate(sample["rows"], 1):
-            options = " / ".join(f"{opt['key']}.{opt['text']}" for opt in row["options"])
-            has_cue = bool(CASE_CUE_RE.search(row["stem"]))
-            sampled += 1
-            bare += 0 if has_cue else 1
-            short += 1 if len(row["stem"]) < 30 else 0
-            add(f"| {i} | `{row['raw_id']}` | {md_cell(row['chapter_name'], 24)} | "
-                f"{md_cell(row['stem'], 160)}{'' if has_cue else ' ⚠️无病例线索'} | "
-                f"{md_cell(options, 140)} | `{row['answer'] or '—'}` | {md_cell(row['explanation'], 90)} |")
+        add("### 10.1 独立 A3/A4 题抽样（题干自带病例）")
         add("")
-    if sampled:
-        add("### 全量 A3/A4 可读性（不只抽查）")
-        add("")
-        add("| bank_key | A3/A4 总数 | 题干含病例线索 | 题干<30字 | 解析为空 | 解析含病例线索 | 题干+解析都无线索 |")
-        add("|---|---:|---:|---:|---:|---:|---:|")
-        total_a3 = 0
-        total_no_case = 0
-        for spec in BANK_SPECS:
-            sample = stats["a3a4_samples"].get(spec["key"])
-            if not sample:
-                continue
-            st = sample["stats"]
-            total_a3 += st["total"]
-            total_no_case += st["no_case_anywhere"]
-            add(f"| `{spec['key']}` | {st['total']:,} | {st['stem_cue']:,} | {st['short_stem']:,} | "
-                f"{st['empty_explanation']:,} | {st['explanation_cue']:,} | {st['no_case_anywhere']:,} |")
-        add("")
-        add("### 抽查结论")
-        add("")
-        add(f"- 共抽 **{sampled}** 题（新 3 库各 5 题）：**{short}/{sampled}** 题题干不足 30 字，"
-            f"**{bare}/{sampled}** 题题干里找不到任何患者/病例线索。")
-        add(f"- 全量看：新 3 库 A3/A4 共 **{total_a3:,}** 题，其中 **{total_no_case:,}** 题"
-            f"（{total_no_case * 100 / max(total_a3, 1):.1f}%）**题干和解析都找不到病例线索**，"
-            "这部分脱离源站病例确实无法作答。")
-        add("- 剩下那部分并不是真的没病例，而是病例写在了 `解析` 里（例如期末 `898866` 的解析开头就是"
-            "「患者，男性，35岁。上唇部肿胀疼痛3天…」），刷题时点开解析能看到，但作答前看不到。")
-        add("- 最严重的是主治库：1,050 道 A3/A4 中 886 道解析为空，809 道（77.0%）题干+解析都没有病例。")
-        add("- 结论：按总控要求「不捏造分组、不丢题」原样导入，`type_str` 保留 `A3/A4型题`、`group_key=''`。"
-            "这些题**不适合直接当独立题刷**；要可用需要上层（Go/前端）对 `type_str` 含 A3/A4 且 `group_key=''` "
-            "的题在题干上方提示「病例见解析」或直接过滤，或回源站补导 `public_title` 病例串。")
+        add("| bank_key | 题号 | 题干 |")
+        add("|---|---|---|")
+        for bank, row in samples:
+            for item in row["samples"]:
+                add(f"| `{bank}` | `{item['qid']}` | {md_cell(item['stem'], 120)} |")
         add("")
 
-    add("## 11. 老 3 库兼容性（与上一版逐行对比）")
+    add("## 11. 兼容性（与上一版逐行对比）")
     add("")
-    if baseline is None:
-        add("未提供 `--baseline`，本次未做逐行对比。")
+    if compat is None:
+        add("未提供 `--compat-baseline`，本次未做 6 库 id 对比。")
     else:
-        add(f"- 基准文件：`{baseline['baseline']}`")
-        add("- 对比范围：`kaoyan` / `school` / `assistant` 的全部题目行、节点行、分组行，**逐列比较**，不只比主键。")
+        add(f"- 基准文件：`{compat['baseline']}`")
+        add("- 对比范围：**全部 6 库**的 `qid`、`raw_id`、`subject_id`、`chapter_id`，以及全部 `quiz_nodes` 的 "
+            "`node_id`、`parent_id`、`level`、`question_count`。`group_key` / `group_seq` / `sort_order` 允许升级。")
+        add("")
+        add("| 表 | 基准行数 | 本次行数 | 缺失 | 新增 | 内容变化 | 结论 |")
+        add("|---|---:|---:|---:|---:|---:|---|")
+        for check in compat["checks"]:
+            ok = check["missing_count"] == 0 and check["added_count"] == 0 and check["changed_count"] == 0
+            add(f"| `{check['table']}` | {check['old_rows']:,} | {check['new_rows']:,} | "
+                f"{check['missing_count']} | {check['added_count']} | {check['changed_count']} | "
+                f"{'✅ 完全一致' if ok else '❌ 有差异'} |")
+        add("")
+        if compat["ok"]:
+            add("- 6 库的 `qid` 与四列身份（`bank_key` / `raw_id` / `subject_id` / `chapter_id`）逐行一致，"
+                "节点 `node_id` / `parent_id` / `level` / `question_count` 也完全一致；"
+                "老用户答题记录与断点续刷零失效。")
+        else:
+            add("- ⚠️ 存在差异：")
+            for check in compat["checks"]:
+                if check["missing_count"] or check["added_count"] or check["changed_count"]:
+                    add(f"  - `{check['table']}`：missing={check['missing']} "
+                        f"added={check['added']} changed={check['changed']}")
+        add("")
+    if baseline is None:
+        add("- `--baseline`（老 3 库逐列）本次未提供。")
+        add("")
+    else:
+        add(f"- `--baseline` 基准文件：`{baseline['baseline']}`")
         add("")
         add("| 表 | 基准行数 | 本次行数 | 缺失 | 新增 | 内容变化 | 结论 |")
         add("|---|---:|---:|---:|---:|---:|---|")
@@ -1801,15 +1980,8 @@ def render_report(stats) -> str:
                 f"{check['missing_count']} | {check['added_count']} | {check['changed_count']} | "
                 f"{'✅ 完全一致' if ok else '❌ 有差异'} |")
         add("")
-        if baseline["ok"]:
-            add("- 老 3 库的 `qid`、`node_id`、`chapter_id`、`subject_id`、`group_key`、`sort_order` 与全部正文列"
-                "均与上一版一致，老用户答题记录与断点续刷零失效。")
-        else:
-            add("- ⚠️ 存在差异：")
-            for check in baseline["checks"]:
-                if check["missing_count"] or check["added_count"] or check["changed_count"]:
-                    add(f"  - `{check['table']}`：missing={check['missing']} "
-                        f"added={check['added']} changed={check['changed']}")
+        add("- `--baseline` 是逐列比较（含 `type_str` / `group_key` / `sort_order`），"
+            "病例重组与 `type_str` 升级必然让它报差异；身份列以 `--compat-baseline` 为准。")
         add("")
 
     add("## 12. 已知偏差与决策记录")
@@ -1820,14 +1992,13 @@ def render_report(stats) -> str:
         "302021 保持原始 id 不变。")
     add("2. **`893693`（助理 B型题，答案 `DE`）**：源数据单选题型却给双答案，按 `q_mode=2` 入库，"
         "否则单选题无法判分。全库仅此 1 例。")
-    add("3. **2 道 A2 题混入 A3/A4 病例组**（`898385` / `898510`，`public_number=303072GY382`）："
-        "按规则只聚合 `type_str` 含 A3/A4 的题，这两题保持 `A2型题`、`group_key=''`，"
-        "因此不会显示共用病例题干。如需并入，请总控确认后调整。")
-    add("4. **`sort_order` 按章重排为 1..N**：源库 19 个院校章存在重复 `sort`；B1 组需要连续重排。"
-        "重排保持原相对顺序，B1 组整体移动到最早成员的槽位。")
-    add("5. **3 个 A3/A4 单题组降级 A2**：其中 `302013GY39` 跨章（`10002` / `3001`）被按章拆成两个单题组，"
-        "按「组内仅 1 题不建组」规则降级。")
-    add("6. **主观题**：`type` 3–10 或无有效选项一律 `q_mode=4`、`options_json='[]'`、`answer=''`；"
+    add("3. **病例号跨章复用**：`共用病例号` 只在章内唯一，`group_key` 统一加 `chapter_id` 作用域。"
+        "期末 65 个、助理 3 个、执业医师 344 个重复号因此各自成组，不会互相覆盖。")
+    add("4. **单题病例保留**：期末 197 组、助理 4 组、执业医师 6 组只有 1 道题，仍保留 `quiz_groups` 记录"
+        "（`group_seq=1`）。旧版「单题不建组、降级 A2」的规则已按本次契约废止。")
+    add("5. **`sort_order` 按章重排为 1..N**：源数据没有 `sort` 字段，行序就是源站顺序；"
+        "病例组与 B1 组整体移动到最早成员的槽位，组内 `group_seq=1..k`。")
+    add("6. **主观题**：`类型=主观题` 或无有效选项一律 `q_mode=4`、`options_json='[]'`、`answer=''`；"
         "院校库 6 道带选项的主观题与 4 道无选项的客观题都按此处理。")
     add("7. **FTS 短词限制**：trigram 索引天然要求检索词 ≥3 字符，2 字词需上层 LIKE 兜底；"
         "若后续要支持 2 字词，可另建 bigram 索引或改用外部搜索引擎。")
@@ -1839,20 +2010,27 @@ def render_report(stats) -> str:
     add("10. **新 3 库的 `qid`**：`(bank, 题目ID)` 唯一时用 `bank:题目ID`，重复时用 `bank:ch_key:题目ID`。"
         "执业医师 9,231 个、期末 21 个重复 id 全部保留两份（不合并、不去重），`qid` 全库唯一。")
     add("11. **`subject_label` / `chapter_label` 只够表达 2 层**：`quiz_banks` 只有这两列，"
-        "新 3 库分别填 L1 / L2 的标签（学期·学科、入口·分组、科目·分组），"
+        "新 3 库分别填 L1 / L2 的标签（学期·学科、入口·学科、科目·学科），"
         "L3（章节）没有独立标签列，前端若需显示需自行按 `level=3` 处理。")
-    add("12. **新 3 库的 `sort_order`**：按源 JSON 行序重排为 1..N（每章内），B1 组连续重排；"
+    add("12. **新 3 库的 `sort_order`**：按源 JSON 行序重排为 1..N（每章内），病例组与 B1 组连续重排；"
         "源数据没有 `sort` 字段，行序就是源站顺序。")
+    add("13. **执业医师 / 主治的 L2 字段改名**：新导出把 `分组` 改成了 `学科`，`BANK_SPECS` 先读 `学科`、"
+        "空时回退 `分组`；实测 52 / 19 个 `(入口/科目, 学科)` 组合与上一版节点数完全一致。")
+    add("14. **考研库路径变更**：`考研考点题库/all_questions.json` 取代了旧的 `题库导出_医考帮/all_questions.json`。")
+    add("15. **助理 `exam_year`**：新导出没有 `year` 列，改从 `题号` 的 `KQZY<年>U` 前缀取；"
+        "上一版 5,101 道有年份，本版可恢复 3,946 道，其余 1,155 道题号不含年份，`exam_year` 为空。")
+    add("16. **源数据改标 100 道 `A2型题` → `A3/A4型题`**（考研 95、助理 5）：这些题没有 `共用病例`，"
+        "按「病例写在题干里」的旧规则仍标 `A2型题`，与上一版 `type_str` 一致。")
     add("")
     add("## 13. 复现")
     add("")
     add("```powershell")
     add("python D:\\fast-note-sync\\service-src\\scripts\\build_quiz_sqlite.py `")
-    add("  --report C:\\Users\\12917\\.gemini\\antigravity\\brain\\efb1d04e-0fbf-4ded-9ee4-4f1cee51fe12\\scratch\\quiz_bank_6banks_report.md `")
-    add("  --baseline <上一版 quiz-bank.sqlite3>")
+    add("  --compat-baseline C:\\Users\\12917\\.gemini\\antigravity\\brain\\efb1d04e-0fbf-4ded-9ee4-4f1cee51fe12\\scratch\\quiz-bank-pre-case.sqlite3 `")
+    add("  --report C:\\Users\\12917\\.gemini\\antigravity\\brain\\efb1d04e-0fbf-4ded-9ee4-4f1cee51fe12\\scratch\\quiz_bank_cases_report.md")
     add("```")
     add("")
-    add("脚本仅使用 Python 标准库（json / sqlite3 / re / hashlib / random），不修改任何源 JSON/CSV，"
+    add("脚本仅使用 Python 标准库（json / sqlite3 / re / hashlib），不修改任何源 JSON/CSV，"
         "只写入 `storage/database/quiz-bank.sqlite3` 与 `--report` 指定的报告。")
     add("")
     return "\n".join(lines) + "\n"
@@ -1864,12 +2042,14 @@ def main(argv=None) -> int:
     parser.add_argument("--report", type=Path, default=None, help="optional markdown report path")
     parser.add_argument("--baseline", type=Path, default=None,
                         help="previous build to diff the legacy banks against")
+    parser.add_argument("--compat-baseline", type=Path, default=None,
+                        help="previous build to diff all six banks on qid / node identity")
     args = parser.parse_args(argv)
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
-    return build(args.out, args.report, args.baseline)
+    return build(args.out, args.report, args.baseline, args.compat_baseline)
 
 
 if __name__ == "__main__":

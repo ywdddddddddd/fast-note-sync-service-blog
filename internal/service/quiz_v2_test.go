@@ -4,12 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2649,5 +2652,555 @@ func TestQuizV2ThreeLevelTreeScopeAndExam(t *testing.T) {
 	}
 	if paper.TotalCount != 3 {
 		t.Errorf("single-paper exam total = %d, want 3", paper.TotalCount)
+	}
+}
+
+// ── Shared AI explanations and the leaderboard ────────────────────────────────────────────
+
+// TestQv2MaskPassphrase pins the one rule that matters: the plaintext never comes back out.
+//
+// TestQv2MaskPassphrase 钉住唯一重要的一条：明文绝不会从返回值里出来。
+func TestQv2MaskPassphrase(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"ywd-demo-0000-3jsp", "ywd-****-3jsp"},
+		{"a-bcdef", "a-****-bcdef"},
+		{"abcdefgh", "ab****gh"},
+		{"abc", "****"},
+		{"", "****"},
+		{"toolongprefix-abcdef", "to****ef"},
+	}
+	for _, tc := range cases {
+		got := qv2MaskPassphrase(tc.in)
+		if got != tc.want {
+			t.Errorf("qv2MaskPassphrase(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if tc.in != "" && strings.Contains(got, tc.in) {
+			t.Errorf("qv2MaskPassphrase(%q) leaked the plaintext: %q", tc.in, got)
+		}
+	}
+}
+
+// qv2SeedLeaderboardStates inserts answered rows for one profile. The tag keeps two batches for
+// the same profile from colliding on the (profile_id, qid) primary key.
+//
+// qv2SeedLeaderboardStates 为一个档案插入已作答的行。tag 使同一档案的两批数据不会在
+// (profile_id, qid) 主键上撞车。
+func qv2SeedLeaderboardStates(t *testing.T, userPath, profileID, tag string, done, correct int, updatedAt int64) {
+	t.Helper()
+	db, err := sql.Open(gosqlite.DriverName, qv2DSN(userPath, "journal_mode(WAL)", "busy_timeout(5000)"))
+	if err != nil {
+		t.Fatalf("open user db: %v", err)
+	}
+	defer db.Close()
+	for i := 0; i < done; i++ {
+		lastCorrect := 0
+		if i < correct {
+			lastCorrect = 1
+		}
+		if _, err := db.Exec(
+			`INSERT INTO quiz_user_state (profile_id, qid, attempt_count, last_correct, updated_at)
+			 VALUES (?, ?, 1, ?, ?)`,
+			profileID, fmt.Sprintf("%s-%d", tag, i), lastCorrect, updatedAt); err != nil {
+			t.Fatalf("seed leaderboard state %s/%s-%d: %v", profileID, tag, i, err)
+		}
+	}
+}
+
+func qv2AlmostEqual(a, b float64) bool {
+	diff := a - b
+	return diff < 1e-9 && diff > -1e-9
+}
+
+// TestQuizV2Leaderboard covers the whole ranking contract: done and accuracy orderings, the
+// 20-question qualification floor, the 7d window, nickname override, IsMe, and a passphrase that
+// was removed from the config.
+//
+// TestQuizV2Leaderboard 覆盖整份排名契约：done 与 accuracy 两种排序、20 题合格线、7d 窗口、
+// 昵称覆盖、IsMe，以及已从配置删掉的口令。
+func TestQuizV2Leaderboard(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t, "alpha", "beta", "gamma")
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	alphaID := qv2ProfileID("alpha")
+	betaID := qv2ProfileID("beta")
+	gammaID := qv2ProfileID("gamma")
+	ghostID := qv2ProfileID("ghost")
+
+	// alpha: 25 done / 20 correct in the window, plus 5 older rows outside it.
+	// beta: 30 / 30. gamma: 10 / 9 (below the accuracy floor). ghost: 50 / 50, not configured.
+	//
+	// alpha：窗口内 25 题对 20 题，另有 5 条窗口外的旧记录。
+	// beta：30/30。gamma：10/9（低于正确率门槛）。ghost：50/50，但不在配置中。
+	qv2SeedLeaderboardStates(t, env.userPath, alphaID, "recent", 25, 20, now)
+	qv2SeedLeaderboardStates(t, env.userPath, alphaID, "old", 5, 5, now-8*86400)
+	qv2SeedLeaderboardStates(t, env.userPath, betaID, "recent", 30, 30, now)
+	qv2SeedLeaderboardStates(t, env.userPath, gammaID, "recent", 10, 9, now)
+	qv2SeedLeaderboardStates(t, env.userPath, ghostID, "recent", 50, 50, now)
+
+	if err := svc.SavePrefs(ctx, alphaID, dto.QuizUserPrefs{Nickname: " 老白 "}); err != nil {
+		t.Fatalf("save alpha nickname: %v", err)
+	}
+	// Control characters are dropped and the result is capped at 16 runes.
+	// 控制字符被丢弃，结果按 rune 截断到 16 个字符。
+	if err := svc.SavePrefs(ctx, betaID, dto.QuizUserPrefs{
+		Nickname: "\n  一二三四五六七八九十一二三四五六七八九十\t ",
+	}); err != nil {
+		t.Fatalf("save beta nickname: %v", err)
+	}
+	prefs, err := svc.qv2LoadPrefs(ctx, betaID)
+	if err != nil {
+		t.Fatalf("load beta prefs: %v", err)
+	}
+	if prefs.Nickname != "一二三四五六七八九十一二三四五六" {
+		t.Fatalf("nickname normalization = %q, want 16 runes", prefs.Nickname)
+	}
+
+	// done ordering over all time: beta(30, 1.0) beats alpha(30, 0.8333) on accuracy.
+	// 全时段 done 排序：beta(30, 1.0) 凭正确率压过 alpha(30, 0.8333)。
+	board, err := svc.GetLeaderboard(ctx, alphaID, "all", "done")
+	if err != nil {
+		t.Fatalf("leaderboard done: %v", err)
+	}
+	if board.Range != "all" || board.Sort != "done" || board.MinAccuracyDone != qv2LeaderboardMinAccuracyDone {
+		t.Fatalf("leaderboard meta = %+v", board)
+	}
+	if board.TotalActive != 3 || len(board.Items) != 3 {
+		t.Fatalf("done board items = %d total=%d, want 3", len(board.Items), board.TotalActive)
+	}
+	wantDone := []struct {
+		profile string
+		done    int
+		correct int
+		rank    int
+	}{
+		{betaID, 30, 30, 1},
+		{alphaID, 30, 25, 2},
+		{gammaID, 10, 9, 3},
+	}
+	for i, want := range wantDone {
+		got := board.Items[i]
+		if strings.Contains(got.DisplayName, "alpha") || strings.Contains(got.MaskedKey, "alpha") {
+			t.Fatalf("display name leaked a passphrase: %+v", got)
+		}
+		if got.DoneCount != want.done || got.CorrectCount != want.correct || got.Rank != want.rank {
+			t.Fatalf("done item %d = %+v, want %+v", i, got, want)
+		}
+		if !got.Qualified {
+			t.Fatalf("done item %d must be qualified", i)
+		}
+	}
+	if board.Items[0].DisplayName != "一二三四五六七八九十一二三四五六" {
+		t.Fatalf("nickname override = %q", board.Items[0].DisplayName)
+	}
+	if board.Items[1].DisplayName != "老白" {
+		t.Fatalf("alpha display name = %q, want 老白", board.Items[1].DisplayName)
+	}
+	if board.Items[2].DisplayName != "口令 #3 · ga****ma" {
+		t.Fatalf("gamma display name = %q, want masked default", board.Items[2].DisplayName)
+	}
+	if board.Me == nil || !board.Me.IsMe || board.Me.Rank != 2 || board.Me.Nickname != "老白" {
+		t.Fatalf("Me = %+v, want alpha rank 2", board.Me)
+	}
+	if !qv2AlmostEqual(board.Items[1].Accuracy, 25.0/30.0) {
+		t.Fatalf("alpha accuracy = %v, want 25/30", board.Items[1].Accuracy)
+	}
+
+	// accuracy ordering: beta(1.0) then alpha(0.8333) qualify; gamma(10) does not.
+	// 正确率排序：beta(1.0)、alpha(0.8333) 合格；gamma(10 题) 不合格。
+	board, err = svc.GetLeaderboard(ctx, gammaID, "all", "accuracy")
+	if err != nil {
+		t.Fatalf("leaderboard accuracy: %v", err)
+	}
+	if len(board.Items) != 3 {
+		t.Fatalf("accuracy board items = %d, want 3", len(board.Items))
+	}
+	if board.Items[0].Rank != 1 || board.Items[1].Rank != 2 {
+		t.Fatalf("qualified ranks = %d,%d, want 1,2", board.Items[0].Rank, board.Items[1].Rank)
+	}
+	if board.Items[2].Qualified || board.Items[2].Rank != 0 {
+		t.Fatalf("gamma must be unqualified with rank 0: %+v", board.Items[2])
+	}
+	if board.Items[2].DoneCount != 10 {
+		t.Fatalf("unqualified ordering = %+v, want gamma last", board.Items[2])
+	}
+	if board.Me == nil || !board.Me.IsMe || board.Me.Rank != 0 || board.Me.Qualified {
+		t.Fatalf("gamma Me = %+v", board.Me)
+	}
+
+	// 7d drops alpha's five old rows: 25/20 instead of 30/25.
+	// 7d 丢弃 alpha 那五条旧记录：25/20 而不是 30/25。
+	board, err = svc.GetLeaderboard(ctx, alphaID, "7d", "done")
+	if err != nil {
+		t.Fatalf("leaderboard 7d: %v", err)
+	}
+	if board.Range != "7d" {
+		t.Fatalf("range = %q, want 7d", board.Range)
+	}
+	if board.Items[1].DoneCount != 25 || board.Items[1].CorrectCount != 20 {
+		t.Fatalf("7d alpha = %+v, want 25/20", board.Items[1])
+	}
+
+	// Unknown values normalise rather than fail.
+	// 未知取值归一化，而不是报错。
+	board, err = svc.GetLeaderboard(ctx, alphaID, "bogus", "bogus")
+	if err != nil {
+		t.Fatalf("leaderboard normalisation: %v", err)
+	}
+	if board.Range != "all" || board.Sort != "done" {
+		t.Fatalf("normalised meta = %+v", board)
+	}
+
+	// A passphrase removed from the config must vanish from the board, and its own Me row is an
+	// identity with rank 0 rather than a ranked entry.
+	// 已从配置删除的口令必须从榜单消失，它自己的 Me 只是一条 0 名次的身份，而不是上榜条目。
+	board, err = svc.GetLeaderboard(ctx, ghostID, "all", "done")
+	if err != nil {
+		t.Fatalf("leaderboard ghost: %v", err)
+	}
+	for _, item := range board.Items {
+		if item.DoneCount == 50 && item.CorrectCount == 50 {
+			t.Fatalf("removed passphrase still on the board: %+v", item)
+		}
+	}
+	if board.Me == nil || board.Me.Rank != 0 || !board.Me.IsMe {
+		t.Fatalf("ghost Me = %+v", board.Me)
+	}
+
+	// Gate off: one shared default profile, no items yet, Me still filled.
+	// 未设门禁：只有一个共享的 default 档案，尚无条目，Me 仍被填充。
+	openSvc := env.service(t)
+	board, err = openSvc.GetLeaderboard(ctx, "default", "all", "done")
+	if err != nil {
+		t.Fatalf("leaderboard gate off: %v", err)
+	}
+	if len(board.Items) != 0 || board.TotalActive != 0 {
+		t.Fatalf("gate-off board = %+v, want empty items", board)
+	}
+	if board.Me == nil || board.Me.Slot != 1 || board.Me.MaskedKey != "default" || !board.Me.IsMe {
+		t.Fatalf("gate-off Me = %+v", board.Me)
+	}
+}
+
+// qv2MockUpstream is a minimal OpenAI-compatible SSE server that records every request body.
+//
+// qv2MockUpstream 是一个最小的 OpenAI 兼容 SSE 服务，记录每一次请求体。
+type qv2MockUpstream struct {
+	mu       sync.Mutex
+	requests []map[string]any
+	replies  []string
+	failAt   int // 1-based index of the request that answers HTTP 500; 0 = never
+	delay    time.Duration
+	server   *httptest.Server
+}
+
+func newQv2MockUpstream(t *testing.T, replies ...string) *qv2MockUpstream {
+	t.Helper()
+	m := &qv2MockUpstream{replies: replies}
+	m.server = httptest.NewServer(http.HandlerFunc(m.handle))
+	t.Cleanup(m.server.Close)
+	return m
+}
+
+func (m *qv2MockUpstream) handle(w http.ResponseWriter, r *http.Request) {
+	raw, _ := io.ReadAll(r.Body)
+	var body map[string]any
+	_ = json.Unmarshal(raw, &body)
+
+	m.mu.Lock()
+	idx := len(m.requests)
+	m.requests = append(m.requests, body)
+	reply := ""
+	if len(m.replies) > 0 {
+		if idx < len(m.replies) {
+			reply = m.replies[idx]
+		} else {
+			reply = m.replies[len(m.replies)-1]
+		}
+	}
+	fail := m.failAt > 0 && idx+1 == m.failAt
+	m.mu.Unlock()
+
+	if m.delay > 0 {
+		time.Sleep(m.delay)
+	}
+	if fail {
+		http.Error(w, "mock upstream failure", http.StatusInternalServerError)
+		return
+	}
+	chunk, _ := json.Marshal(map[string]any{
+		"choices": []any{map[string]any{"delta": map[string]any{"content": reply}}},
+	})
+	w.Header().Set("Content-Type", "text/event-stream")
+	_, _ = io.WriteString(w, "data: "+string(chunk)+"\n\n")
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+}
+
+func (m *qv2MockUpstream) snapshot() []map[string]any {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]map[string]any, len(m.requests))
+	copy(out, m.requests)
+	return out
+}
+
+func (m *qv2MockUpstream) route() []AskRoute {
+	return []AskRoute{{
+		Name:    "mock",
+		BaseURL: m.server.URL,
+		APIKey:  "sk-test",
+		Model:   "deepseek-chat",
+		Timeout: 5 * time.Second,
+	}}
+}
+
+// TestGenerateQuestionAIExplainSelfVerify pins the two-stage contract: two requests, the second
+// carrying the first draft as an assistant message, temperatures at or below 0.2, the audit block
+// stripped, and verified=true only when <final> parsed.
+//
+// TestGenerateQuestionAIExplainSelfVerify 钉住两段式契约：两次请求，第二次把初稿作为 assistant 消息携带，
+// 温度不高于 0.2，审校块被剥离，只有解析出 <final> 时 verified 才为 true。
+func TestGenerateQuestionAIExplainSelfVerify(t *testing.T) {
+	const draft = "### 一、答案归因\n- 锚点：牙釉质覆盖牙冠表面。\n### 二、核心解题思路\n根据题目给定答案，选 A。"
+	mock := newQv2MockUpstream(t,
+		draft,
+		"<audit>A.[有答案依据] 第一句。\nC.[与答案冲突] 应删除。</audit>\n<final>### 一、答案归因\n牙釉质是牙冠最外层。</final>",
+	)
+	q := &dto.QuizQuestionDTO{
+		QID:         "q1",
+		TypeStr:     "单选题",
+		Stem:        "牙冠最外层的组织是？",
+		Options:     []dto.QuizOptionDTO{{Key: "A", Text: "牙釉质"}, {Key: "B", Text: "牙本质"}},
+		Answer:      "A",
+		Explanation: "牙釉质覆盖牙冠表面。",
+		RestoreText: "牙体解剖",
+	}
+
+	content, verified, model, err := GenerateQuestionAIExplain(context.Background(), mock.route(), q, true)
+	if err != nil {
+		t.Fatalf("generate with self-verify: %v", err)
+	}
+	if !verified {
+		t.Fatal("verified must be true when <final> parsed")
+	}
+	if content != "### 一、答案归因\n牙釉质是牙冠最外层。" {
+		t.Fatalf("verified content = %q", content)
+	}
+	if strings.Contains(content, "<audit>") || strings.Contains(content, "A.[有答案依据]") {
+		t.Fatalf("audit leaked into the final text: %q", content)
+	}
+	if model != "deepseek-chat" {
+		t.Fatalf("model = %q, want deepseek-chat", model)
+	}
+
+	requests := mock.snapshot()
+	if len(requests) != 2 {
+		t.Fatalf("self-verify made %d requests, want 2", len(requests))
+	}
+	for i, req := range requests {
+		temp, _ := req["temperature"].(float64)
+		if temp > 0.2 {
+			t.Fatalf("request %d temperature = %v, want <= 0.2", i, temp)
+		}
+	}
+	if got, _ := requests[0]["max_tokens"].(float64); got != qv2AIExplainStage1Tokens {
+		t.Fatalf("stage 1 max_tokens = %v, want %d", got, qv2AIExplainStage1Tokens)
+	}
+	if got, _ := requests[1]["max_tokens"].(float64); got != qv2AIExplainStage2Tokens {
+		t.Fatalf("stage 2 max_tokens = %v, want %d", got, qv2AIExplainStage2Tokens)
+	}
+	msgs, _ := requests[1]["messages"].([]any)
+	if len(msgs) != 4 {
+		t.Fatalf("stage 2 messages = %d, want 4", len(msgs))
+	}
+	assistant, _ := msgs[2].(map[string]any)
+	if assistant["role"] != "assistant" || assistant["content"] != draft {
+		t.Fatalf("stage 2 must replay the draft as an assistant message: %+v", assistant)
+	}
+	verifyMsg, _ := msgs[3].(map[string]any)
+	if verifyMsg["role"] != "user" || !strings.Contains(verifyMsg["content"].(string), "<audit>") {
+		t.Fatalf("stage 2 verify prompt missing: %+v", verifyMsg)
+	}
+
+	// selfVerify=false: one request, verified=false, the draft comes back untouched.
+	// selfVerify=false：一次请求，verified=false，初稿原样返回。
+	single := newQv2MockUpstream(t, draft)
+	content, verified, _, err = GenerateQuestionAIExplain(context.Background(), single.route(), q, false)
+	if err != nil {
+		t.Fatalf("generate without self-verify: %v", err)
+	}
+	if verified {
+		t.Fatal("verified must be false without the second pass")
+	}
+	if content != draft {
+		t.Fatalf("single-pass content = %q, want the draft", content)
+	}
+	if len(single.snapshot()) != 1 {
+		t.Fatalf("single pass made %d requests, want 1", len(single.snapshot()))
+	}
+
+	// A failed second pass falls back to the draft, honestly marked unverified.
+	// 第二段失败时回退到初稿，并如实标记为未验证。
+	failing := newQv2MockUpstream(t, draft, "unused")
+	failing.failAt = 2
+	content, verified, _, err = GenerateQuestionAIExplain(context.Background(), failing.route(), q, true)
+	if err != nil {
+		t.Fatalf("stage 2 failure must not fail the call: %v", err)
+	}
+	if verified || content != draft {
+		t.Fatalf("stage 2 failure = verified:%v content:%q, want draft/unverified", verified, content)
+	}
+}
+
+func TestExtractVerifiedExplain(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+		ok   bool
+	}{
+		{"plain", "<audit>A 类</audit><final>正文</final>", "正文", true},
+		{"residual audit inside final", "<final><audit>x</audit>干净正文</final>", "干净正文", true},
+		{"unclosed final", "<final>正文", "正文", true},
+		{"no tags", "只有正文", "", false},
+		{"empty final", "<audit>A</audit><final>   </final>", "", false},
+		{"only audit", "<audit>A</audit>", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := extractVerifiedExplain(tc.raw)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("%s: extractVerifiedExplain(%q) = (%q,%v), want (%q,%v)", tc.name, tc.raw, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// TestQuizV2AIExplainSharedCacheAndSingleflight covers the three properties the feature is built
+// on: one explanation shared across profiles, HasAIExplain hydrated on every question read, and
+// concurrent cold requests merged into a single upstream call.
+//
+// TestQuizV2AIExplainSharedCacheAndSingleflight 覆盖这个功能赖以成立的三条性质：一份讲解跨档案共享、
+// 每次读取题目都水合 HasAIExplain、并发冷请求合并成一次上游调用。
+func TestQuizV2AIExplainSharedCacheAndSingleflight(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t, "alpha", "beta")
+	ctx := context.Background()
+
+	mock := newQv2MockUpstream(t,
+		"### 一、答案归因\n共享讲解正文",
+		"### 一、答案归因\n第二份讲解",
+	)
+	mock.delay = 100 * time.Millisecond
+	routes := mock.route()
+
+	alphaID := qv2ProfileID("alpha")
+	betaID := qv2ProfileID("beta")
+
+	first, err := svc.GetOrGenerateQuestionAIExplain(ctx, routes, "q1", alphaID, false)
+	if err != nil {
+		t.Fatalf("alpha generate: %v", err)
+	}
+	if first.Cached || !strings.Contains(first.Content, "共享讲解正文") || first.CreatedAt == 0 {
+		t.Fatalf("alpha first response = %+v", first)
+	}
+
+	second, err := svc.GetOrGenerateQuestionAIExplain(ctx, routes, "q1", betaID, false)
+	if err != nil {
+		t.Fatalf("beta read: %v", err)
+	}
+	if !second.Cached || second.Content != first.Content || second.CreatedAt != first.CreatedAt {
+		t.Fatalf("beta must read alpha's cached explanation: %+v", second)
+	}
+	if calls := len(mock.snapshot()); calls != 1 {
+		t.Fatalf("shared cache used %d upstream calls, want 1", calls)
+	}
+
+	// Hydration: beta's normal question read carries the flag.
+	// 水合：beta 的常规题目读取带着这个标志。
+	page, err := svc.QueryQuestions(ctx, betaID, dto.QuizQueryReq{Limit: 50})
+	if err != nil {
+		t.Fatalf("query questions: %v", err)
+	}
+	seen := false
+	for _, q := range page.Questions {
+		if q.QID != "q1" {
+			continue
+		}
+		seen = true
+		if !q.HasAIExplain {
+			t.Fatal("q1 must carry hasAiExplain after the shared explanation exists")
+		}
+	}
+	if !seen {
+		t.Fatal("q1 missing from the question page")
+	}
+	for _, q := range page.Questions {
+		if q.QID != "q1" && q.HasAIExplain {
+			t.Fatalf("%s must not claim an explanation it does not have", q.QID)
+		}
+	}
+
+	// Singleflight: two cold requests for q2 overlap and share one upstream call.
+	// singleflight：q2 的两个冷请求重叠，共用一次上游调用。
+	start := make(chan struct{})
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, errs[i] = svc.GetOrGenerateQuestionAIExplain(ctx, routes, "q2", alphaID, false)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent request %d: %v", i, err)
+		}
+	}
+	if calls := len(mock.snapshot()); calls != 2 {
+		t.Fatalf("upstream calls = %d, want 2 (one per qid)", calls)
+	}
+}
+
+// TestQuizV2GetQuestionByIDWithGroup pins the question read the explainer depends on: a complete
+// DTO, the group's shared stem and shared options attached, and a sentinel error for a qid the
+// bank does not hold.
+//
+// TestQuizV2GetQuestionByIDWithGroup 钉住讲解器依赖的题目读取：完整 DTO、附上题组共用题干与共用选项，
+// 以及题库缺少该 qid 时的哨兵错误。
+func TestQuizV2GetQuestionByIDWithGroup(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	q, err := svc.GetQuestionByID(ctx, "q5")
+	if err != nil {
+		t.Fatalf("get q5: %v", err)
+	}
+	if q.QID != "q5" || q.Stem == "" || q.Answer != "B" {
+		t.Fatalf("q5 = %+v", q)
+	}
+	if q.Group == nil || q.Group.SharedStem != "患者男，35岁，要求修复缺失牙。" || len(q.Group.SharedOptions) != 2 {
+		t.Fatalf("q5 group = %+v, want shared stem and two shared options", q.Group)
+	}
+
+	prompt := buildQuestionAIExplainPrompt(q)
+	for _, want := range []string{
+		"题型：单选题",
+		"共用病例：患者男，35岁，要求修复缺失牙。",
+		"题干：该患者最可能的诊断是？",
+		"【给定正确答案】B",
+		"【题目原解析】结合影像学表现。",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt missing %q:\n%s", want, prompt)
+		}
+	}
+
+	if _, err := svc.GetQuestionByID(ctx, "no-such-qid"); !errors.Is(err, ErrQuizQuestionNotFound) {
+		t.Fatalf("missing qid error = %v, want ErrQuizQuestionNotFound", err)
 	}
 }

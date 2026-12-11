@@ -149,6 +149,14 @@ type QuizQuestionDTO struct {
 	Group      *QuizGroupDTO     `json:"group,omitempty"`
 	UserState  *QuizUserStateDTO `json:"userState,omitempty"`
 	SRS        *QuizSRSCardDTO   `json:"srs,omitempty"`
+
+	// HasAIExplain reports whether a shared AI explanation already exists for this question, so
+	// the workbench can show the entry without asking for it first. The explanation itself is
+	// fetched from /questions/ai-explain.
+	//
+	// HasAIExplain 表示这道题已有共享的 AI 讲解，工作台因此无需先请求即可展示入口；
+	// 讲解正文由 /questions/ai-explain 获取。
+	HasAIExplain bool `json:"hasAiExplain,omitempty"`
 }
 
 // QuizUserPrefs is the per-profile UI preference blob. It is stored as JSON so adding a
@@ -163,6 +171,12 @@ type QuizUserPrefs struct {
 	ActivePlanID   string            `json:"activePlanId"`
 	ThemeHint      string            `json:"themeHint"`
 	RandomConfig   *QuizRandomConfig `json:"randomConfig,omitempty"`
+
+	// Nickname is the public display name on the leaderboard. It is optional: without one the
+	// board shows the masked passphrase instead.
+	//
+	// Nickname 是排行榜上的公开昵称。可选：没有昵称时榜单展示脱敏口令。
+	Nickname string `json:"nickname,omitempty"`
 }
 
 // QuizRandomConfig is the cloud-remembered scope and sampling settings for quick random drills.
@@ -199,22 +213,22 @@ type QuizPlanScope struct {
 //
 // QuizPlanDTO 是一个学习计划及其实时进度。
 type QuizPlanDTO struct {
-	PlanID          string        `json:"planId"`
-	Name            string        `json:"name"`
-	Scope           QuizPlanScope `json:"scope"`
-	QModes          []int         `json:"qModes"`
-	TypeStrs        []string      `json:"typeStrs"`
+	PlanID                   string        `json:"planId"`
+	Name                     string        `json:"name"`
+	Scope                    QuizPlanScope `json:"scope"`
+	QModes                   []int         `json:"qModes"`
+	TypeStrs                 []string      `json:"typeStrs"`
 	DailyNew                 int           `json:"dailyNew"`
 	DailyReview              int           `json:"dailyReview"`
 	SkipTomorrowOnFirstRight bool          `json:"skipTomorrowOnFirstRight"`
 	IsActive                 bool          `json:"isActive"`
-	TotalInScope    int           `json:"totalInScope"`
-	LearnedCount    int           `json:"learnedCount"`
-	DueCount        int           `json:"dueCount"`
-	TodayNewDone    int           `json:"todayNewDone"`
-	TodayReviewDone int           `json:"todayReviewDone"`
-	TodayCorrect    int           `json:"todayCorrect"`
-	TodayWrong      int           `json:"todayWrong"`
+	TotalInScope             int           `json:"totalInScope"`
+	LearnedCount             int           `json:"learnedCount"`
+	DueCount                 int           `json:"dueCount"`
+	TodayNewDone             int           `json:"todayNewDone"`
+	TodayReviewDone          int           `json:"todayReviewDone"`
+	TodayCorrect             int           `json:"todayCorrect"`
+	TodayWrong               int           `json:"todayWrong"`
 	// TodayRemNew and TodayRemReview are the two numbers a flashcard-style home screen puts on
 	// its two buttons. Both are already capped by what the scope can still offer, so the browser
 	// never has to reason about "quota minus done" versus "how many questions are left".
@@ -233,11 +247,11 @@ type QuizPlanDTO struct {
 // QuizPlanUpsertReq 新建或更新计划。SetActive 在同一次调用里把它设为当前计划，
 // 正是计划编辑器的保存按钮要做的事。
 type QuizPlanUpsertReq struct {
-	PlanID      string        `json:"planId"`
-	Name        string        `json:"name"`
-	Scope       QuizPlanScope `json:"scope"`
-	QModes      []int         `json:"qModes"`
-	TypeStrs    []string      `json:"typeStrs"`
+	PlanID                   string        `json:"planId"`
+	Name                     string        `json:"name"`
+	Scope                    QuizPlanScope `json:"scope"`
+	QModes                   []int         `json:"qModes"`
+	TypeStrs                 []string      `json:"typeStrs"`
 	DailyNew                 int           `json:"dailyNew"`
 	DailyReview              int           `json:"dailyReview"`
 	SkipTomorrowOnFirstRight *bool         `json:"skipTomorrowOnFirstRight,omitempty"`
@@ -554,4 +568,67 @@ type QuizPlanAIAdviceResp struct {
 	Cached    bool   `json:"cached"`
 	Model     string `json:"model,omitempty"`
 	ElapsedMs int64  `json:"elapsedMs,omitempty"`
+}
+
+// QuizQuestionAIExplainReq asks for the shared AI explanation of one question.
+//
+// QuizQuestionAIExplainReq 请求某道题的共享 AI 讲解。
+type QuizQuestionAIExplainReq struct {
+	QID string `json:"qid"`
+}
+
+// QuizQuestionAIExplainResp is the shared, cross-profile AI explanation of one question.
+//
+// Verified means the two-stage self-verification pass produced the text; Cached means the text
+// came from the shared cache rather than from a model call made for this request.
+//
+// QuizQuestionAIExplainResp 是一道题跨档案共享的 AI 讲解。
+//
+// Verified 表示正文来自两段式自验证；Cached 表示正文取自共享缓存，而不是本次请求调用模型生成。
+type QuizQuestionAIExplainResp struct {
+	QID       string `json:"qid"`
+	Content   string `json:"content"`
+	Verified  bool   `json:"verified"`
+	Cached    bool   `json:"cached"`
+	Model     string `json:"model"`
+	CreatedAt int64  `json:"createdAt"`
+}
+
+// QuizLeaderboardEntryDTO is one profile's row on the leaderboard.
+//
+// Accuracy is a 0..1 fraction (0.85 = 85%), not a percentage: the workbench renders it with
+// Math.round(accuracy * 100). Rank is 0 for entries that do not qualify in accuracy mode.
+//
+// QuizLeaderboardEntryDTO 是排行榜上某个档案的一行。
+//
+// Accuracy 是 0..1 的小数（0.85 表示 85%），不是百分数：工作台用 Math.round(accuracy * 100) 渲染。
+// Rank 在正确率模式下对不合格条目为 0。
+type QuizLeaderboardEntryDTO struct {
+	Rank         int     `json:"rank"`
+	DisplayName  string  `json:"displayName"`
+	MaskedKey    string  `json:"maskedKey"`
+	Nickname     string  `json:"nickname,omitempty"`
+	Slot         int     `json:"slot"`
+	DoneCount    int     `json:"doneCount"`
+	CorrectCount int     `json:"correctCount"`
+	Accuracy     float64 `json:"accuracy"` // 0..1
+	Qualified    bool    `json:"qualified"`
+	IsMe         bool    `json:"isMe"`
+}
+
+// QuizLeaderboardResp is the whole leaderboard plus the caller's own row.
+//
+// Me is always present, even when the caller has not answered enough questions to appear in
+// Items; that is what lets the workbench show "your rank" on a fresh profile.
+//
+// QuizLeaderboardResp 是完整排行榜加上调用者自己的一行。
+//
+// Me 始终存在，即使调用者做题太少没有进入 Items；工作台因此能在新档案上显示「我的排名」。
+type QuizLeaderboardResp struct {
+	Range           string                    `json:"range"`
+	Sort            string                    `json:"sort"`
+	MinAccuracyDone int                       `json:"minAccuracyDone"`
+	TotalActive     int                       `json:"totalActive"`
+	Me              *QuizLeaderboardEntryDTO  `json:"me"`
+	Items           []QuizLeaderboardEntryDTO `json:"items"`
 }

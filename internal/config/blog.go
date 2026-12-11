@@ -172,6 +172,25 @@ type BlogConfig struct {
 	// AITipQRPath 是 /blog/ai-tip-qr.jpg 公开提供的赞赏二维码图片路径，供全站博客「问道 AI」
 	// 与刷题 AI 诊断卡片共同展示。
 	AITipQRPath string `yaml:"ai-tip-qr-path" default:"storage/uploads/blog-ai-tip-qr.jpg"`
+
+	// QuizAISelfVerify turns on the second, self-verification pass of the quiz AI explainer.
+	// Unset means on: the verified explanation is the product, not an option, and a deployment
+	// that wants the cheaper single-pass draft has to say so explicitly.
+	//
+	// QuizAISelfVerify 开启刷题 AI 讲解的第二段自验证。未配置时为开：经过验证的讲解才是产品，
+	// 而不是可选项；想要更省钱的单段初稿必须显式关闭。
+	QuizAISelfVerify *bool `yaml:"quiz-ai-self-verify"`
+}
+
+// QuizAISelfVerifyEnabled reports whether the AI explainer runs its verification pass.
+//
+// Unset reads as on, so a hand-edited config that drops the key keeps the verified behaviour.
+//
+// QuizAISelfVerifyEnabled 报告 AI 讲解是否执行自验证。
+//
+// 未配置读作开启，使手工编辑删掉该键的配置仍保留「经过验证」的行为。
+func (b BlogConfig) QuizAISelfVerifyEnabled() bool {
+	return b.QuizAISelfVerify == nil || *b.QuizAISelfVerify
 }
 
 // DislikeBurst reports whether the dislike burst is enabled, defaulting to on.

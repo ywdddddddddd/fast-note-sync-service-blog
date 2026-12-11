@@ -81,6 +81,12 @@ func registerBlogQuizV2APIRoutes(r *gin.Engine, appContainer *app.App) {
 	api.GET("/questions", h.questions)
 	api.POST("/random", h.randomQuestions)
 
+	// Shared AI explanations and the cross-profile leaderboard.
+	// 共享 AI 讲解与跨档案排行榜。
+	api.GET("/questions/ai-explain", h.getQuestionAIExplain)
+	api.POST("/questions/ai-explain", h.generateQuestionAIExplain)
+	api.GET("/leaderboard", h.leaderboard)
+
 	// Answering.
 	// 作答。
 	api.POST("/answer", h.answer)
@@ -656,10 +662,27 @@ const (
 	quizAIAdviceLimit  = 3
 )
 
+// quizQuestionAIExplainWindow/Limit keep the explanation endpoint on its own budget: one
+// explanation is a two-stage model call, so it must not share the diagnosis window.
+//
+// quizQuestionAIExplainWindow/Limit 让讲解端点使用自己的预算：一次讲解是两段模型调用，
+// 不能与诊断共用同一个窗口。
+const (
+	quizQuestionAIExplainWindow = time.Minute
+	quizQuestionAIExplainLimit  = 3
+)
+
 type quizAdviceRateLimiter struct {
 	mu   sync.Mutex
 	hits map[string][]time.Time
 	now  func() time.Time
+
+	// window and limit override the diagnosis defaults, so one implementation serves both
+	// AI endpoints without either of them silently inheriting the other's budget.
+	//
+	// window 与 limit 覆盖诊断的默认值，使同一份实现服务两个 AI 端点，而两者都不会静默继承对方的预算。
+	window time.Duration
+	limit  int
 }
 
 var quizAIAdviceLimiter = &quizAdviceRateLimiter{
@@ -667,15 +690,29 @@ var quizAIAdviceLimiter = &quizAdviceRateLimiter{
 	now:  time.Now,
 }
 
+var quizQuestionAILimiter = &quizAdviceRateLimiter{
+	hits:   map[string][]time.Time{},
+	now:    time.Now,
+	window: quizQuestionAIExplainWindow,
+	limit:  quizQuestionAIExplainLimit,
+}
+
 func (l *quizAdviceRateLimiter) allow(ip string) bool {
+	window, limit := l.window, l.limit
+	if window <= 0 {
+		window = quizAIAdviceWindow
+	}
+	if limit <= 0 {
+		limit = quizAIAdviceLimit
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
 	if len(l.hits) > quizLimiterMaxKeys {
 		l.hits = map[string][]time.Time{}
 	}
-	kept := pruneWindow(l.hits[ip], now, quizAIAdviceWindow)
-	if len(kept) >= quizAIAdviceLimit {
+	kept := pruneWindow(l.hits[ip], now, window)
+	if len(kept) >= limit {
 		l.hits[ip] = kept
 		return false
 	}
@@ -840,6 +877,130 @@ func (h quizAPI) planAIAdvice(c *gin.Context) {
 		Model:     model,
 		ElapsedMs: time.Since(start).Milliseconds(),
 	})
+}
+
+// getQuestionAIExplain serves the shared explanation of one question and never calls a model.
+// A miss is a normal 200 with cached=false: the workbench then offers to generate it.
+//
+// getQuestionAIExplain 提供某道题的共享讲解，绝不调用模型。未命中是正常的 200 与 cached=false：
+// 工作台随后提示可以生成。
+func (h quizAPI) getQuestionAIExplain(c *gin.Context) {
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	if _, ok := h.profile(c, svc); !ok {
+		return
+	}
+	qid := strings.TrimSpace(c.Query("qid"))
+	if qid == "" {
+		quizFail(c, http.StatusBadRequest, "缺少题目 ID")
+		return
+	}
+	resp, found, err := svc.GetQuestionAIExplain(c.Request.Context(), qid)
+	if err != nil {
+		h.internal(c, "questions/ai-explain", err)
+		return
+	}
+	if !found {
+		quizJSON(c, http.StatusOK, gin.H{"qid": qid, "cached": false})
+		return
+	}
+	quizJSON(c, http.StatusOK, resp)
+}
+
+// generateQuestionAIExplain generates and persists the shared explanation of one question.
+//
+// The cache is consulted before the rate limiter on purpose: a hit costs no tokens, so the
+// second reader of a question must never be told to wait for the first reader's budget.
+//
+// generateQuestionAIExplain 生成并落盘某道题的共享讲解。
+//
+// 缓存先于限流检查是有意的：命中不消耗 token，因此同一道题的第二位读者绝不该因为第一位读者的预算而被要求等待。
+func (h quizAPI) generateQuestionAIExplain(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	var in dto.QuizQuestionAIExplainReq
+	if err := c.ShouldBindJSON(&in); err != nil {
+		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+		return
+	}
+	qid := strings.TrimSpace(in.QID)
+	if qid == "" {
+		quizFail(c, http.StatusBadRequest, "缺少题目 ID")
+		return
+	}
+
+	ctx := c.Request.Context()
+	if cached, found, err := svc.GetQuestionAIExplain(ctx, qid); err != nil {
+		h.internal(c, "questions/ai-explain", err)
+		return
+	} else if found {
+		quizJSON(c, http.StatusOK, cached)
+		return
+	}
+
+	if !quizQuestionAILimiter.allow(c.ClientIP()) {
+		quizFail(c, http.StatusTooManyRequests, "AI 讲解请求过于频繁，请稍后再试")
+		return
+	}
+	routes := quizAIRoutes(h.app)
+	if len(routes) == 0 {
+		quizFail(c, http.StatusServiceUnavailable, "AI 线路尚未配置")
+		return
+	}
+
+	selfVerify := true
+	if cfg := h.app.Config(); cfg != nil {
+		selfVerify = cfg.Blog.QuizAISelfVerifyEnabled()
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 150*time.Second)
+	defer cancel()
+
+	resp, err := svc.GetOrGenerateQuestionAIExplain(callCtx, routes, qid, profileID, selfVerify)
+	if err != nil {
+		if errors.Is(err, service.ErrQuizQuestionNotFound) {
+			quizFail(c, http.StatusNotFound, "题目不存在")
+			return
+		}
+		if lg := h.app.Logger(); lg != nil {
+			lg.Warn("quiz ai explain failed",
+				zap.String("qid", qid), zap.String("error", err.Error()))
+		}
+		quizFail(c, http.StatusBadGateway, "AI 讲解生成失败，请稍后重试")
+		return
+	}
+	quizJSON(c, http.StatusOK, resp)
+}
+
+// leaderboard returns the cross-profile ranking. range and sort are validated by the service,
+// which normalises anything else to all/done.
+//
+// leaderboard 返回跨档案排行榜。range 与 sort 由服务层校验，其余取值归一为 all/done。
+func (h quizAPI) leaderboard(c *gin.Context) {
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	resp, err := svc.GetLeaderboard(c.Request.Context(), profileID, c.Query("range"), c.Query("sort"))
+	if err != nil {
+		h.internal(c, "leaderboard", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, resp)
 }
 
 // startExam builds one mock paper.

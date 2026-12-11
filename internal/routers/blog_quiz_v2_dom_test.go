@@ -5,7 +5,8 @@ package routers
 // TestQuizV2ScriptHasNoBackticksAndParses proves the script parses. This proves it *runs*: a
 // minimal DOM and fetch shim boots it, walks the focus home, opens both queue kinds, switches the
 // font scale, answers one question of each q_mode, requeues a wrong plan answer, sits a mock exam,
-// streams the AI drawer and resolves a related note. The shim is not jsdom on purpose — it supports
+// generates and reads the site-wide shared AI explanation and resolves a related note. The shim is not
+// jsdom on purpose — it supports
 // exactly the selectors and properties this script uses, so a new DOM API in the script shows up
 // here as a failure rather than as a surprise in a browser.
 //
@@ -376,6 +377,8 @@ const Q7 = {
   stem: '该患者最可能的诊断是？', options: [opt('A', '牙髓炎'), opt('B', '牙周炎')],
   answer: 'A', explanation: 'A2 是单个降级题。', restoreText: '', outlineText: '',
   sortOrder: 7, groupSeq: 0, difficulty: 2, dupSchoolCount: 1, dupSchools: [],
+  /* 已生成过全站共享解析的题：按钮直接是「查看」，走 GET 而不是生成等待。 */
+  hasAiExplain: true,
   userState: { qid: 'q7', status: 0, isFavorite: false, isWrongBook: false, noteText: '' }
 };
 
@@ -394,7 +397,7 @@ const BOOT = {
   /* 6 大题库，顺序就是产品口径。首库是 final 而不是 kaoyan：S.bank 的初值必须能在
      列表里找到，否则章节页会对着一个不存在的库画「读取目录」。 */
   banks: [
-    { bankKey: 'final', name: '口腔专业期末考试题', subjectLabel: '大类', chapterLabel: '章节', questionCount: 1200, doneCount: 0, correctCount: 0, wrongCount: 0 },
+    { bankKey: 'final', name: '口腔专业期末考试题', subjectLabel: '大类', chapterLabel: '章节', questionCount: 1200, doneCount: 80, correctCount: 60, wrongCount: 20 },
     { bankKey: 'kaoyan', name: '考研考点分类题', subjectLabel: '学科', chapterLabel: '章节', questionCount: 2550, doneCount: 0, correctCount: 0, wrongCount: 0 },
     { bankKey: 'school', name: '历年考研院校真题', subjectLabel: '院校', chapterLabel: '年份', questionCount: 24202, doneCount: 0, correctCount: 0, wrongCount: 0 },
     { bankKey: 'assistant', name: '口腔执业助理考试题', subjectLabel: '学科', chapterLabel: '章节', questionCount: 9032, doneCount: 0, correctCount: 0, wrongCount: 0 },
@@ -415,10 +418,10 @@ const TREES_BY_BANK = {
     bank: BOOT.banks[0],
     nodes: [{
       nodeId: 'F1', bankKey: 'final', parentId: '', title: '大一期末', identityId: 'F1',
-      level: 1, sortOrder: 1, questionCount: 400, doneCount: 0, correctCount: 0, wrongCount: 0,
+      level: 1, sortOrder: 1, questionCount: 400, doneCount: 80, correctCount: 60, wrongCount: 20,
       children: [{
         nodeId: 'F11', bankKey: 'final', parentId: 'F1', title: '医学细胞生物学', identityId: 'F11',
-        level: 2, sortOrder: 1, questionCount: 200, doneCount: 0, correctCount: 0, wrongCount: 0,
+        level: 2, sortOrder: 1, questionCount: 200, doneCount: 40, correctCount: 30, wrongCount: 10,
         children: [
           { nodeId: 'F111', bankKey: 'final', parentId: 'F11', title: '第一章 绪论', identityId: 'F111', level: 3, sortOrder: 1, questionCount: 80, doneCount: 0, correctCount: 0, wrongCount: 0 },
           { nodeId: 'F112', bankKey: 'final', parentId: 'F11', title: '第二章 细胞膜', identityId: 'F112', level: 3, sortOrder: 2, questionCount: 120, doneCount: 0, correctCount: 0, wrongCount: 0 }
@@ -563,27 +566,6 @@ function json(obj) {
     text: function () { return Promise.resolve(JSON.stringify(obj)); }
   };
 }
-function sse(text) {
-  const bytes = new TextEncoder().encode(text);
-  let sent = false;
-  return {
-    ok: true, status: 200,
-    headers: { get: function () { return 'text/event-stream; charset=utf-8'; } },
-    body: {
-      getReader: function () {
-        return {
-          read: function () {
-            if (sent) { return Promise.resolve({ done: true, value: undefined }); }
-            sent = true;
-            return Promise.resolve({ done: false, value: bytes });
-          }
-        };
-      }
-    },
-    text: function () { return Promise.resolve(text); }
-  };
-}
-
 function qsParam(url, key) {
   const at = url.indexOf('?');
   if (at < 0) { return ''; }
@@ -644,6 +626,18 @@ function fetchShim(path, opt) {
   }
   if (path.indexOf('/api/blog/quiz/plans') === 0 && method === 'POST') { return Promise.resolve(json(PLAN)); }
   if (path.indexOf('/api/blog/quiz/plans') === 0) { return Promise.resolve(json({ items: [PLAN] })); }
+  if (path.indexOf('/api/blog/quiz/questions/ai-explain') === 0) {
+    /* GET 是读全站共享缓存，POST 是首次生成；两者返回同一份形状，
+       因此前端只有一条渲染路径。 */
+    const qid = method === 'GET' ? qsParam(path, 'qid') : (body && body.qid);
+    return Promise.resolve(json({
+      qid: qid,
+      cached: method === 'GET',
+      verified: true,
+      model: 'deepseek-chat',
+      content: '### 解题思路\n> 牙釉质覆盖牙冠表面，是全身最硬的组织。\n**A 正确**，其余选项与题干无关。\n- 先看题干限定词\n- 再排除无关选项'
+    }));
+  }
   if (path.indexOf('/api/blog/quiz/questions') === 0) {
     const mode = qsParam(path, 'mode');
     const status = qsParam(path, 'status');
@@ -701,17 +695,25 @@ function fetchShim(path, opt) {
   if (path.indexOf('/api/blog/quiz/exam/history') === 0) {
     return Promise.resolve(json({ items: [{ sessionId: 'sess-1', title: '模考', mode: 'exam', totalCount: 2, answeredCount: 2, correctCount: 2, durationSec: 30, accuracy: 1, createdAt: 1700000000 }] }));
   }
+  if (path.indexOf('/api/blog/quiz/leaderboard') === 0) {
+    const sort = qsParam(path, 'sort');
+    const items = [
+      { displayName: '读者甲', nickname: '', maskedKey: 'k111', rank: 1, doneCount: 980, accuracy: 0.91, qualified: true },
+      { displayName: '读者乙', nickname: '', maskedKey: 'k222', rank: 2, doneCount: 760, accuracy: 0.88, qualified: true },
+      { displayName: '牙牙', nickname: '牙牙', maskedKey: 'abcd1234', rank: 3, doneCount: 320, accuracy: 0.82, qualified: true, isMe: true },
+      { displayName: '读者丙', nickname: '', maskedKey: 'k333', rank: 4, doneCount: 120, accuracy: 0.79, qualified: true }
+    ];
+    if (sort === 'accuracy') {
+      items.push({ displayName: '读者丁', nickname: '', maskedKey: 'k444', rank: 0, doneCount: 12, accuracy: 1, qualified: false });
+    }
+    return Promise.resolve(json({
+      range: qsParam(path, 'range'), sort: sort,
+      me: { displayName: '牙牙', nickname: '牙牙', maskedKey: 'abcd1234', rank: 3, doneCount: 320, accuracy: 0.82, isMe: true },
+      items: items
+    }));
+  }
   if (path.indexOf('/api/blog/quiz/export') === 0) { return Promise.resolve(json({})); }
   if (path.indexOf('/api/blog/search') === 0) { return Promise.resolve(json({ query: 'x', total: 1, items: SEARCH_ITEMS })); }
-  if (path.indexOf('/api/blog/ask') === 0) {
-    return Promise.resolve(sse(
-      'data: {"type":"retrieval","sources":[]}\n\n' +
-      'data: {"type":"delta","text":"牙釉质是最硬的"}\n\n' +
-      'data: {"type":"delta","text":"组织。"}\n\n' +
-      'data: {"type":"citations","citations":[{"index":1,"title":"口腔笔记 · 牙体解剖","url":"/blog/note-1#h1"}]}\n\n' +
-      'data: {"type":"done"}\n\n'
-    ));
-  }
   return Promise.resolve(json({ ok: true }));
 }
 
@@ -808,7 +810,7 @@ function menuClick(needle) {
       'the gear icon is a 6-tooth mechanical gear SVG');
     assert(gear.innerHTML.indexOf('M12 2.6v3.1') < 0, 'the old sun-ray lines are gone from the gear icon');
   })();
-  eq(count('.qz-tab'), 6, 'the home bottom nav has 6 text items');
+  eq(count('.qz-tab'), 7, 'the home bottom nav has 7 text items');
   assert(all('.qz-tab')[0].textContent.indexOf('计划刷题') >= 0, '计划刷题 is the first bottom nav item');
 
   /* ── 2. random scope dialog: collapsible 3-bank tree + save prefs + random session ── */
@@ -886,6 +888,14 @@ function menuClick(needle) {
   assert(one('.qz-bank.is-on').textContent.indexOf('口腔专业期末考试题') >= 0,
     'clicking a bank card selects it');
   (function () {
+    var card = byText('.qz-bank', '口腔专业期末考试题')[0];
+    assert(card && card.textContent.indexOf('正确率 75%') >= 0,
+      'the chapter bank card labels its accuracy explicitly');
+    var h = byText('.qz-acc-h', '大一期末')[0];
+    assert(h && h.textContent.indexOf('正确率 75%') >= 0,
+      'the accordion header labels its accuracy explicitly');
+  })();
+  (function () {
     var h = byText('.qz-acc-h', '大一期末')[0];
     assert(h !== null, 'the 3-level L1 root renders as an accordion header');
     eq(h.getAttribute('aria-expanded'), 'false', 'the 3-level L1 starts collapsed');
@@ -899,6 +909,8 @@ function menuClick(needle) {
   (function () {
     var sub = byText('.qz-node.is-group', '医学细胞生物学')[0];
     assert(sub !== null, 'the L2 subject renders as its own group row');
+    assert(sub.textContent.indexOf('正确率 75%') >= 0,
+      'the L2 row labels its accuracy explicitly');
     eq(sub.querySelector('.qz-node-h').getAttribute('aria-expanded'), 'false',
       'the L2 subject starts collapsed');
   })();
@@ -913,16 +925,42 @@ function menuClick(needle) {
     eq(qsParam(req.path, 'chapter_id'), 'F111', 'an L3 leaf opens by chapter_id');
     eq(qsParam(req.path, 'subject_id'), 'F11', 'an L3 leaf carries its parent subject_id');
   })();
-  /* A3/A4 缺共用病例前缀时的轻量提示：有 group 不显示，没有才显示，A2 单题永不显示。 */
+  /* A3/A4 有共用病例时直接渲染 .qz-case；过时的「无病例」提示已彻底移除。 */
+  assert(byText('.qz-case', '患者男，35 岁').length === 1,
+    'an A3/A4 question with a shared case renders .qz-case');
   assert(byText('.qz-case-hint', '未含共用病例前缀').length === 0,
-    'an A3/A4 question that still carries its shared case shows no hint');
+    'no stale case hint sits beside a shared case');
   assert(text().indexOf('患者男，35 岁') >= 0, 'the shared case is rendered above the stem');
   clickText('.qz-btn', '下一题'); await flush(8);
-  assert(byText('.qz-case-hint', '未含共用病例前缀').length === 1,
-    'an A3/A4 question whose export lost the shared case shows the hint');
+  assert(byText('.qz-case-hint', '未含共用病例前缀').length === 0,
+    'an A3/A4 question whose export lost the shared case no longer shows the stale hint');
+  assert(byText('.qz-case', '共用病例').length === 0,
+    'no shared-case block is rendered when the question has no group');
   clickText('.qz-btn', '下一题'); await flush(8);
   assert(byText('.qz-case-hint', '未含共用病例前缀').length === 0,
     'an A2 question never shows the A3/A4 hint');
+
+  /* 已生成过的解析：按钮直接是「查看」，走 GET，且不弹首次打赏提示。 */
+  assert(byText('.qz-btn', '查看 AI 解析（已有）').length === 1,
+    'a question with hasAiExplain renders 查看 AI 解析（已有）');
+  assert(one('.qz-btn.is-cached') !== null, 'the cached key carries is-cached');
+  clickText('.qz-btn', '查看 AI 解析（已有）'); await flush(12);
+  assert(one('.qz-tip-body') === null, 'opening a cached explanation never shows the tip dialog');
+  (function () {
+    var req = lastReq('/questions/ai-explain');
+    assert(req && req.method === 'GET' && req.path.indexOf('qid=q7') >= 0,
+      '查看 AI 解析（已有） reads GET /questions/ai-explain?qid=');
+  })();
+  assert(text().indexOf('已通过答案一致性自验证') >= 0,
+    'the cached explanation renders the verified badge');
+  assert(text().indexOf('全站共享缓存') >= 0, 'the cached explanation is marked as shared cache');
+  assert(one('.qz-ask-a') !== null && one('.qz-ask-a').textContent.indexOf('牙釉质') >= 0,
+    'the cached explanation body renders');
+  assert(one('.qz-ask-a').innerHTML.indexOf('qz-ask-h3') >= 0 &&
+    one('.qz-ask-a').innerHTML.indexOf('qz-ask-quote') >= 0,
+    'the explanation renders ### headings and > quotes safely');
+  assert(one('#qz-ask-in') === null, 'the drawer has no follow-up input');
+  iconBtn('关闭').click(); await flush(4);
   iconBtn('退出刷题').click(); await flush(10);
   clickText('.qz-node-act', '整科开刷'); await flush(12);
   (function () {
@@ -931,6 +969,59 @@ function menuClick(needle) {
     eq(qsParam(req.path, 'chapter_id'), '', '整科开刷 never sends a chapter id');
   })();
   iconBtn('退出刷题').click(); await flush(10);
+  clickText('.qz-back', '返回首页'); await flush(8);
+
+  /* ── 3.7 排行榜：我的排名 + 两个维度 × 两个范围 + 昵称 ── */
+  clickText('.qz-tab', '排行榜'); await flush(12);
+  assert(text().indexOf('我的排名') >= 0, 'the leaderboard renders the 我的排名 card');
+  (function () {
+    var req = lastReq('/leaderboard');
+    assert(req && req.method === 'GET', 'opening 排行榜 requested GET /leaderboard');
+    eq(qsParam(req.path, 'range'), 'all', 'the leaderboard defaults to range=all');
+    eq(qsParam(req.path, 'sort'), 'done', 'the leaderboard defaults to sort=done');
+  })();
+  assert(one('.qz-rank-me') !== null, 'the 我的排名 card exists');
+  assert(one('.qz-rank-me').textContent.indexOf('第 3 名') >= 0, 'the card prints the current rank');
+  assert(one('.qz-rank-me').textContent.indexOf('正确率 82%') >= 0, 'the card prints the accuracy');
+  assert(one('.qz-rank-me').textContent.indexOf('abcd1234') >= 0,
+    'the card prints the masked key under the nickname');
+  eq(count('.qz-rank-row'), 4, 'the list renders every qualified entry');
+  assert(one('.qz-rank-row.is-me') !== null, 'the current reader row carries is-me');
+  assert(byText('.qz-badge', '我').length === 1, 'the current reader is marked 我');
+  assert(one('.qz-rank-num.is-top') !== null, 'the top three ranks are highlighted');
+  assert(byText('.qz-rank-div', '未满 20 题').length === 0,
+    'sort=done never shows the accuracy divider');
+  clickText('.qz-pill', '正确率'); await flush(12);
+  eq(qsParam(lastReq('/leaderboard').path, 'sort'), 'accuracy',
+    'the accuracy pill reloads with sort=accuracy');
+  assert(byText('.qz-rank-div', '未满 20 题').length === 1,
+    'accuracy mode separates the unqualified entries');
+  eq(count('.qz-rank-row'), 5, 'accuracy mode still lists the unqualified reader');
+  clickText('.qz-pill', '近 7 天'); await flush(12);
+  eq(qsParam(lastReq('/leaderboard').path, 'range'), '7d',
+    'the range pill reloads with range=7d');
+  assert(qsParam(lastReq('/leaderboard').path, 'sort') === 'accuracy',
+    'switching the range keeps the chosen sort');
+
+  /* 昵称：设置里可编辑，保存到 prefs，关闭后回到排行榜。 */
+  clickText('.qz-btn', '改昵称'); await flush(6);
+  assert(text().indexOf('排行榜昵称') >= 0, 'the settings dialog carries the nickname field');
+  (function () {
+    var inp = all('.qz-input').filter(function (n) {
+      return n.placeholder === '留空则显示脱敏口令';
+    })[0];
+    assert(inp !== null, 'the nickname input has the masked-key placeholder');
+    inp.value = ' 牙牙 ';
+    inp.dispatch('change', { target: inp });
+  })();
+  await flush(6);
+  (function () {
+    var req = lastReq('/quiz/prefs');
+    assert(req && req.body && req.body.nickname === '牙牙',
+      'the nickname is trimmed and saved to prefs');
+  })();
+  clickText('.qz-btn', '完成'); await flush(12);
+  assert(one('.qz-rank-me') !== null, 'closing 改昵称 lands back on the leaderboard');
   clickText('.qz-back', '返回首页'); await flush(8);
 
   /* ── 3.6 范围树：勾 L1 再反选一个 L3 叶子，拆分后作用域依然精确 ── */
@@ -1279,12 +1370,25 @@ function menuClick(needle) {
   })();
   menuClick('主题 · 深色'); await flush(2);
 
-  /* AI drawer (fns_ai_tip_seen_v1 already set, so it opens directly without re-showing tip) */
+  /* AI 解析抽屉：首次生成走 POST，成功后就地换按钮；抽屉没有追问输入框。 */
+  assert(one('#qz-ask-in') === null, 'the AI drawer never renders a follow-up input');
   clickText('.qz-btn', '问 AI'); await flush(14);
   assert(one('.qz-tip-body') === null, 'AI tip modal does not show a second time once fns_ai_tip_seen_v1 is set');
-  assert(text().indexOf('牙釉质是最硬的') >= 0, 'the AI drawer streamed the answer');
-  assert(all('a').filter(function (a) { return a.href === '/blog/note-1#h1'; }).length > 1,
-    'the AI drawer rendered its citation');
+  (function () {
+    var req = lastReq('/questions/ai-explain');
+    assert(req && req.method === 'POST' && req.body && req.body.qid === 'q1',
+      'first 问 AI generated the shared explanation with POST');
+  })();
+  assert(lastReq('/api/blog/ask') === null, 'the drawer never calls /api/blog/ask');
+  assert(text().indexOf('已通过答案一致性自验证') >= 0, 'the drawer renders the verified badge');
+  assert(text().indexOf('首次生成已全站共享') >= 0, 'the drawer marks a fresh explanation as shared');
+  assert(text().indexOf('全站共享解析') >= 0, 'the drawer footer explains the read-only policy');
+  assert(one('.qz-ask-meta') !== null, 'the drawer renders its meta row');
+  assert(one('.qz-ask-a') !== null && one('.qz-ask-a').textContent.indexOf('牙釉质') >= 0,
+    'the generated explanation body renders');
+  assert(byText('.qz-btn', '查看 AI 解析（已有）').length === 1,
+    'the first generation flips the button in place');
+  assert(one('.qz-btn.is-cached') !== null, 'the flipped key carries is-cached');
   assert(byText('.qz-tip-link', '赞赏支持').length > 0, 'the AI drawer header provides a subtle 赞赏支持 button');
   byText('.qz-tip-link', '赞赏支持')[0].click(); await flush(4);
   assert(one('.qz-tip-body') !== null, 'clicking 赞赏支持 opens the tip dialog on demand');
@@ -1588,8 +1692,8 @@ func TestQuizV2ScriptUsesTheFontScaleNotInlineSizes(t *testing.T) {
 			t.Errorf("blogQuizV2Script never mentions %q", want)
 		}
 	}
-	if blogQuizV2AssetVer != "q9" {
-		t.Errorf("blogQuizV2AssetVer = %q, want q9", blogQuizV2AssetVer)
+	if blogQuizV2AssetVer != "q10" {
+		t.Errorf("blogQuizV2AssetVer = %q, want q10", blogQuizV2AssetVer)
 	}
 	if strings.Contains(blogQuizV2Script, "M12 2.6v3.1") {
 		t.Error("blogQuizV2Script still carries the old sun-ray gear icon path")
