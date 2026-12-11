@@ -274,7 +274,6 @@ body.qz-immersive{background:var(--background)}
   transition:translate .22s var(--qz-ease),border-color .16s ease,background .16s ease;
 }
 .qz-cta-b:hover{translate:0 -2px}
-.qz-cta-b[disabled]{cursor:default;opacity:.5;translate:none}
 .qz-cta-b.is-new{
   background:var(--primary);color:var(--primary-foreground);
   border-color:color-mix(in srgb,var(--primary) 60%,var(--border));
@@ -284,6 +283,17 @@ body.qz-immersive{background:var(--background)}
   border-color:color-mix(in srgb,var(--graph-accent) 36%,var(--border));
   color:var(--graph-accent);
 }
+/* 0 题禁用态不整体压成 opacity:.5——苍绿灰字叠半透明在浅色底上会发虚难辨。
+   改用中性浅底 + 清晰虚线框 + 高对比度文字，既一眼可辨、又与可点主按钮明确区分。 */
+.qz-cta-b[disabled]{
+  cursor:default;translate:none;
+  background:color-mix(in srgb,var(--foreground) 4%,var(--card));
+  border:1px dashed color-mix(in srgb,var(--foreground) 26%,var(--border));
+  color:color-mix(in srgb,var(--foreground) 72%,var(--muted-foreground));
+}
+.qz-cta-b[disabled]:hover{translate:none}
+.qz-cta-b[disabled] .qz-cta-n{color:color-mix(in srgb,var(--foreground) 60%,var(--muted-foreground))}
+.qz-cta-b[disabled] .qz-cta-h{opacity:1;color:color-mix(in srgb,var(--foreground) 48%,var(--muted-foreground))}
 .qz-cta-n{
   display:block;font-size:var(--qz-fs-4);font-weight:700;line-height:1.05;
   letter-spacing:-.022em;font-variant-numeric:tabular-nums;
@@ -339,7 +349,12 @@ body.qz-immersive{background:var(--background)}
    在列方向上它会变成「纵向撑满」，把一行次级入口浮到页面中间去。
    这里把它钉回内容高度，并用 margin-top:auto 推到焦点区下方——
    它本来就是这一屏的最后一行。 */
-.qz-home .qz-tabs{flex:0 0 auto;margin-top:auto;padding-top:1.5rem}
+.qz-home .qz-tabs{
+  flex:0 0 auto;margin-top:auto;padding-top:1.5rem;
+  flex-wrap:wrap;justify-content:center;gap:.35rem .9rem;overflow:visible;
+}
+.qz-home .qz-tabs .qz-tab{padding:0 .25rem}
+.qz-home .qz-tabs .qz-tab::after{left:.25rem;right:.25rem}
 
 /* #qz-view 是视图宿主，没有类名，所以必须单独钉一次。
    grid/flex 子项的自动最小尺寸（min-width:auto）等于 min-content，
@@ -454,6 +469,15 @@ body.qz-immersive{background:var(--background)}
 }
 html.dark .qz-select{color-scheme:dark}
 @media (prefers-color-scheme:dark){html:not(.light) .qz-select{color-scheme:dark}}
+/* 输入框与多行文本框同样交给 color-scheme：暗色下原生滚动条与 textarea 右下角拖拽柄才会变暗，
+   不再在深色底上露出一块发白的三角。 */
+.qz-input,.qz-textarea{color-scheme:light}
+html.dark .qz-input{color-scheme:dark}
+html.dark .qz-textarea{color-scheme:dark}
+@media (prefers-color-scheme:dark){
+  html:not(.light) .qz-input{color-scheme:dark}
+  html:not(.light) .qz-textarea{color-scheme:dark}
+}
 .qz-field{display:flex;flex-direction:column;gap:.3rem;margin:0 0 .75rem}
 .qz-label{font-size:var(--qz-fs-1);color:var(--muted-foreground);letter-spacing:.02em}
 .qz-check{display:inline-flex;align-items:center;gap:.4rem;font-size:var(--qz-fs-2);cursor:pointer;
@@ -471,7 +495,11 @@ html.dark .qz-select{color-scheme:dark}
 .qz-badge.is-bad{color:var(--qz-bad);border-color:color-mix(in srgb,var(--qz-bad) 40%,transparent);background:var(--qz-bad-soft)}
 .qz-badge.is-warn{color:var(--qz-warn);border-color:color-mix(in srgb,var(--qz-warn) 40%,transparent);background:var(--qz-warn-soft)}
 .qz-badge.is-hot{color:var(--qz-bad);border-color:color-mix(in srgb,var(--qz-bad) 35%,transparent);background:transparent}
-.qz-badge-btn{cursor:pointer;appearance:none;font:inherit;font-size:var(--qz-fs-1)}
+.qz-badge-btn{
+  cursor:pointer;appearance:none;font:inherit;font-size:var(--qz-fs-1);line-height:1.6;
+  padding:0 .5rem;border-radius:999px;margin:0;
+  transition:background .16s ease,border-color .16s ease;
+}
 .qz-badge-btn:hover{background:color-mix(in srgb,var(--qz-bad) 10%,transparent)}
 .qz-bar{position:relative;height:4px;border-radius:999px;overflow:hidden;
   background:color-mix(in srgb,var(--foreground) 10%,transparent)}
@@ -637,9 +665,18 @@ html.dark .qz-select{color-scheme:dark}
   margin:0 0 1rem;overflow-wrap:anywhere;word-break:break-word;
 }
 .qz-qstem strong{font-weight:600}
-.qz-qstem mark{background:transparent;padding:0;border-radius:.2rem;font-weight:500}
-.qz-qstem mark.qz-ok{color:var(--qz-ok);background:var(--qz-ok-soft)}
-.qz-qstem mark.qz-bad{color:var(--qz-bad);background:var(--qz-bad-soft)}
+/* 覆盖浏览器默认的刺眼荧光黄 #ffff00：解析、题干、搜题与 AI 抽屉统一走苍绿淡底；
+   对错标记（（A对）/（B错））各自走局部语义色，浅色与双轨暗色共用同一套三轨变量。 */
+.fns-quiz mark,#qz-imm mark,.qz-float mark{
+  background:color-mix(in srgb,var(--graph-accent) 18%,transparent);
+  color:inherit;padding:.04em .28em;border-radius:.25rem;font-weight:600;
+}
+.fns-quiz mark.qz-ok,#qz-imm mark.qz-ok,.qz-float mark.qz-ok{
+  color:var(--qz-ok);background:color-mix(in srgb,var(--graph-accent) 18%,transparent);
+}
+.fns-quiz mark.qz-bad,#qz-imm mark.qz-bad,.qz-float mark.qz-bad{
+  color:var(--qz-bad);background:color-mix(in srgb,var(--qz-bad) 16%,transparent);
+}
 .qz-case{
   position:sticky;top:0;z-index:8;
   margin:0 0 .85rem;border:1px solid color-mix(in srgb,var(--graph-accent) 26%,var(--border));
@@ -996,14 +1033,16 @@ html.dark .qz-select{color-scheme:dark}
   .qz-tools,.qz-filterbar,.qz-filters,.qz-explain-sec,.qz-pool,
   .qz-rel-list,.qz-res-row,.qz-tree,.qz-figures,.qz-guide{min-width:0;max-width:100%}
   .qz-tabs{flex:1 1 100%;order:2;width:100%;max-width:100%;overflow-x:auto}
+  .qz-home .qz-tabs{flex:0 0 auto;order:0;flex-wrap:wrap;justify-content:center;gap:.35rem .9rem;overflow:visible}
   .qz-tools{order:1;margin-left:auto;flex:1 1 100%;justify-content:flex-end}
   /* 长题干、选项、表格与代码不断词就会横向撑破屏幕；手机上必须允许在任意位置折行。 */
   .qz-qstem,.qz-opt,.qz-opt .qz-ot,.qz-explain-sec,.qz-pool,.qz-case-b,
   .qz-res-t,.qz-res-note,.qz-rel-t,.qz-rel-s,.qz-ask-a{overflow-wrap:anywhere;word-break:break-word}
   .qz-opt .qz-ot{white-space:pre-wrap}
   .qz-badge{max-width:100%;white-space:normal}
-  /* 移动端所有可点目标 44px：手指不是指针，36px 的胶囊在真机上按不中。 */
-  .qz-btn,.qz-pill,.qz-icon,.qz-mig-x,.qz-srs-act,.qz-badge-btn,.qz-decide-b{min-height:44px}
+  /* 移动端所有可点目标 44px：手指不是指针，36px 的胶囊在真机上按不中。
+     .qz-badge-btn 留在同行元信息行内保持紧凑药丸高度，不把「20 校考过」撑高掉行。 */
+  .qz-btn,.qz-pill,.qz-icon,.qz-mig-x,.qz-srs-act,.qz-decide-b{min-height:44px}
   .qz-icon{min-width:44px}
   .qz-input,.qz-select{min-height:44px}
   /* iOS 在聚焦字号小于 16px 的输入框时会自动放大整页，而放大后不会自己缩回去。

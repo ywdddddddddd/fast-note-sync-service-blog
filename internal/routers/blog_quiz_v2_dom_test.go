@@ -97,9 +97,15 @@ class Elem {
     const self = this;
     return {
       contains: function (c) { return self.className.split(/\s+/).indexOf(c) >= 0; },
-      add: function (c) { if (!this.contains(c)) { self.className = (self.className + ' ' + c).trim(); } },
-      remove: function (c) {
-        self.className = self.className.split(/\s+/).filter(function (x) { return x && x !== c; }).join(' ');
+      add: function () {
+        for (let i = 0; i < arguments.length; i++) {
+          const c = arguments[i];
+          if (c && !this.contains(c)) { self.className = (self.className + ' ' + c).trim(); }
+        }
+      },
+      remove: function () {
+        const drop = Array.prototype.slice.call(arguments);
+        self.className = self.className.split(/\s+/).filter(function (x) { return x && drop.indexOf(x) < 0; }).join(' ');
       },
       toggle: function (c) {
         if (this.contains(c)) { this.remove(c); return false; }
@@ -609,6 +615,8 @@ function menuClick(needle) {
   assert(one('#qz-mig') === null, 'no migration banner is created when there is no old wrong book');
   assert(count('.qz-figure') === 3, 'the home prints exactly three figures');
   assert(one('.qz-figure-n').textContent === '0', 'the first figure is today done');
+  assert(iconBtn('专项搜题') === null, 'the home top row omits the duplicate search icon');
+  assert(iconBtn('设置') !== null, 'the home top row keeps the settings icon');
 
   /* ── the plan editor: a partial subject must not smuggle the whole bank in ── */
   one('.qz-planpick').click(); await flush(6);
@@ -651,6 +659,7 @@ function menuClick(needle) {
   assert(lastReq('/queue?kind=new') !== null, '开始新学 requested ?kind=new');
   assert(doc.body.classList.contains('qz-immersive') === true, 'entering a session adds body.qz-immersive');
   assert(one('#qz-imm') !== null, 'the immersive shell exists');
+  assert(one('#qz-imm').classList.contains('qz-float') === true, 'the immersive shell carries qz-float for semantic color tokens');
   assert(one('#qz-imm-prog') !== null, 'the top-edge progress bar exists');
   assert(text().indexOf('复习 0 · 新学 1') >= 0, 'the plan session shows its counts');
   assert(one('.qz-imm-count').textContent.indexOf('1 / 1') >= 0, 'the answer-sheet key prints 1 / 1');
@@ -686,12 +695,40 @@ function menuClick(needle) {
   assert(metaReq && metaReq.body.isFavorite === true, 'the star submitted isFavorite true');
   assert(one('#qz-fav-btn').classList.contains('is-on'), 'the star filled in place');
 
-  /* the more menu: theme goes through the site's own switch */
+  /* the more menu: theme goes through the site's own switch and keeps its active badge in sync */
+  localStorage.setItem('fns:theme', 'light');
+  doc.documentElement.classList.add('light');
   iconBtn('更多').click(); await flush(4);
   assert(count('.qz-menu') > 0, 'the more menu opened');
+  (function () {
+    var lightItem = byText('.qz-menu-b', '主题 · 浅色')[0];
+    assert(lightItem && lightItem.textContent.indexOf('当前') >= 0 && lightItem.classList.contains('is-on'),
+      'the more menu marks 主题 · 浅色 as 当前 when light is active');
+  })();
   menuClick('主题 · 深色'); await flush(2);
   assert(THEMES.indexOf('dark') >= 0, 'the theme key calls window.fnsApplyTheme');
   assert(doc.documentElement.classList.contains('dark'), 'the dark track is applied');
+  eq(localStorage.getItem('fns:theme'), 'dark', 'applying dark persists fns:theme to localStorage');
+  iconBtn('更多').click(); await flush(4);
+  (function () {
+    var darkItem = byText('.qz-menu-b', '主题 · 深色')[0];
+    var lightItem = byText('.qz-menu-b', '主题 · 浅色')[0];
+    assert(darkItem && darkItem.textContent.indexOf('当前') >= 0 && darkItem.classList.contains('is-on'),
+      'reopening the more menu after switching to dark marks 主题 · 深色 as 当前');
+    assert(lightItem && lightItem.textContent.indexOf('当前') < 0 && !lightItem.classList.contains('is-on'),
+      '主题 · 浅色 is no longer marked 当前 after switching to dark');
+  })();
+  menuClick('主题 · 跟随系统'); await flush(2);
+  eq(localStorage.getItem('fns:theme'), 'system', 'switching back to system persists fns:theme');
+  assert(!doc.documentElement.classList.contains('dark') && !doc.documentElement.classList.contains('light'),
+    'system theme removes explicit dark and light classes');
+  iconBtn('更多').click(); await flush(4);
+  (function () {
+    var sysItem = byText('.qz-menu-b', '主题 · 跟随系统')[0];
+    assert(sysItem && sysItem.textContent.indexOf('当前') >= 0 && sysItem.classList.contains('is-on'),
+      'reopening the more menu after switching to system marks 主题 · 跟随系统 as 当前');
+  })();
+  menuClick('主题 · 深色'); await flush(2);
 
   /* AI drawer */
   clickText('.qz-btn', '问 AI'); await flush(14);

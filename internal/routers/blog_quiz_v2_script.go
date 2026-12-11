@@ -27,7 +27,7 @@ package routers
 // blogQuizV2AssetVer 是脚本 URL 上的版本令牌。手工递增而不是用进程启动时刻：
 // 这份脚本编译在二进制里，但它那一年的 immutable 缓存只在字节真的变化时才值得打破，
 // 一个每次重启都变的令牌会让读者在「根本没碰它」的部署后重新下载一遍。
-const blogQuizV2AssetVer = "q5"
+const blogQuizV2AssetVer = "q6"
 
 // blogQuizV2Script 是工作台的全部交互。
 //
@@ -340,18 +340,31 @@ const blogQuizV2Script = `
   }
 
   function themeNow() {
-    try { return String(localStorage.getItem(THEME_KEY) || 'system'); } catch (e) { return 'system'; }
+    var h = document.documentElement;
+    if (h && h.classList) {
+      if (h.classList.contains('dark')) { return 'dark'; }
+      if (h.classList.contains('light')) { return 'light'; }
+    }
+    var btn = document.getElementById('fns-theme');
+    var dm = btn && btn.getAttribute ? String(btn.getAttribute('data-mode') || '').trim() : '';
+    if (dm === 'dark' || dm === 'light' || dm === 'system') { return dm; }
+    try {
+      var v = String(localStorage.getItem(THEME_KEY) || '').trim();
+      if (v === 'dark' || v === 'light' || v === 'system') { return v; }
+    } catch (e) {}
+    return 'system';
   }
-  /* 主题切换直接交给主站的 window.fnsApplyTheme：它已经负责 localStorage、html.dark /
-     html.light 与主题键的 aria。这里只补一个降级路径，使脚本在没有主题脚本的页面上
-     也不会变成一个按不动的按钮。 */
+  /* 主题切换先同步写入 localStorage，再交给主站的 window.fnsApplyTheme：
+     主站的 fnsApplyTheme 只负责切 <html> 类、内联底色与广播 fns:theme，不写 localStorage
+     （只有顶栏按钮的点击监听写）。不在这里先落盘的话，切完深色再打开「更多」浮层时，
+     localStorage 里还是旧值，菜单会滞后把上一档标成「当前」，刷新后也会回退。 */
   function applyTheme(mode) {
     if (mode !== 'dark' && mode !== 'light') { mode = 'system'; }
     S.prefs.themeHint = mode;
+    try { localStorage.setItem(THEME_KEY, mode); } catch (e) {}
     if (typeof window.fnsApplyTheme === 'function') {
       try { window.fnsApplyTheme(mode); return; } catch (e) {}
     }
-    try { localStorage.setItem(THEME_KEY, mode); } catch (e) {}
     var h = document.documentElement;
     if (!h) { return; }
     h.classList.remove('dark', 'light');
@@ -594,9 +607,6 @@ const blogQuizV2Script = `
     row.appendChild(pick);
 
     var tools = el('div', 'qz-home-tools');
-    var search = iconBtn('search', '专项搜题');
-    on(search, 'click', function () { goTab('search'); });
-    tools.appendChild(search);
     var gear = iconBtn('gear', '设置');
     on(gear, 'click', openSettings);
     tools.appendChild(gear);
@@ -1898,7 +1908,7 @@ const blogQuizV2Script = `
   }
 
   function buildImm(wb) {
-    var box = el('div');
+    var box = el('div', 'qz-float');
     box.id = 'qz-imm';
 
     var top = el('div', 'qz-imm-top');
@@ -3116,7 +3126,10 @@ const blogQuizV2Script = `
   }
 
   function openMenu(anchor) {
-    closeMenuNow();
+    closeMenuNow(true);
+    qsa('.qz-menu', document.body).forEach(function (old) {
+      if (old.parentNode) { old.parentNode.removeChild(old); }
+    });
     var wb = S.wb;
     if (!wb) { return; }
 
@@ -3214,11 +3227,15 @@ const blogQuizV2Script = `
     setTimeout(function () { document.addEventListener('click', onDoc, false); }, 0);
   }
 
-  function closeMenuNow() {
+  function closeMenuNow(immediate) {
     if (!menuNode) { return; }
     var node = menuNode;
     menuNode = null;
     node.classList.remove('is-open');
+    if (immediate) {
+      if (node.parentNode) { node.parentNode.removeChild(node); }
+      return;
+    }
     setTimeout(function () {
       if (node.parentNode) { node.parentNode.removeChild(node); }
     }, 220);

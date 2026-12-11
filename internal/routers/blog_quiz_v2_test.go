@@ -674,6 +674,23 @@ func TestQuizV2MobileLayoutCannotOverflow(t *testing.T) {
 	if !strings.Contains(blogQuizV2Script, "qz-scroll-x qz-wrap-x") {
 		t.Error("the school-exam year row must carry qz-wrap-x")
 	}
+
+	// ── 6. q6 visual polish invariants: mobile home tabs wrap, restrained <mark>, dark inputs ──
+	if !strings.Contains(mobile, ".qz-home .qz-tabs{flex:0 0 auto;order:0;flex-wrap:wrap;justify-content:center;gap:.35rem .9rem;overflow:visible}") {
+		t.Error("mobile .qz-home .qz-tabs must wrap centered so 收藏夹 is never clipped at 390px")
+	}
+	for _, want := range []string{
+		".fns-quiz mark,#qz-imm mark,.qz-float mark{",
+		".qz-input,.qz-textarea{color-scheme:light}",
+		"html.dark .qz-input{color-scheme:dark}",
+		"html.dark .qz-textarea{color-scheme:dark}",
+		"html:not(.light) .qz-input{color-scheme:dark}",
+		"html:not(.light) .qz-textarea{color-scheme:dark}",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("the stylesheet is missing q6 polish rule %q", want)
+		}
+	}
 }
 
 // ── Plan queue kinds over HTTP ──────────────────────────────────────────────────────────────
