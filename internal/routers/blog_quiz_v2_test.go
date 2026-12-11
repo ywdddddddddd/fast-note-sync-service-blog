@@ -567,8 +567,9 @@ func TestArticlePageNoLongerCarriesTheExerciseCard(t *testing.T) {
 //  2. .qz-tabs and the view host had no min-width:0, so one nowrap row could widen the page.
 //  3. .qz-mig carried display:flex, which beats the browser's [hidden]{display:none}: an empty
 //     green capsule sat under the tabs on every view.
-//  4. .qz-select relied on the unprefixed appearance, which WebKit ignores, leaving the native
-//     arrow on top of the drawn one.
+//  4. .qz-select hid the native arrow with appearance:none and drew its own out of two
+//     linear-gradients. Two hand-drawn halves read as two arrows, and any engine that ignores
+//     appearance:none (a WebView may) paints the native one beside them.
 //
 // TestQuizV2MobileLayoutCannotOverflow 钉住四条把工作台关在 390px 视口里的规则。每一条都是
 // 上线版本里页面撑出屏幕的一种独立方式：
@@ -578,7 +579,9 @@ func TestArticlePageNoLongerCarriesTheExerciseCard(t *testing.T) {
 //  2. .qz-tabs 与视图宿主没有 min-width:0，一行 nowrap 就能把页面推宽。
 //  3. .qz-mig 带 display:flex，盖过浏览器的 [hidden]{display:none}：每个视图的页签下都挂着
 //     一条空绿胶囊。
-//  4. .qz-select 只写了不带前缀的 appearance，WebKit 不认，原生箭头叠在画出来的箭头上。
+//  4. .qz-select 用 appearance:none 抹掉原生箭头、再用两层 linear-gradient 手拼一个：两半
+//     三角本身就像两个箭头，而不认 appearance:none 的引擎（WebView 可能如此）会把原生箭头
+//     画在旁边。
 func TestQuizV2MobileLayoutCannotOverflow(t *testing.T) {
 	css := blogQuizV2CSS
 
@@ -616,14 +619,33 @@ func TestQuizV2MobileLayoutCannotOverflow(t *testing.T) {
 		t.Error(".qz-mig[hidden] and .qz-mig:empty must be display:none!important")
 	}
 
-	// ── 4. No native arrow under the drawn one ──────────────────────────────────────────
+	// ── 4. Exactly one arrow, and it is the browser's ─────────────────────────────────
+	// The previous fix hid the native arrow with appearance:none and drew a caret out of
+	// two linear-gradients. Two hand-drawn halves read as two arrows, and any engine that
+	// ignores appearance:none (Android WebView does) paints the native one beside them.
+	// So the contract is now the opposite: never hide the native arrow, never draw one.
 	sel, ok := cssRuleBody(css, ".qz-select")
 	if !ok {
 		t.Fatal("stylesheet has no .qz-select rule")
 	}
-	for _, want := range []string{"appearance:none", "-webkit-appearance:none", "-moz-appearance:none"} {
+	for _, bad := range []string{"appearance:none", "-webkit-appearance:none", "-moz-appearance:none", "linear-gradient"} {
+		if strings.Contains(sel, bad) {
+			t.Errorf(".qz-select must not hide or hand-draw the arrow; found %q", bad)
+		}
+	}
+	for _, want := range []string{"padding-right:2rem", "color-scheme:light"} {
 		if !strings.Contains(sel, want) {
 			t.Errorf(".qz-select is missing %q", want)
+		}
+	}
+	// The native arrow is drawn by the UA, so its colour comes from color-scheme. Without the
+	// dark tracks a night-coloured page gets a black arrow on a black field.
+	for _, want := range []string{
+		"html.dark .qz-select{color-scheme:dark}",
+		"@media (prefers-color-scheme:dark){html:not(.light) .qz-select{color-scheme:dark}}",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("the stylesheet is missing %q", want)
 		}
 	}
 

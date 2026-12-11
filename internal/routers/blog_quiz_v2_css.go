@@ -323,11 +323,17 @@ html.dark .qz-float{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
 .qz-input:focus,.qz-select:focus,.qz-textarea:focus{
   border-color:color-mix(in srgb,var(--primary) 45%,var(--border));
 }
-.qz-select{appearance:none;-webkit-appearance:none;-moz-appearance:none;-o-appearance:none;
-  padding-right:1.7rem;
-  background-image:linear-gradient(45deg,transparent 50%,currentColor 50%),linear-gradient(135deg,currentColor 50%,transparent 50%);
-  background-position:calc(100% - 1rem) 55%,calc(100% - .7rem) 55%;
-  background-size:.3rem .3rem,.3rem .3rem;background-repeat:no-repeat}
+/* 下拉箭头交给浏览器，而且只让它画一个。
+   这里曾经用两层 linear-gradient 手拼一个 caret，再靠 appearance:none 把原生箭头抹掉。
+   两层三角本身就容易被读成两个箭头，而只要有一个引擎不认 appearance:none（WebView 上就
+   可能如此），手绘三角就会和原生箭头并排出现——读者看到两个。
+   现在不画三角、也不抹原生箭头：任何引擎都只有一个箭头，方向由 UA 保证；
+   深浅色交给 color-scheme，而不是靠 currentColor 去猜背景。 */
+.qz-select{
+  padding-right:2rem;color-scheme:light;
+}
+html.dark .qz-select{color-scheme:dark}
+@media (prefers-color-scheme:dark){html:not(.light) .qz-select{color-scheme:dark}}
 .qz-field{display:flex;flex-direction:column;gap:.3rem;margin:0 0 .75rem}
 .qz-label{font-size:.78125rem;color:var(--muted-foreground)}
 .qz-check{display:inline-flex;align-items:center;gap:.4rem;font-size:.84375rem;cursor:pointer;

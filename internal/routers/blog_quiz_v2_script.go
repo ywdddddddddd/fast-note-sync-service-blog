@@ -19,7 +19,7 @@ package routers
 // 一个每次重启都变的令牌会让读者在「根本没碰它」的部署后重新下载一遍。
 //
 // blogQuizV2AssetVer 是脚本 URL 上的版本令牌。
-const blogQuizV2AssetVer = "q3"
+const blogQuizV2AssetVer = "q4"
 
 // blogQuizV2Script 是工作台的全部交互。
 //
@@ -57,6 +57,15 @@ const blogQuizV2Script = `
     if (cls) { n.className = cls; }
     if (text != null) { n.textContent = String(text); }
     return n;
+  }
+  /* 同一行里逐字相同的徽章只留一个。院校真题库的 subjectName 就是 schoolName、chapterName
+     就是 examYear，所以同一道题上会并排两个「新疆医科大学」和两个「2019」——多出来的那个
+     看起来就像渲染了两次。seen 按行传入，跨行不共享。 */
+  function badgeOnce(host, seen, text) {
+    var s = String(text == null ? '' : text).trim();
+    if (!s || seen[s]) { return; }
+    seen[s] = true;
+    host.appendChild(el('span', 'qz-badge', s));
   }
   function qs(sel, host) { return (host || document).querySelector(sel); }
   function qsa(sel, host) {
@@ -1838,12 +1847,7 @@ const blogQuizV2Script = `
     /* 院校真题库里 subjectName 就是 schoolName（学校），chapterName 就是 examYear（年份）：
        逐字相等时只留一个徽章，否则同一道题上会并排两个「新疆医科大学」和两个「2019」。 */
     var seenMeta = {};
-    function badge(text) {
-      var s = String(text == null ? '' : text).trim();
-      if (!s || seenMeta[s]) { return; }
-      seenMeta[s] = true;
-      meta.appendChild(el('span', 'qz-badge', s));
-    }
+    function badge(text) { badgeOnce(meta, seenMeta, text); }
     if (q.typeStr) { badge(q.typeStr); }
     var bankName = q.bankName || bankLabel(q.bank);
     if (bankName) { badge(bankName); }
@@ -3534,12 +3538,13 @@ const blogQuizV2Script = `
       stem.innerHTML = rich(q.stem);
       body.appendChild(stem);
       var meta = el('div', 'qz-res-m');
-      if (q.typeStr) { meta.appendChild(el('span', 'qz-badge', q.typeStr)); }
+      var seen = {};
+      if (q.typeStr) { badgeOnce(meta, seen, q.typeStr); }
       var bn = q.bankName || bankLabel(q.bank);
-      if (bn) { meta.appendChild(el('span', 'qz-badge', bn)); }
-      if (q.subjectName) { meta.appendChild(el('span', 'qz-badge', q.subjectName)); }
-      if (q.year) { meta.appendChild(el('span', 'qz-badge', q.year)); }
-      if (q.school) { meta.appendChild(el('span', 'qz-badge', q.school)); }
+      if (bn) { badgeOnce(meta, seen, bn); }
+      if (q.subjectName) { badgeOnce(meta, seen, q.subjectName); }
+      if (q.year) { badgeOnce(meta, seen, q.year); }
+      if (q.school) { badgeOnce(meta, seen, q.school); }
       if (q.dupSchoolCount > 1) { meta.appendChild(el('span', 'qz-badge is-hot', '🔥 ' + q.dupSchoolCount + ' 校')); }
       if (q.answer) {
         meta.appendChild(el('span', 'qz-badge is-ok',
@@ -3721,11 +3726,13 @@ const blogQuizV2Script = `
       body.appendChild(stem);
 
       var meta = el('div', 'qz-res-m');
-      if (q.typeStr) { meta.appendChild(el('span', 'qz-badge', q.typeStr)); }
+      var seen = {};
+      if (q.typeStr) { badgeOnce(meta, seen, q.typeStr); }
       var bn = q.bankName || bankLabel(q.bank);
-      if (bn) { meta.appendChild(el('span', 'qz-badge', bn)); }
-      if (q.subjectName) { meta.appendChild(el('span', 'qz-badge', q.subjectName)); }
-      if (q.year) { meta.appendChild(el('span', 'qz-badge', q.year)); }
+      if (bn) { badgeOnce(meta, seen, bn); }
+      if (q.subjectName) { badgeOnce(meta, seen, q.subjectName); }
+      if (q.year) { badgeOnce(meta, seen, q.year); }
+      if (q.school) { badgeOnce(meta, seen, q.school); }
       if (b.tab === 'wrong' && q.wrongCount) {
         meta.appendChild(el('span', 'qz-badge is-bad', '错 ' + q.wrongCount + ' 次'));
       }

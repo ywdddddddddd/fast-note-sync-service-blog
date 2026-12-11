@@ -571,6 +571,19 @@ function rowButtons() {
   searchInput.value = '牙';
   clickText('.qz-btn', '搜索'); await flush(10);
   assert(count('.qz-res-row') === 4, 'search rendered the four qMode rows');
+  (function () {
+    /* 院校真题库的 subjectName 就是 schoolName，所以搜题结果行曾经并排两个「安徽医科大学」。 */
+    var dupes = [];
+    all('.qz-res-row').forEach(function (row) {
+      var seen = {};
+      row.querySelectorAll('.qz-badge').forEach(function (n) {
+        var t = n.textContent;
+        if (seen[t]) { dupes.push(t); }
+        seen[t] = true;
+      });
+    });
+    assert(dupes.length === 0, 'no search row repeats a badge: ' + dupes.join(','));
+  })();
 
   // qMode 1: single choice
   rowButtons()[0].click(); await flush(6);

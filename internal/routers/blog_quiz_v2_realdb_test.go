@@ -132,7 +132,8 @@ func TestQuizV2ChapterQuestionsOverHTTP(t *testing.T) {
 	if page.Code != http.StatusOK {
 		t.Fatalf("/blog/quiz answered %d", page.Code)
 	}
-	if !strings.Contains(page.Body.String(), "/blog/quiz.js?v=q3") {
-		t.Error("/blog/quiz does not reference /blog/quiz.js?v=q3")
+	// 版本令牌从常量读，不写死：升版时只改一个地方。
+	if want := "/blog/quiz.js?v=" + blogQuizV2AssetVer; !strings.Contains(page.Body.String(), want) {
+		t.Errorf("/blog/quiz does not reference %s", want)
 	}
 }
