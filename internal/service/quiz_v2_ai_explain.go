@@ -27,6 +27,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
 )
@@ -172,6 +173,152 @@ func qv2StripTaggedBlock(text, tag string) string {
 	}
 }
 
+// QuizAIExplainEvent is one Server-Sent Event frame emitted while generating a question's AI
+// explanation.
+//
+// QuizAIExplainEvent 是生成题目 AI 讲解期间发出的一帧 SSE 事件。
+type QuizAIExplainEvent struct {
+	Type    string                         `json:"type"`
+	Icon    string                         `json:"icon,omitempty"`
+	Stage   string                         `json:"stage,omitempty"`
+	Text    string                         `json:"text,omitempty"`
+	Resp    *dto.QuizQuestionAIExplainResp `json:"resp,omitempty"`
+	Message string                         `json:"message,omitempty"`
+}
+
+const qv2FinalTailBufferBytes = 10
+
+type qv2FinalParseState int
+
+const (
+	qv2ParseBeforeFinal qv2FinalParseState = iota
+	qv2ParseInFinal
+	qv2ParseInFinalAudit
+	qv2ParseAfterFinal
+)
+
+// qv2FinalStreamParser incrementally strips <audit>...</audit> and forwards only the clean text
+// inside <final>...</final>, holding a 10-byte sliding tail buffer so split closing or nested
+// tags never leak into delta events.
+//
+// qv2FinalStreamParser 增量剥离 <audit>...</audit> 并只转发 <final>...</final> 内的纯净正文，
+// 使用 10 字节滑动尾部缓冲防止被 chunk 切开的标签泄漏进 delta 事件。
+type qv2FinalStreamParser struct {
+	state          qv2FinalParseState
+	buf            string
+	leadingTrimmed bool
+	onEmit         func(string)
+}
+
+func newQv2FinalStreamParser(onEmit func(string)) *qv2FinalStreamParser {
+	return &qv2FinalStreamParser{
+		state:  qv2ParseBeforeFinal,
+		onEmit: onEmit,
+	}
+}
+
+func (p *qv2FinalStreamParser) emitText(s string) {
+	if s != "" && p.onEmit != nil {
+		p.onEmit(s)
+	}
+}
+
+func (p *qv2FinalStreamParser) Feed(chunk string) {
+	if chunk == "" || p.state == qv2ParseAfterFinal {
+		return
+	}
+	p.buf += chunk
+	for {
+		switch p.state {
+		case qv2ParseAfterFinal:
+			p.buf = ""
+			return
+
+		case qv2ParseBeforeFinal:
+			idx := strings.Index(p.buf, "<final>")
+			if idx >= 0 {
+				p.buf = p.buf[idx+len("<final>"):]
+				p.state = qv2ParseInFinal
+				p.leadingTrimmed = false
+				continue
+			}
+			// Retain enough tail bytes to catch "<final>" split across chunks.
+			if len(p.buf) > qv2FinalTailBufferBytes {
+				p.buf = p.buf[len(p.buf)-qv2FinalTailBufferBytes:]
+			}
+			return
+
+		case qv2ParseInFinalAudit:
+			idx := strings.Index(p.buf, "</audit>")
+			if idx >= 0 {
+				p.buf = p.buf[idx+len("</audit>"):]
+				p.state = qv2ParseInFinal
+				continue
+			}
+			if len(p.buf) > qv2FinalTailBufferBytes {
+				p.buf = p.buf[len(p.buf)-qv2FinalTailBufferBytes:]
+			}
+			return
+
+		case qv2ParseInFinal:
+			if !p.leadingTrimmed {
+				p.buf = strings.TrimLeft(p.buf, " \t\r\n")
+				if p.buf == "" {
+					return
+				}
+				if !strings.HasPrefix(p.buf, "<") || len(p.buf) >= len("<audit>") {
+					p.leadingTrimmed = true
+				}
+			}
+
+			endIdx := strings.Index(p.buf, "</final>")
+			auditIdx := strings.Index(p.buf, "<audit>")
+			if auditIdx >= 0 && (endIdx < 0 || auditIdx < endIdx) {
+				if auditIdx > 0 {
+					p.emitText(p.buf[:auditIdx])
+				}
+				p.buf = p.buf[auditIdx+len("<audit>"):]
+				p.state = qv2ParseInFinalAudit
+				continue
+			}
+			if endIdx >= 0 {
+				tail := strings.TrimRight(p.buf[:endIdx], " \t\r\n")
+				p.emitText(tail)
+				p.buf = ""
+				p.state = qv2ParseAfterFinal
+				return
+			}
+
+			if len(p.buf) > qv2FinalTailBufferBytes {
+				cut := len(p.buf) - qv2FinalTailBufferBytes
+				for cut > 0 && !utf8.RuneStart(p.buf[cut]) {
+					cut--
+				}
+				if cut > 0 {
+					p.emitText(p.buf[:cut])
+					p.buf = p.buf[cut:]
+				}
+			}
+			return
+		}
+	}
+}
+
+func (p *qv2FinalStreamParser) Flush() {
+	if p.state != qv2ParseInFinal {
+		p.buf = ""
+		return
+	}
+	rem := qv2StripTaggedBlock(p.buf, "audit")
+	if !p.leadingTrimmed {
+		rem = strings.TrimLeft(rem, " \t\r\n")
+	}
+	rem = strings.TrimRight(rem, " \t\r\n")
+	p.emitText(rem)
+	p.buf = ""
+	p.state = qv2ParseAfterFinal
+}
+
 // GenerateQuestionAIExplain drafts an explanation of one question and, when selfVerify is set,
 // audits it with a second pass. A failed second pass falls back to the draft with verified=false:
 // the reader already waited for it, and an honest unverified answer beats an error.
@@ -179,6 +326,15 @@ func qv2StripTaggedBlock(text, tag string) string {
 // GenerateQuestionAIExplain 为一道题起草讲解，并在 selfVerify 开启时用第二段审校它。
 // 第二段失败会回退到初稿并标记 verified=false：读者已经等到了这份正文，诚实的未验证答案好过报错。
 func GenerateQuestionAIExplain(ctx context.Context, routes []AskRoute, q *dto.QuizQuestionDTO, selfVerify bool) (content string, verified bool, model string, err error) {
+	return GenerateQuestionAIExplainStream(ctx, routes, q, selfVerify, nil)
+}
+
+// GenerateQuestionAIExplainStream is the streaming variant of GenerateQuestionAIExplain. It emits
+// progress stages, reasoning tokens, and live explanation deltas as the upstream produces them.
+//
+// GenerateQuestionAIExplainStream 是 GenerateQuestionAIExplain 的流式版本，在上游输出时实时推送
+// 阶段提示、思考片段与正文增量。
+func GenerateQuestionAIExplainStream(ctx context.Context, routes []AskRoute, q *dto.QuizQuestionDTO, selfVerify bool, emit func(QuizAIExplainEvent)) (content string, verified bool, model string, err error) {
 	if q == nil {
 		return "", false, "", ErrQuizQuestionNotFound
 	}
@@ -187,11 +343,38 @@ func GenerateQuestionAIExplain(ctx context.Context, routes []AskRoute, q *dto.Qu
 		return "", false, "", fmt.Errorf("quiz v2: question prompt is empty")
 	}
 
+	send := func(ev QuizAIExplainEvent) {
+		if emit != nil {
+			emit(ev)
+		}
+	}
+
+	send(QuizAIExplainEvent{
+		Type:  "stage",
+		Icon:  "search",
+		Stage: "正在归因考点与答案…",
+	})
+
 	stage1Temp := qv2AIExplainStage1Temp
-	draft, model, err := AskDirectChat(ctx, routes, []AskDirectMessage{
+	draftingAnnounced := false
+	draft, model, err := AskDirectChatStream(ctx, routes, []AskDirectMessage{
 		{Role: "system", Content: qv2AIExplainStage1System},
 		{Role: "user", Content: prompt},
-	}, qv2AIExplainStage1Tokens, &stage1Temp)
+	}, qv2AIExplainStage1Tokens, &stage1Temp, func(chunk string) {
+		if !draftingAnnounced {
+			draftingAnnounced = true
+			send(QuizAIExplainEvent{
+				Type:  "stage",
+				Icon:  "pencil",
+				Stage: "正在起草解析…",
+			})
+		}
+		if !selfVerify {
+			send(QuizAIExplainEvent{Type: "delta", Text: chunk})
+		}
+	}, func(reason string) {
+		send(QuizAIExplainEvent{Type: "thinking", Text: reason})
+	})
 	if err != nil {
 		return "", false, "", err
 	}
@@ -203,18 +386,42 @@ func GenerateQuestionAIExplain(ctx context.Context, routes []AskRoute, q *dto.Qu
 		return draft, false, model, nil
 	}
 
+	send(QuizAIExplainEvent{
+		Type:  "stage",
+		Icon:  "shield",
+		Stage: "正在执行答案一致性自验证…",
+	})
+
+	streamedFromFinal := false
+	parser := newQv2FinalStreamParser(func(txt string) {
+		streamedFromFinal = true
+		send(QuizAIExplainEvent{Type: "delta", Text: txt})
+	})
+
 	stage2Temp := qv2AIExplainStage2Temp
-	raw, verifyModel, err := AskDirectChat(ctx, routes, []AskDirectMessage{
+	raw, verifyModel, err := AskDirectChatStream(ctx, routes, []AskDirectMessage{
 		{Role: "system", Content: qv2AIExplainStage1System},
 		{Role: "user", Content: prompt},
 		{Role: "assistant", Content: draft},
 		{Role: "user", Content: qv2AIExplainVerifyPrompt},
-	}, qv2AIExplainStage2Tokens, &stage2Temp)
+	}, qv2AIExplainStage2Tokens, &stage2Temp, func(chunk string) {
+		parser.Feed(chunk)
+	}, func(reason string) {
+		send(QuizAIExplainEvent{Type: "thinking", Text: reason})
+	})
 	if err != nil {
+		if !streamedFromFinal {
+			send(QuizAIExplainEvent{Type: "delta", Text: draft})
+		}
 		return draft, false, model, nil
 	}
+	parser.Flush()
+
 	final, ok := extractVerifiedExplain(raw)
 	if !ok {
+		if !streamedFromFinal {
+			send(QuizAIExplainEvent{Type: "delta", Text: draft})
+		}
 		return draft, false, model, nil
 	}
 	if strings.TrimSpace(verifyModel) != "" {

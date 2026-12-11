@@ -1420,19 +1420,21 @@ func (s *shareService) askCallRoute(ctx context.Context, r AskRoute, msgs []upst
 	return askReadSSE(resp.Body, r.Name, onDelta, onReasoning)
 }
 
-// askDirectCallRoute executes one OpenAI-compatible completion request using the shared payload
-// builder and accepts either SSE streaming or non-streaming JSON responses.
+// askDirectCallRouteStream executes one OpenAI-compatible completion request using the shared
+// payload builder and accepts either SSE streaming or non-streaming JSON responses, forwarding
+// content and reasoning fragments to the optional callbacks as they arrive.
 //
-// askDirectCallRoute 复用共用请求构造逻辑执行单次 OpenAI 兼容补全调用，同时兼容 SSE 流式与
-// 非流式 JSON 响应。
-func askDirectCallRoute(ctx context.Context, r AskRoute, msgs []upstreamMessage) (string, error) {
+// askDirectCallRouteStream 复用共用请求构造逻辑执行单次 OpenAI 兼容补全调用，同时兼容 SSE 流式与
+// 非流式 JSON 响应，并在收到片段时实时回调正文与推理增量。
+func askDirectCallRouteStream(ctx context.Context, r AskRoute, msgs []upstreamMessage,
+	onDelta func(string) bool, onReasoning func(string) bool) (started bool, text string, err error) {
 	if r.Timeout <= 0 {
 		r.Timeout = 300 * time.Second
 	}
 	payload := askBuildChatPayload(r, msgs, true)
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return "", err
+		return false, "", err
 	}
 	url := strings.TrimRight(r.BaseURL, "/") + "/chat/completions"
 
@@ -1441,7 +1443,7 @@ func askDirectCallRoute(ctx context.Context, r AskRoute, msgs []upstreamMessage)
 
 	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return false, "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if wantStream, ok := payload["stream"].(bool); ok && !wantStream {
@@ -1456,7 +1458,7 @@ func askDirectCallRoute(ctx context.Context, r AskRoute, msgs []upstreamMessage)
 
 	resp, err := askHTTPClient.Do(req)
 	if err != nil {
-		return "", err
+		return false, "", err
 	}
 	defer resp.Body.Close()
 
@@ -1466,30 +1468,33 @@ func askDirectCallRoute(ctx context.Context, r AskRoute, msgs []upstreamMessage)
 	}
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return "", fmt.Errorf("upstream %s HTTP %d: %s", routeLabel, resp.StatusCode,
+		return false, "", fmt.Errorf("upstream %s HTTP %d: %s", routeLabel, resp.StatusCode,
 			strings.TrimSpace(string(raw)))
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/event-stream") {
 		var sb strings.Builder
-		_, err := askReadSSE(resp.Body, routeLabel, func(s string) bool {
+		started, err := askReadSSE(resp.Body, routeLabel, func(s string) bool {
 			sb.WriteString(s)
+			if onDelta != nil {
+				return onDelta(s)
+			}
 			return true
-		}, nil)
+		}, onReasoning)
 		if err != nil {
-			return "", err
+			return started, "", err
 		}
-		text := strings.TrimSpace(sb.String())
-		if text == "" {
-			return "", fmt.Errorf("upstream %s returned empty content", routeLabel)
+		out := strings.TrimSpace(sb.String())
+		if out == "" {
+			return started, "", fmt.Errorf("upstream %s returned empty content", routeLabel)
 		}
-		return text, nil
+		return started, out, nil
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return "", err
+		return false, "", err
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
@@ -1505,36 +1510,46 @@ func askDirectCallRoute(ctx context.Context, r AskRoute, msgs []upstreamMessage)
 			} `json:"error"`
 		}
 		if err := json.Unmarshal(trimmed, &parsed); err != nil {
-			return "", fmt.Errorf("upstream %s decode json: %w", routeLabel, err)
+			return false, "", fmt.Errorf("upstream %s decode json: %w", routeLabel, err)
 		}
 		if parsed.Error != nil && parsed.Error.Message != "" {
-			return "", fmt.Errorf("upstream %s: %s", routeLabel, parsed.Error.Message)
+			return false, "", fmt.Errorf("upstream %s: %s", routeLabel, parsed.Error.Message)
 		}
 		for _, ch := range parsed.Choices {
 			if txt := strings.TrimSpace(ch.Message.Content); txt != "" {
-				return txt, nil
+				if onDelta != nil {
+					_ = onDelta(txt)
+				}
+				return true, txt, nil
 			}
 			if txt := strings.TrimSpace(ch.Text); txt != "" {
-				return txt, nil
+				if onDelta != nil {
+					_ = onDelta(txt)
+				}
+				return true, txt, nil
 			}
 		}
-		return "", fmt.Errorf("upstream %s returned empty content", routeLabel)
+		return false, "", fmt.Errorf("upstream %s returned empty content", routeLabel)
 	}
 
 	// Fallback: some upstreams stream SSE frames without an explicit text/event-stream header.
 	// 兜底：部分上游未声明 text/event-stream 响应头却输出 SSE 帧。
 	var sb strings.Builder
-	if _, err := askReadSSE(bytes.NewReader(raw), routeLabel, func(s string) bool {
+	started, err = askReadSSE(bytes.NewReader(raw), routeLabel, func(s string) bool {
 		sb.WriteString(s)
+		if onDelta != nil {
+			return onDelta(s)
+		}
 		return true
-	}, nil); err != nil {
-		return "", err
+	}, onReasoning)
+	if err != nil {
+		return started, "", err
 	}
-	text := strings.TrimSpace(sb.String())
-	if text == "" {
-		return "", fmt.Errorf("upstream %s returned empty content", routeLabel)
+	out := strings.TrimSpace(sb.String())
+	if out == "" {
+		return started, "", fmt.Errorf("upstream %s returned empty content", routeLabel)
 	}
-	return text, nil
+	return started, out, nil
 }
 
 // AskDirectChat sends a whole conversation through the configured OpenAI-compatible routes with
@@ -1544,6 +1559,14 @@ func askDirectCallRoute(ctx context.Context, r AskRoute, msgs []upstreamMessage)
 // AskDirectChat 把一整段对话送入已配置的 OpenAI 兼容线路，复用重试、ExtraBody 透传与多线路故障转移。
 // 空白消息会被丢弃；temperature 为 nil 时保留各线路自身的配置。
 func AskDirectChat(ctx context.Context, routes []AskRoute, messages []AskDirectMessage, maxTokens int, temperature *float64) (text string, model string, err error) {
+	return AskDirectChatStream(ctx, routes, messages, maxTokens, temperature, nil, nil)
+}
+
+// AskDirectChatStream sends a whole conversation through the configured OpenAI-compatible routes
+// while streaming content and reasoning deltas to the caller's callbacks.
+//
+// AskDirectChatStream 把一整段对话送入已配置的 OpenAI 兼容线路，并在收到增量时流式回调正文与推理片段。
+func AskDirectChatStream(ctx context.Context, routes []AskRoute, messages []AskDirectMessage, maxTokens int, temperature *float64, onDelta func(string), onReasoning func(string)) (text string, model string, err error) {
 	msgs := make([]upstreamMessage, 0, len(messages))
 	for _, m := range messages {
 		role := strings.TrimSpace(m.Role)
@@ -1556,17 +1579,30 @@ func AskDirectChat(ctx context.Context, routes []AskRoute, messages []AskDirectM
 	if len(msgs) == 0 {
 		return "", "", fmt.Errorf("no messages to send")
 	}
-	return askDirectChatMessages(ctx, routes, msgs, maxTokens, temperature)
+	return askDirectChatMessagesStream(ctx, routes, msgs, maxTokens, temperature, onDelta, onReasoning)
 }
 
-// askDirectChatMessages is the shared failover loop behind AskDirectChat. It takes already-built
-// upstream messages so the prompt assembly stays in one place and the loop stays one loop.
+// askDirectChatMessagesStream is the shared failover loop behind AskDirectChat and AskDirectChatStream.
 //
-// askDirectChatMessages 是 AskDirectChat 背后的故障转移循环。它接收已构造好的上游消息，
-// 使提示词组装留在一个地方、循环也只有一个。
-func askDirectChatMessages(ctx context.Context, routes []AskRoute, msgs []upstreamMessage, maxTokens int, temperature *float64) (text string, model string, err error) {
+// askDirectChatMessagesStream 是 AskDirectChat 与 AskDirectChatStream 共用的故障转移循环。
+func askDirectChatMessagesStream(ctx context.Context, routes []AskRoute, msgs []upstreamMessage, maxTokens int, temperature *float64, onDelta func(string), onReasoning func(string)) (text string, model string, err error) {
 	if len(routes) == 0 {
 		return "", "", fmt.Errorf("no AI routes configured")
+	}
+
+	var deltaCB func(string) bool
+	if onDelta != nil {
+		deltaCB = func(chunk string) bool {
+			onDelta(chunk)
+			return ctx.Err() == nil
+		}
+	}
+	var reasonCB func(string) bool
+	if onReasoning != nil {
+		reasonCB = func(chunk string) bool {
+			onReasoning(chunk)
+			return ctx.Err() == nil
+		}
 	}
 
 	var lastErr error
@@ -1599,7 +1635,7 @@ func askDirectChatMessages(ctx context.Context, routes []AskRoute, msgs []upstre
 					return "", "", ctx.Err()
 				}
 			}
-			out, callErr := askDirectCallRoute(ctx, r, msgs)
+			started, out, callErr := askDirectCallRouteStream(ctx, r, msgs, deltaCB, reasonCB)
 			if callErr == nil {
 				usedModel := strings.TrimSpace(r.Model)
 				if usedModel == "" {
@@ -1610,6 +1646,10 @@ func askDirectChatMessages(ctx context.Context, routes []AskRoute, msgs []upstre
 			lastErr = callErr
 			if ctx.Err() != nil {
 				return "", "", ctx.Err()
+			}
+			if started {
+				// Content already streamed to caller; cannot silently splice another route's reply.
+				return "", "", callErr
 			}
 			if strings.Contains(callErr.Error(), "HTTP 429") {
 				break

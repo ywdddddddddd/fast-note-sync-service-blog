@@ -78,17 +78,21 @@ type QuizGroupDTO struct {
 //
 // Status：0 未做，1 已掌握/做对，2 模糊/Hard，3 错题/不会。
 type QuizUserStateDTO struct {
-	QID           string `json:"qid"`
-	Status        int    `json:"status"`
-	LastChoice    string `json:"lastChoice"`
-	LastCorrect   bool   `json:"lastCorrect"`
-	AttemptCount  int    `json:"attemptCount"`
-	WrongCount    int    `json:"wrongCount"`
-	StreakCorrect int    `json:"streakCorrect"`
-	IsWrongBook   bool   `json:"isWrongBook"`
-	IsFavorite    bool   `json:"isFavorite"`
-	NoteText      string `json:"noteText"`
-	UpdatedAt     int64  `json:"updatedAt"`
+	QID               string `json:"qid"`
+	Status            int    `json:"status"`
+	LastChoice        string `json:"lastChoice"`
+	LastCorrect       bool   `json:"lastCorrect"`
+	AttemptCount      int    `json:"attemptCount"`
+	WrongCount        int    `json:"wrongCount"`
+	StreakCorrect     int    `json:"streakCorrect"`
+	DontKnowCount     int    `json:"dontKnowCount"`
+	PartialCount      int    `json:"partialCount"`
+	GuessedCount      int    `json:"guessedCount"`
+	DirectMasterCount int    `json:"directMasterCount"`
+	IsWrongBook       bool   `json:"isWrongBook"`
+	IsFavorite        bool   `json:"isFavorite"`
+	NoteText          string `json:"noteText"`
+	UpdatedAt         int64  `json:"updatedAt"`
 }
 
 // QuizSRSCardDTO is one profile's memory card. NextLabel is a human sentence ("明天复习")
@@ -177,6 +181,15 @@ type QuizUserPrefs struct {
 	//
 	// Nickname 是排行榜上的公开昵称。可选：没有昵称时榜单展示脱敏口令。
 	Nickname string `json:"nickname,omitempty"`
+
+	// RefreshHour is the local study-day rollover hour (0..6, nil means 02:00).
+	// MasterStreakAfterWrong is how many consecutive correct answers after a mistake trigger
+	// automatic graduation (2..10, 0 means default 5).
+	//
+	// RefreshHour 是本地学习日刷新小时（0..6，nil 表示 02:00）。
+	// MasterStreakAfterWrong 是做错后连续答对多少次自动毕业不再推送（2..10，0 表示默认 5）。
+	RefreshHour            *int `json:"refreshHour,omitempty"`
+	MasterStreakAfterWrong int  `json:"masterStreakAfterWrong,omitempty"`
 }
 
 // QuizRandomConfig is the cloud-remembered scope and sampling settings for quick random drills.
@@ -325,14 +338,16 @@ type QuizQuestionsResp struct {
 // QuizAnswerReq 是一次提交。Rating 是客户端给出的 FSRS 评分（主观题必填、客观题可选）；
 // IsSRS 标记这是一次计划内的复习。
 type QuizAnswerReq struct {
-	QID      string `json:"qid"`
-	Choice   string `json:"choice"`
-	Mode     string `json:"mode"`
-	ScopeKey string `json:"scopeKey"`
-	PlanID   string `json:"planId"`
-	Rating   int    `json:"rating"`
-	Index    int    `json:"index"`
-	IsSRS    bool   `json:"isSrs"`
+	QID         string `json:"qid"`
+	Choice      string `json:"choice"`
+	Mode        string `json:"mode"`
+	ScopeKey    string `json:"scopeKey"`
+	PlanID      string `json:"planId"`
+	Rating      int    `json:"rating"`
+	Index       int    `json:"index"`
+	IsSRS       bool   `json:"isSrs"`
+	Action      string `json:"action,omitempty"`
+	IsFlashback bool   `json:"isFlashback,omitempty"`
 }
 
 // QuizAnswerResp is the authoritative verdict plus the refreshed state and card.
@@ -537,6 +552,16 @@ type QuizAnalyticsSummaryDTO struct {
 	WrongBookInScope    int     `json:"wrongBookInScope"`
 }
 
+// QuizPlanBehaviorStatsDTO holds the four learning behavior counters aggregated across a plan scope.
+//
+// QuizPlanBehaviorStatsDTO 保存计划范围内汇总的四项学习行为计数。
+type QuizPlanBehaviorStatsDTO struct {
+	DontKnowCount     int `json:"dontKnowCount"`
+	PartialCount      int `json:"partialCount"`
+	GuessedCount      int `json:"guessedCount"`
+	DirectMasterCount int `json:"directMasterCount"`
+}
+
 // QuizPlanAnalyticsDTO is the full analytics payload for one study plan.
 //
 // QuizPlanAnalyticsDTO 是一个学习任务的完整数据分析载荷。
@@ -544,6 +569,7 @@ type QuizPlanAnalyticsDTO struct {
 	Plan         QuizPlanDTO                `json:"plan"`
 	Summary      QuizAnalyticsSummaryDTO    `json:"summary"`
 	Mastery      QuizAnalyticsMasteryDTO    `json:"mastery"`
+	Behavior     QuizPlanBehaviorStatsDTO   `json:"behavior"`
 	Trend14d     []QuizAnalyticsDayDTO      `json:"trend14d"`
 	Forecast7d   []QuizAnalyticsForecastDTO `json:"forecast7d"`
 	WeakNodes    []QuizAnalyticsNodeStatDTO `json:"weakNodes"`
@@ -604,16 +630,21 @@ type QuizQuestionAIExplainResp struct {
 // Accuracy 是 0..1 的小数（0.85 表示 85%），不是百分数：工作台用 Math.round(accuracy * 100) 渲染。
 // Rank 在正确率模式下对不合格条目为 0。
 type QuizLeaderboardEntryDTO struct {
-	Rank         int     `json:"rank"`
-	DisplayName  string  `json:"displayName"`
-	MaskedKey    string  `json:"maskedKey"`
-	Nickname     string  `json:"nickname,omitempty"`
-	Slot         int     `json:"slot"`
-	DoneCount    int     `json:"doneCount"`
-	CorrectCount int     `json:"correctCount"`
-	Accuracy     float64 `json:"accuracy"` // 0..1
-	Qualified    bool    `json:"qualified"`
-	IsMe         bool    `json:"isMe"`
+	Rank               int     `json:"rank"`
+	DisplayName        string  `json:"displayName"`
+	MaskedKey          string  `json:"maskedKey"`
+	Nickname           string  `json:"nickname,omitempty"`
+	Slot               int     `json:"slot"`
+	DoneCount          int     `json:"doneCount"`
+	CorrectCount       int     `json:"correctCount"`
+	TotalAttempts      int     `json:"totalAttempts"`
+	Accuracy           float64 `json:"accuracy"` // 0..1
+	Qualified          bool    `json:"qualified"`
+	IsMe               bool    `json:"isMe"`
+	TodayPlanTarget    int     `json:"todayPlanTarget"`
+	TodayPlanDone      int     `json:"todayPlanDone"`
+	TodayPlanCompleted bool    `json:"todayPlanCompleted"`
+	HasActivePlan      bool    `json:"hasActivePlan"`
 }
 
 // QuizLeaderboardResp is the whole leaderboard plus the caller's own row.

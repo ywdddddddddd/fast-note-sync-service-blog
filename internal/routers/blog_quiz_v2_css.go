@@ -444,6 +444,10 @@ body.qz-immersive{background:var(--background)}
   border-color:color-mix(in srgb,var(--qz-bad) 55%,transparent);
   background:var(--qz-bad-soft);color:var(--qz-bad);
 }
+.qz-btn.is-warn{
+  border-color:color-mix(in srgb,var(--qz-warn) 55%,transparent);
+  background:var(--qz-warn-soft);color:var(--qz-warn);
+}
 .qz-btn.is-danger{border-color:color-mix(in srgb,var(--qz-bad) 45%,var(--border));color:var(--qz-bad)}
 .qz-btn.is-sm{font-size:var(--qz-fs-1);min-height:36px;padding:0 .75rem}
 .qz-pill{
@@ -820,12 +824,30 @@ html.dark .qz-textarea{color-scheme:dark}
   background:color-mix(in srgb,var(--graph-accent) 9%,transparent);color:var(--graph-accent);
 }
 .qz-srs-act{
-  appearance:none;border:1px solid var(--border);background:transparent;color:inherit;
-  font:inherit;font-size:var(--qz-fs-1);line-height:1.4;min-height:32px;padding:0 .55rem;
-  border-radius:999px;cursor:pointer;transition:background .16s ease,border-color .16s ease;
+  appearance:none;border:1px solid var(--border);background:transparent;color:var(--foreground);
+  font:inherit;font-size:var(--qz-fs-2);font-weight:500;line-height:1.35;
+  min-height:40px;padding:0 .95rem;border-radius:999px;cursor:pointer;
+  display:inline-flex;align-items:center;justify-content:center;gap:.25rem;
+  transition:background .16s ease,border-color .16s ease,color .16s ease;
 }
 .qz-srs-act:hover{background:color-mix(in srgb,var(--foreground) 6%,transparent)}
 .qz-srs-act[disabled]{opacity:.45;cursor:default}
+.qz-srs-act.is-master{
+  border-color:color-mix(in srgb,var(--graph-accent) 55%,var(--border));
+  background:color-mix(in srgb,var(--graph-accent) 14%,transparent);
+  color:var(--graph-accent);font-weight:600;
+}
+.qz-srs-act.is-master:hover{
+  background:color-mix(in srgb,var(--graph-accent) 22%,transparent);
+}
+.qz-srs-act.is-guess{
+  border-color:color-mix(in srgb,var(--qz-warn) 55%,var(--border));
+  background:var(--qz-warn-soft);
+  color:var(--qz-warn);font-weight:600;
+}
+.qz-srs-act.is-guess:hover{
+  background:color-mix(in srgb,var(--qz-warn) 24%,transparent);
+}
 
 /* ── 私人笔记 ───────────────────────────────────────────────────────── */
 .qz-note{margin:.9rem 0 0;border-top:1px dashed var(--qz-rule);padding-top:.7rem}
@@ -867,6 +889,8 @@ html.dark .qz-textarea{color-scheme:dark}
 }
 @keyframes qzBarSwap{from{opacity:0;translate:0 6px}to{opacity:1;translate:0 0}}
 .qz-imm-bar-in .qz-btn{min-height:48px}
+.qz-imm-bar-in .qz-self-btn{min-height:42px;padding:0 .85rem}
+.qz-self-acts{display:inline-flex;align-items:center;gap:.35rem;flex-wrap:wrap}
 .qz-imm-bar-in .qz-icon{width:44px;height:44px}
 .qz-decide{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.45rem;width:100%}
 .qz-decide-b{
@@ -892,10 +916,11 @@ html.dark .qz-textarea{color-scheme:dark}
 }
 .qz-wide{flex:1 1 100%;min-height:48px}
 .qz-srsbar{
-  width:100%;display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;
-  padding:.35rem .1rem .1rem;font-size:var(--qz-fs-1);color:var(--muted-foreground);
+  width:100%;display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;
+  padding:.45rem .1rem .15rem;font-size:var(--qz-fs-2);color:var(--muted-foreground);
 }
 .qz-srsbar b{color:var(--graph-accent);font-weight:600;font-variant-numeric:tabular-nums}
+.qz-srsbar .qz-sp{display:flex;align-items:center;gap:.45rem;flex-wrap:wrap}
 
 /* ── 答题卡抽屉 ──────────────────────────────────────────────────────
    桌面端默认收起，按 G 或点顶栏计数才以 320px 从右侧滑出；手机是底部半屏。 */
@@ -1022,6 +1047,62 @@ html.dark .qz-textarea{color-scheme:dark}
   content:"";position:absolute;left:.25rem;top:.72em;width:.3rem;height:.3rem;
   border-radius:999px;background:var(--muted-foreground);
 }
+.qz-ask-trace{
+  border:1px solid var(--border);border-radius:.85rem;
+  background:color-mix(in srgb,var(--muted) 24%,transparent);
+  padding:.5rem .7rem;margin:0 0 .75rem;
+  display:flex;flex-direction:column;gap:0;
+}
+.qz-ask-trace-sum{
+  display:flex;align-items:center;gap:.45rem;width:100%;min-height:28px;
+  padding:0;border:0;background:transparent;cursor:pointer;
+  font:inherit;font-size:var(--qz-fs-1);font-weight:600;color:var(--foreground);text-align:left;
+}
+.qz-ask-trace-ico{
+  display:inline-flex;align-items:center;justify-content:center;
+  width:16px;height:16px;flex:0 0 16px;color:var(--graph-accent);
+}
+.qz-ask-trace-ico svg{width:16px;height:16px;display:block}
+.qz-ask-trace:not(.is-done) .qz-ask-trace-ico{animation:qzPulse 1.4s var(--qz-ease) infinite}
+.qz-ask-trace-t{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qz-ask-trace-x{
+  flex:0 0 auto;font-size:var(--qz-fs-1);font-weight:600;color:var(--graph-accent);
+  padding:.1rem .45rem;border-radius:.4rem;
+  background:color-mix(in srgb,var(--graph-accent) 12%,transparent);
+}
+.qz-ask-fold{
+  display:grid;grid-template-rows:0fr;opacity:0;
+  transition:grid-template-rows .28s var(--qz-ease),opacity .22s ease;
+}
+.qz-ask-fold>div{min-height:0;overflow:hidden;display:flex;flex-direction:column;gap:.4rem}
+.qz-ask-trace.is-open .qz-ask-fold{grid-template-rows:1fr;opacity:1;padding-top:.45rem}
+.qz-ask-steps{display:flex;flex-direction:column;gap:.3rem}
+.qz-ask-step{
+  display:flex;align-items:flex-start;gap:.4rem;
+  font-size:var(--qz-fs-1);line-height:1.55;color:var(--muted-foreground);
+  animation:qzAskFadeIn .26s var(--qz-ease) both;
+}
+.qz-ask-step.is-live{color:var(--foreground)}
+.qz-ask-step-ico{
+  display:inline-flex;align-items:center;justify-content:center;
+  width:15px;height:15px;flex:0 0 15px;margin-top:.15rem;color:var(--graph-accent);
+}
+.qz-ask-step.is-done .qz-ask-step-ico{opacity:.75}
+.qz-ask-step-ico svg{width:15px;height:15px;display:block}
+.qz-ask-step-t{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
+.qz-ask-think{
+  margin:0;padding:.45rem .6rem;border-radius:.55rem;
+  border:1px solid var(--border);
+  background:color-mix(in srgb,var(--foreground) 3%,transparent);
+  font-size:var(--qz-fs-1);line-height:1.6;color:var(--muted-foreground);
+  max-height:11rem;overflow-y:auto;white-space:pre-wrap;overflow-wrap:anywhere;
+}
+.qz-ask-think[hidden]{display:none}
+.qz-ask-blk{display:block;animation:qzAskFadeIn .26s var(--qz-ease) both}
+.qz-ask-blk-live{display:block;color:inherit}
+.qz-ask-fade{animation:qzAskFadeIn .26s var(--qz-ease) both}
+@keyframes qzAskFadeIn{from{opacity:0;translate:0 5px}to{opacity:1;translate:0 0}}
+@keyframes qzPulse{0%,100%{opacity:1}50%{opacity:.38}}
 
 /* 浮层菜单（顶栏「更多」）：极简一列，进出都有过渡。 */
 .qz-menu{
@@ -1130,6 +1211,14 @@ html.dark .qz-textarea{color-scheme:dark}
 }
 .qz-kpi-v.is-ok{color:var(--graph-accent)}
 .qz-kpi-s{font-size:var(--qz-fs-1);color:var(--muted-foreground);font-variant-numeric:tabular-nums;line-height:1.45}
+.qz-beh-strip{
+  display:flex;align-items:center;gap:.45rem;flex-wrap:wrap;
+  margin:-.35rem 0 1rem;padding:.55rem .85rem;border-radius:.75rem;
+  border:1px solid var(--border);background:color-mix(in srgb,var(--foreground) 3%,var(--card));
+  font-size:var(--qz-fs-1);color:var(--muted-foreground);font-variant-numeric:tabular-nums;
+}
+.qz-beh-item{color:var(--foreground);font-weight:500}
+.qz-beh-sep{color:var(--muted-foreground);opacity:.6}
 
 .qz-dash-grid{
   display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.85rem;margin:0 0 1rem;
@@ -1296,7 +1385,7 @@ html.dark .qz-textarea{color-scheme:dark}
   .qz-rel-list,.qz-res-row,.qz-tree,.qz-figures,.qz-guide,
   .qz-rand-focus,.qz-rand-scope-row,.qz-focus-head,.qz-kpi-grid,.qz-kpi,
   .qz-dash-grid,.qz-chart-card,.qz-donut-wrap,.qz-weak-row,.qz-ai-card,
-  .qz-rank-me,.qz-rank-bar,.qz-rank-list,.qz-rank-row{min-width:0;max-width:100%}
+  .qz-rank-me,.qz-rank-bar,.qz-rank-list,.qz-rank-row,.qz-beh-strip,.qz-self-acts{min-width:0;max-width:100%}
   .qz-tabs{flex:1 1 100%;order:2;width:100%;max-width:100%;overflow-x:auto}
   .qz-home .qz-tabs{flex:0 0 auto;order:0;flex-wrap:wrap;justify-content:center;gap:.35rem .9rem;overflow:visible}
   .qz-tools{order:1;margin-left:auto;flex:1 1 100%;justify-content:flex-end}
@@ -1308,6 +1397,9 @@ html.dark .qz-textarea{color-scheme:dark}
   /* 移动端所有可点目标 44px：手指不是指针，36px 的胶囊在真机上按不中。
      .qz-badge-btn 留在同行元信息行内保持紧凑药丸高度，不把「20 校考过」撑高掉行。 */
   .qz-btn,.qz-pill,.qz-icon,.qz-mig-x,.qz-srs-act,.qz-decide-b,.qz-tip-link,.qz-node-act{min-height:44px}
+  .qz-imm-bar-in .qz-self-btn{min-height:44px}
+  .qz-srs-act{flex:1 1 auto}
+  .qz-srsbar .qz-sp{width:100%;margin-left:0}
   .qz-icon{min-width:44px}
   .qz-input,.qz-select{min-height:44px}
   /* iOS 在聚焦字号小于 16px 的输入框时会自动放大整页，而放大后不会自己缩回去。
@@ -1376,6 +1468,7 @@ html.dark .qz-textarea{color-scheme:dark}
   .qz-input,.qz-select,.qz-textarea,.qz-tree-row,.qz-exam-opt,.qz-hist-row,
   .qz-veil,.qz-dialog,.qz-toast,.qz-menu,.qz-cta-b,.qz-imm-count,.qz-plan-row,
   .qz-planpick,.qz-back,.qz-imm-bar-in,.qz-weak-row,.qz-tip-link,
+  .qz-ask-fold,.qz-ask-trace-ico,.qz-ask-step,.qz-ask-blk,.qz-ask-fade,
   .qz-seg-mastered,.qz-seg-reviewing,.qz-seg-learning,.qz-seg-unlearned{
     transition:none;animation:none;
   }

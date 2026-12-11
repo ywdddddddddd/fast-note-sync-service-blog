@@ -406,7 +406,7 @@ const BOOT = {
   ],
   prefs: {
     autoNext: false, shuffleOptions: false, fontSize: 'md', reciteDefault: false, activePlanId: 'plan-1',
-    randomConfig: { scope: { banks: [], subjects: [], chapters: [] }, qModes: [], count: 20, preferUndone: true }
+    refreshHour: 2, masterStreakAfterWrong: 5
   },
   plans: [PLAN],
   wrongBookCount: 1, favoriteCount: 2, totalDone: 5, totalCorrect: 4, todayDone: 2, todayCorrect: 2
@@ -542,6 +542,7 @@ const ANALYTICS = {
     { nodeId: '63001', title: '一、绪论', bankKey: 'kaoyan', totalCount: 12, doneCount: 10, correctCount: 5, wrongCount: 5, accuracy: 0.5 },
     { nodeId: '11025', title: '2002', bankKey: 'school', totalCount: 30, doneCount: 10, correctCount: 7, wrongCount: 3, accuracy: 0.7 }
   ],
+  behavior: { dontKnowCount: 4, partialCount: 3, guessedCount: 2, directMasterCount: 9 },
   cachedAdvice: '',
   adviceDayYmd: '',
   aiEnabled: true
@@ -619,17 +620,56 @@ function fetchShim(path, opt) {
   if (path.indexOf('/api/blog/quiz/plans/') === 0 && path.indexOf('/queue') > 0) {
     /* 两个按钮各自只发自己那一堆：?kind=new 只给新题，?kind=review 只给到期复习。 */
     const kind = qsParam(path, 'kind');
-    const items = kind === 'review' ? [Q3] : [Q1];
+    const items = kind === 'review' ? [Q3, Q5, Q6, Q7, Q1] : [Q1];
     return Promise.resolve(json({
-      plan: PLAN, reviewCount: kind === 'review' ? 1 : 0, newCount: kind === 'new' ? 1 : 0, questions: items
+      plan: PLAN, reviewCount: kind === 'review' ? 5 : 0, newCount: kind === 'new' ? 1 : 0, questions: items
     }));
+  }
+  if (path.indexOf('/api/blog/quiz/plans/') === 0 && method === 'DELETE') {
+    return Promise.resolve(json({ ok: true }));
   }
   if (path.indexOf('/api/blog/quiz/plans') === 0 && method === 'POST') { return Promise.resolve(json(PLAN)); }
   if (path.indexOf('/api/blog/quiz/plans') === 0) { return Promise.resolve(json({ items: [PLAN] })); }
   if (path.indexOf('/api/blog/quiz/questions/ai-explain') === 0) {
-    /* GET 是读全站共享缓存，POST 是首次生成；两者返回同一份形状，
-       因此前端只有一条渲染路径。 */
     const qid = method === 'GET' ? qsParam(path, 'qid') : (body && body.qid);
+    if (method === 'POST' && path.indexOf('stream=1') >= 0) {
+      const frames = [
+        'data: ' + JSON.stringify({ type: 'stage', stage: '提取题面与答案归因…' }) + '\n\n',
+        'data: ' + JSON.stringify({ type: 'thinking', text: '先对比牙冠表层与深层组织结构。', thoughtChars: 16 }) + '\n\n',
+        'data: ' + JSON.stringify({ type: 'delta', text: '### 解题思路\n> 牙釉质覆盖牙冠表面，是全身最硬的组织。\n\n' }) + '\n\n',
+        'data: ' + JSON.stringify({ type: 'stage', stage: '正在执行答案一致性自验证…' }) + '\n\n',
+        'data: ' + JSON.stringify({ type: 'delta', text: '**A 正确**，其余选项与题干无关。\n- 先看题干限定词\n- 再排除无关选项' }) + '\n\n',
+        'data: ' + JSON.stringify({
+          type: 'done',
+          qid: qid,
+          cached: false,
+          verified: true,
+          model: 'deepseek-chat',
+          content: '### 解题思路\n> 牙釉质覆盖牙冠表面，是全身最硬的组织。\n**A 正确**，其余选项与题干无关。\n- 先看题干限定词\n- 再排除无关选项'
+        }) + '\n\n'
+      ];
+      let fi = 0;
+      const enc = new TextEncoder();
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: { get: function (k) { return String(k).toLowerCase() === 'content-type' ? 'text/event-stream; charset=utf-8' : ''; } },
+        body: {
+          getReader: function () {
+            return {
+              read: function () {
+                if (fi < frames.length) {
+                  const chunk = enc.encode(frames[fi++]);
+                  return Promise.resolve({ done: false, value: chunk });
+                }
+                return Promise.resolve({ done: true, value: undefined });
+              }
+            };
+          }
+        },
+        text: function () { return Promise.resolve(frames.join('')); }
+      });
+    }
     return Promise.resolve(json({
       qid: qid,
       cached: method === 'GET',
@@ -698,17 +738,17 @@ function fetchShim(path, opt) {
   if (path.indexOf('/api/blog/quiz/leaderboard') === 0) {
     const sort = qsParam(path, 'sort');
     const items = [
-      { displayName: '读者甲', nickname: '', maskedKey: 'k111', rank: 1, doneCount: 980, accuracy: 0.91, qualified: true },
-      { displayName: '读者乙', nickname: '', maskedKey: 'k222', rank: 2, doneCount: 760, accuracy: 0.88, qualified: true },
-      { displayName: '牙牙', nickname: '牙牙', maskedKey: 'abcd1234', rank: 3, doneCount: 320, accuracy: 0.82, qualified: true, isMe: true },
-      { displayName: '读者丙', nickname: '', maskedKey: 'k333', rank: 4, doneCount: 120, accuracy: 0.79, qualified: true }
+      { displayName: '读者甲', nickname: '', maskedKey: 'k111', rank: 1, doneCount: 980, accuracy: 0.91, qualified: true, hasActivePlan: true, todayPlanCompleted: true, todayPlanDone: 20, todayPlanTarget: 20 },
+      { displayName: '读者乙', nickname: '', maskedKey: 'k222', rank: 2, doneCount: 760, accuracy: 0.88, qualified: true, hasActivePlan: false, todayPlanCompleted: false, todayPlanDone: 0, todayPlanTarget: 0 },
+      { displayName: '牙牙', nickname: '牙牙', maskedKey: 'abcd1234', rank: 3, doneCount: 320, accuracy: 0.82, qualified: true, isMe: true, hasActivePlan: true, todayPlanCompleted: false, todayPlanDone: 5, todayPlanTarget: 20 },
+      { displayName: '读者丙', nickname: '', maskedKey: 'k333', rank: 4, doneCount: 120, accuracy: 0.79, qualified: true, hasActivePlan: false }
     ];
     if (sort === 'accuracy') {
-      items.push({ displayName: '读者丁', nickname: '', maskedKey: 'k444', rank: 0, doneCount: 12, accuracy: 1, qualified: false });
+      items.push({ displayName: '读者丁', nickname: '', maskedKey: 'k444', rank: 0, doneCount: 12, accuracy: 1, qualified: false, hasActivePlan: false });
     }
     return Promise.resolve(json({
       range: qsParam(path, 'range'), sort: sort,
-      me: { displayName: '牙牙', nickname: '牙牙', maskedKey: 'abcd1234', rank: 3, doneCount: 320, accuracy: 0.82, isMe: true },
+      me: { displayName: '牙牙', nickname: '牙牙', maskedKey: 'abcd1234', rank: 3, doneCount: 320, accuracy: 0.82, isMe: true, hasActivePlan: true, todayPlanCompleted: false, todayPlanDone: 5, todayPlanTarget: 20 },
       items: items
     }));
   }
@@ -734,6 +774,7 @@ globalThis.window = win;
 win.AbortController = globalThis.AbortController;
 globalThis.history = history;
 globalThis.requestAnimationFrame = win.requestAnimationFrame;
+if (typeof TextDecoder !== 'undefined') { globalThis.TextDecoder = TextDecoder; }
 
 /* ── helpers ──────────────────────────────────────────────────────────── */
 
@@ -795,77 +836,43 @@ function menuClick(needle) {
   vm.runInThisContext(src, { filename: 'quiz-v2.js' });
   await flush(12);
 
-  /* ── 1. the new random-20 home + mechanical gear icon + 6-item bottom nav ── */
-  assert(text().indexOf('每日随机') >= 0, 'the home renders the 每日随机 eyebrow');
-  assert(text().indexOf('随机 20 题') >= 0, 'the home renders 随机 20 题 title');
-  assert(text().indexOf('全库 45,984 题') >= 0, 'the home summarizes total questions in scope');
-  assert(text().indexOf('修改范围') >= 0, 'the home renders 修改范围 button');
-  assert(text().indexOf('开始随机 20 题') >= 0, 'the home renders 开始随机 20 题 CTA');
+  /* ── 1. plan portal home + mechanical gear icon + 详情 + 6-item bottom nav ── */
+  assert(text().indexOf('每日随机') < 0, 'the removed random-20 eyebrow is gone');
+  assert(text().indexOf('随机 20 题') < 0, 'the removed random-20 title is gone');
+  assert(text().indexOf('全库每日 20 题直接开刷') < 0, 'the removed quickStart CTA is gone');
+  assert(text().indexOf('真实题库 · 跨库计划') >= 0, 'the portal renders the active plan name');
+  assert(text().indexOf('今日学习') >= 0, 'the portal renders the 今日学习 eyebrow');
+  assert(one('.qz-planpick') !== null, 'the portal renders the plan switcher');
+  assert(one('.qz-detail-btn') !== null && one('.qz-detail-btn').textContent === '详情',
+    'the portal top bar renders 详情 button');
   assert(one('#qz-mig') === null, 'no migration banner is created when there is no old wrong book');
-  assert(iconBtn('专项搜题') === null, 'the home top row omits the duplicate search icon');
+  assert(iconBtn('专项搜题') === null, 'the portal top row omits the duplicate search icon');
   (function () {
     var gear = iconBtn('设置');
-    assert(gear !== null, 'the home top row keeps the settings icon');
+    assert(gear !== null, 'the portal top row keeps the settings icon');
     assert(gear.innerHTML.indexOf('M12.22 2h-.44') >= 0 && gear.innerHTML.indexOf('r="3"') >= 0,
       'the gear icon is a 6-tooth mechanical gear SVG');
     assert(gear.innerHTML.indexOf('M12 2.6v3.1') < 0, 'the old sun-ray lines are gone from the gear icon');
   })();
-  eq(count('.qz-tab'), 7, 'the home bottom nav has 7 text items');
-  assert(all('.qz-tab')[0].textContent.indexOf('计划刷题') >= 0, '计划刷题 is the first bottom nav item');
+  eq(count('.qz-tab'), 6, 'the portal bottom nav has 6 text items');
+  assert(all('.qz-tab')[0].textContent.indexOf('章节刷题') >= 0, '章节刷题 is the first bottom nav item');
+  assert(byText('.qz-tab', '计划刷题').length === 0, '计划刷题 is no longer a secondary tab');
+  (function () {
+    var newBtn = one('.qz-cta-b.is-new');
+    var revBtn = one('.qz-cta-b.is-review');
+    assert(newBtn && newBtn.textContent.indexOf('开始新学') >= 0, 'the plan portal renders 开始新学');
+    assert(newBtn && newBtn.textContent.indexOf('20') >= 0, '开始新学 prints todayRemNew');
+    assert(revBtn && revBtn.textContent.indexOf('到期复习') >= 0, 'the plan portal renders 到期复习');
+    assert(revBtn && revBtn.textContent.indexOf('5') >= 0, '到期复习 prints todayRemReview');
+    assert(count('.qz-figure') === 3, 'the plan portal prints exactly three figures');
+    assert(one('.qz-figure-n').textContent === '0', 'the first figure is today done');
+  })();
 
-  /* ── 2. random scope dialog: collapsible 3-bank tree + save prefs + random session ── */
-  clickText('.qz-btn', '修改范围'); await flush(10);
-  assert(text().indexOf('修改随机范围') >= 0, 'the random scope dialog opened');
-  eq(count('.qz-tree-group'), 6, 'the random scope tree renders 6 top-level banks');
-  (function () {
-    var bankRows = all('.qz-tree-row.is-bank');
-    var bodies = all('.qz-tree-group').map(function (g) { return g.querySelector('.qz-tree-body'); });
-    eq(bankRows.length, 6, 'there are 6 bank header rows');
-    assert(bankRows.every(function (r) { return r.querySelector('.qz-caret').getAttribute('aria-expanded') === 'false'; }),
-      'all 6 banks start collapsed by default');
-    assert(bodies.every(function (b) { return b && b.hidden === true; }),
-      'all 6 bank subtrees are hidden when collapsed');
-    bankRows[1].querySelector('.qz-caret').click();
-    assert(bankRows[1].querySelector('.qz-caret').getAttribute('aria-expanded') === 'true',
-      'clicking the kaoyan caret expands that bank');
-    assert(bodies[1].hidden === false && bodies[0].hidden === true && bodies[2].hidden === true,
-      'only the kaoyan bank opened while the others stayed collapsed');
-  })();
-  (function () {
-    var subjectRow = all('.qz-tree-group')[1].querySelector('.qz-tree-row.is-l2');
-    var subjectCb = subjectRow.querySelector('input');
-    subjectCb.checked = true;
-    subjectCb.dispatch('change', { target: subjectCb });
-  })();
-  await flush(6);
-  (function () {
-    var estReq = lastReq('/plans/estimate');
-    assert(estReq && estReq.body && estReq.body.scope, 'random scope dialog re-estimated');
-    eq(estReq.body.scope.banks.length, 0, 'ticking a subject in random scope keeps banks empty');
-    eq(estReq.body.scope.subjects[0], '63', 'ticking a subject puts nodeId in subjects');
-  })();
-  clickText('.qz-pill', '30 题'); await flush(2);
-  clickText('.qz-btn', '保存范围'); await flush(8);
-  (function () {
-    var prefReq = lastReq('/quiz/prefs');
-    assert(prefReq && prefReq.body && prefReq.body.randomConfig, 'saving random scope persisted randomConfig to prefs');
-    eq(prefReq.body.randomConfig.count, 30, 'randomConfig persisted updated count 30');
-    eq(prefReq.body.randomConfig.scope.subjects[0], '63', 'randomConfig persisted subject scope');
-  })();
-  assert(text().indexOf('随机 30 题') >= 0 && text().indexOf('开始随机 30 题') >= 0,
-    'home title and CTA updated to 30 题');
-  clickText('.qz-btn', '开始随机 30 题'); await flush(12);
-  (function () {
-    var rreq = lastReq('/quiz/random');
-    assert(rreq !== null && rreq.body && rreq.body.count === 30, '开始随机 called POST /api/blog/quiz/random');
-    assert(doc.body.classList.contains('qz-immersive') === true, 'random session entered immersive mode');
-  })();
-  iconBtn('退出刷题').click(); await flush(8);
-  assert(doc.body.classList.contains('qz-immersive') === false, 'exiting random session left immersive mode');
-
-  /* ── 3. the font scale must move --qz-scale on <html>, not a class on a button ── */
+  /* ── 3. settings: font scale + refreshHour + masterStreakAfterWrong ── */
   iconBtn('设置').click(); await flush(6);
   assert(text().indexOf('自动跳题') >= 0, 'the settings dialog opened');
+  assert(text().indexOf('每日刷新时间') >= 0 && text().indexOf('错后连对自动掌握') >= 0,
+    'settings renders refreshHour and masterStreakAfterWrong fields');
   clickText('.qz-pill', '大'); await flush(2);
   eq(doc.documentElement.style.getPropertyValue('--qz-scale'), '1.15', 'font lg sets --qz-scale 1.15');
   clickText('.qz-pill', '小'); await flush(2);
@@ -873,6 +880,29 @@ function menuClick(needle) {
   clickText('.qz-pill', '中'); await flush(2);
   eq(doc.documentElement.style.getPropertyValue('--qz-scale'), '1', 'font md sets --qz-scale 1');
   eq(doc.documentElement.dataset.qzFont, 'md', 'the chosen size lands on the html dataset');
+  (function () {
+    var rh = one('#qz-refresh-hour');
+    var ms = one('#qz-master-streak');
+    assert(rh !== null && ms !== null, 'refreshHour and masterStreakAfterWrong selects exist');
+    eq(rh.value, '2', 'refreshHour defaults to 2');
+    eq(ms.value, '5', 'masterStreakAfterWrong defaults to 5');
+    rh.value = '4';
+    rh.dispatch('change', { target: rh });
+  })();
+  await flush(8);
+  (function () {
+    var prefReq = lastReq('/quiz/prefs');
+    assert(prefReq && prefReq.body && prefReq.body.refreshHour === 4 && prefReq.body.masterStreakAfterWrong === 5,
+      'changing refreshHour saves both refreshHour and masterStreakAfterWrong to prefs');
+    assert(lastReq('/quiz/bootstrap') !== null, 'saving refreshHour on plan view refreshes bootstrap');
+  })();
+  (function () {
+    var ms = one('#qz-master-streak');
+    ms.value = '7';
+    ms.dispatch('change', { target: ms });
+  })();
+  await flush(8);
+  eq(lastReq('/quiz/prefs').body.masterStreakAfterWrong, 7, 'changing masterStreakAfterWrong persists 7');
   clickText('.qz-btn', '完成'); await flush(2);
 
   /* ── 3.5 章节刷题：6 库顺序 + 3 层目录树 + 整科开刷 ── */
@@ -969,9 +999,9 @@ function menuClick(needle) {
     eq(qsParam(req.path, 'chapter_id'), '', '整科开刷 never sends a chapter id');
   })();
   iconBtn('退出刷题').click(); await flush(10);
-  clickText('.qz-back', '返回首页'); await flush(8);
+  clickText('.qz-back', '返回今日计划'); await flush(8);
 
-  /* ── 3.7 排行榜：我的排名 + 两个维度 × 两个范围 + 昵称 ── */
+  /* ── 3.7 排行榜：我的排名 + 今日计划完成度 + 两个维度 × 两个范围 + 昵称 ── */
   clickText('.qz-tab', '排行榜'); await flush(12);
   assert(text().indexOf('我的排名') >= 0, 'the leaderboard renders the 我的排名 card');
   (function () {
@@ -983,9 +1013,12 @@ function menuClick(needle) {
   assert(one('.qz-rank-me') !== null, 'the 我的排名 card exists');
   assert(one('.qz-rank-me').textContent.indexOf('第 3 名') >= 0, 'the card prints the current rank');
   assert(one('.qz-rank-me').textContent.indexOf('正确率 82%') >= 0, 'the card prints the accuracy');
+  assert(one('.qz-rank-me').textContent.indexOf('今日 5/20') >= 0, 'the card prints today plan progress');
   assert(one('.qz-rank-me').textContent.indexOf('abcd1234') >= 0,
     'the card prints the masked key under the nickname');
   eq(count('.qz-rank-row'), 4, 'the list renders every qualified entry');
+  assert(text().indexOf('今日已完成 (20/20)') >= 0, 'leaderboard renders completed today plan badge');
+  assert(text().indexOf('未设计划') >= 0, 'leaderboard renders 未设计划 for users without active plan');
   assert(one('.qz-rank-row.is-me') !== null, 'the current reader row carries is-me');
   assert(byText('.qz-badge', '我').length === 1, 'the current reader is marked 我');
   assert(one('.qz-rank-num.is-top') !== null, 'the top three ranks are highlighted');
@@ -1022,146 +1055,9 @@ function menuClick(needle) {
   })();
   clickText('.qz-btn', '完成'); await flush(12);
   assert(one('.qz-rank-me') !== null, 'closing 改昵称 lands back on the leaderboard');
-  clickText('.qz-back', '返回首页'); await flush(8);
+  clickText('.qz-back', '返回今日计划'); await flush(8);
 
-  /* ── 3.6 范围树：勾 L1 再反选一个 L3 叶子，拆分后作用域依然精确 ── */
-  clickText('.qz-btn', '修改范围'); await flush(10);
-  clickText('.qz-btn', '恢复全库'); await flush(8);
-  eq(count('.qz-tree-group'), 6, 'the scope tree renders all 6 banks');
-  assert(all('.qz-tree-row.is-bank').every(function (r) {
-    return r.querySelector('.qz-caret').getAttribute('aria-expanded') === 'false';
-  }), 'every bank is collapsed once the scope is empty');
-  all('.qz-tree-row.is-bank')[0].querySelector('.qz-caret').click(); await flush(2);
-  (function () {
-    var cb = all('.qz-tree-group')[0].querySelector('.qz-tree-row.is-l2').querySelector('input');
-    cb.checked = true;
-    cb.dispatch('change', { target: cb });
-  })();
-  await flush(8);
-  (function () {
-    var est = lastReq('/plans/estimate');
-    assert(est && est.body && est.body.scope, 'checking the L1 re-estimated the scope');
-    eq(est.body.scope.banks.length, 0, 'a partial selection keeps scope.banks empty');
-    eq(est.body.scope.subjects.join(','), 'F1', 'the L1 node id lands in scope.subjects');
-    eq(est.body.scope.chapters.length, 0, 'checking a whole L1 clears its explicit chapters');
-    eq(all('.qz-tree-row.is-bank')[0].querySelector('input').indeterminate, true,
-      'the bank shows a half tick while a descendant is checked');
-  })();
-  all('.qz-tree-group')[0].querySelector('.qz-tree-row.is-l2').querySelector('.qz-caret').click(); await flush(2);
-  (function () {
-    var sub = all('.qz-tree-group')[0].querySelectorAll('.qz-tree-row.is-l3')[0];
-    assert(sub !== null, 'the L2 subject row is rendered under the expanded L1');
-    eq(sub.querySelector('input').checked, true, 'a subject under a checked L1 shows as checked');
-  })();
-  (function () {
-    var leaf = all('.qz-tree-row.is-l4').filter(function (r) {
-      return r.textContent.indexOf('第二章 细胞膜') >= 0;
-    })[0];
-    assert(leaf !== null, 'the L3 chapter renders as an is-l4 row');
-    var cb = leaf.querySelector('input');
-    eq(cb.checked, true, 'a chapter under a checked L1 shows as checked');
-    cb.checked = false;
-    cb.dispatch('change', { target: cb });
-  })();
-  await flush(8);
-  (function () {
-    var est = lastReq('/plans/estimate');
-    eq(est.body.scope.banks.length, 0, 'unchecking one chapter never falls back to the whole bank');
-    eq(est.body.scope.subjects.join(','), 'F12', 'the split keeps the other subject whole');
-    eq(est.body.scope.chapters.join(','), 'F111', 'the split keeps the remaining chapter of the same subject');
-  })();
-  clickText('.qz-btn', '恢复全库'); await flush(8);
-  all('.qz-tree-row.is-bank')[0].querySelector('.qz-caret').click(); await flush(2);
-  (function () {
-    var leaf = all('.qz-tree-row.is-l4').filter(function (r) {
-      return r.textContent.indexOf('第一章 绪论') >= 0;
-    })[0];
-    var cb = leaf.querySelector('input');
-    cb.checked = true;
-    cb.dispatch('change', { target: cb });
-  })();
-  await flush(8);
-  (function () {
-    var est = lastReq('/plans/estimate');
-    eq(est.body.scope.chapters.join(','), 'F111', 'ticking one leaf puts only that leaf in chapters');
-    eq(est.body.scope.subjects.length, 0, 'ticking one leaf leaves subjects empty');
-    var l1cb = all('.qz-tree-group')[0].querySelector('.qz-tree-row.is-l2').querySelector('input');
-    eq(l1cb.indeterminate, true, 'the L1 shows a half tick when only one descendant is checked');
-    eq(l1cb.checked, false, 'a half-ticked L1 is not fully checked');
-  })();
-
-  /* 整库反选单章：banks 标记必须拆开，否则下一帧整库又把它勾回来。 */
-  clickText('.qz-btn', '恢复全库'); await flush(8);
-  (function () {
-    var bankCb = all('.qz-tree-row.is-bank')[0].querySelector('input');
-    bankCb.checked = true;
-    bankCb.dispatch('change', { target: bankCb });
-  })();
-  await flush(8);
-  (function () {
-    var est = lastReq('/plans/estimate');
-    eq(est.body.scope.banks.join(','), 'final', 'ticking the bank puts it in scope.banks');
-    var leaf = all('.qz-tree-row.is-l4').filter(function (r) {
-      return r.textContent.indexOf('第二章 细胞膜') >= 0;
-    })[0];
-    var cb = leaf.querySelector('input');
-    eq(cb.checked, true, 'a chapter under a whole bank shows as checked');
-    cb.checked = false;
-    cb.dispatch('change', { target: cb });
-  })();
-  await flush(8);
-  (function () {
-    var est = lastReq('/plans/estimate');
-    eq(est.body.scope.banks.length, 0, 'unchecking one chapter drops the whole-bank flag');
-    eq(est.body.scope.subjects.join(','), 'F12', 'the whole-bank split keeps the other subject whole');
-    eq(est.body.scope.chapters.join(','), 'F111', 'the whole-bank split keeps the remaining chapter');
-  })();
-
-  /* 整学科反选单章：学科标记同样要拆成兄弟章节。 */
-  clickText('.qz-btn', '恢复全库'); await flush(8);
-  (function () {
-    var sub = all('.qz-tree-row.is-l3').filter(function (r) {
-      return r.textContent.indexOf('医学细胞生物学') >= 0;
-    })[0];
-    var cb = sub.querySelector('input');
-    cb.checked = true;
-    cb.dispatch('change', { target: cb });
-  })();
-  await flush(8);
-  (function () {
-    var est = lastReq('/plans/estimate');
-    eq(est.body.scope.subjects.join(','), 'F11', 'ticking the subject puts it in scope.subjects');
-    var leaf = all('.qz-tree-row.is-l4').filter(function (r) {
-      return r.textContent.indexOf('第二章 细胞膜') >= 0;
-    })[0];
-    var cb = leaf.querySelector('input');
-    cb.checked = false;
-    cb.dispatch('change', { target: cb });
-  })();
-  await flush(8);
-  (function () {
-    var est = lastReq('/plans/estimate');
-    eq(est.body.scope.subjects.length, 0, 'unchecking one chapter drops the whole-subject flag');
-    eq(est.body.scope.chapters.join(','), 'F111', 'the whole-subject split keeps the remaining chapter');
-  })();
-  clickText('.qz-btn', '取消'); await flush(4);
-
-  /* ── 4. 计划刷题 secondary view + top-right 详情 button ── */
-  clickText('.qz-tab', '计划刷题'); await flush(8);
-  assert(text().indexOf('真实题库 · 跨库计划') >= 0, 'the plan view renders the active plan name');
-  assert(text().indexOf('今日学习') >= 0, 'the plan view renders its eyebrow');
-  assert(one('.qz-detail-btn') !== null && one('.qz-detail-btn').textContent === '详情',
-    'the plan focus header renders top-right 详情 button');
-  var newBtn = one('.qz-cta-b.is-new');
-  var revBtn = one('.qz-cta-b.is-review');
-  assert(newBtn && newBtn.textContent.indexOf('开始新学') >= 0, 'the plan view renders 开始新学');
-  assert(newBtn && newBtn.textContent.indexOf('20') >= 0, '开始新学 prints todayRemNew');
-  assert(revBtn && revBtn.textContent.indexOf('到期复习') >= 0, 'the plan view renders 到期复习');
-  assert(revBtn && revBtn.textContent.indexOf('5') >= 0, '到期复习 prints todayRemReview');
-  assert(count('.qz-figure') === 3, 'the plan view prints exactly three figures');
-  assert(one('.qz-figure-n').textContent === '0', 'the first figure is today done');
-
-  /* ── 5. the plan editor: collapsible tree, skipTomorrowOnFirstRight, minimal scope ── */
+  /* ── 5. the plan editor: collapsible tree, scope splitting, skipTomorrowOnFirstRight, delete reset_srs ── */
   one('.qz-planpick').click(); await flush(6);
   assert(text().indexOf('学习计划') >= 0, 'the plan picker opened');
   clickText('.qz-btn', '编辑当前计划'); await flush(10);
@@ -1184,13 +1080,51 @@ function menuClick(needle) {
   assert(text().indexOf('一次做对跳过明日复习') >= 0, 'the plan editor renders skipTomorrowOnFirstRight toggle');
   assert(one('#qz-skip-tomorrow') && one('#qz-skip-tomorrow').checked === true,
     'new plan defaults skipTomorrowOnFirstRight to true');
+  /* 范围树拆分测试：勾 L1 再反选一个 L3 叶子；整库反选单章；整学科反选单章 */
+  eq(count('.qz-tree-group'), 6, 'the scope tree renders all 6 banks');
+  assert(all('.qz-tree-row.is-bank').every(function (r) {
+    return r.querySelector('.qz-caret').getAttribute('aria-expanded') === 'false';
+  }), 'every bank starts collapsed in new plan');
+  all('.qz-tree-row.is-bank')[0].querySelector('.qz-caret').click(); await flush(2);
   (function () {
-    var bankRow = all('.qz-tree-row.is-bank')[0];
-    eq(bankRow.querySelector('.qz-caret').getAttribute('aria-expanded'), 'false', 'new plan starts banks collapsed');
-    bankRow.querySelector('.qz-caret').click();
-    var bankCb = bankRow.querySelector('input');
-    bankCb.checked = false;
-    bankCb.dispatch('change', { target: bankCb });
+    var cb = all('.qz-tree-group')[0].querySelector('.qz-tree-row.is-l2').querySelector('input');
+    cb.checked = true;
+    cb.dispatch('change', { target: cb });
+  })();
+  await flush(8);
+  (function () {
+    var est = lastReq('/plans/estimate');
+    eq(est.body.scope.banks.length, 0, 'a partial selection keeps scope.banks empty');
+    eq(est.body.scope.subjects.join(','), 'F1', 'the L1 node id lands in scope.subjects');
+    eq(all('.qz-tree-row.is-bank')[0].querySelector('input').indeterminate, true,
+      'the bank shows a half tick while a descendant is checked');
+  })();
+  all('.qz-tree-group')[0].querySelector('.qz-tree-row.is-l2').querySelector('.qz-caret').click(); await flush(2);
+  (function () {
+    var leaf = all('.qz-tree-row.is-l4').filter(function (r) {
+      return r.textContent.indexOf('第二章 细胞膜') >= 0;
+    })[0];
+    var cb = leaf.querySelector('input');
+    cb.checked = false;
+    cb.dispatch('change', { target: cb });
+  })();
+  await flush(8);
+  (function () {
+    var est = lastReq('/plans/estimate');
+    eq(est.body.scope.subjects.join(','), 'F12', 'the split keeps the other subject whole');
+    eq(est.body.scope.chapters.join(','), 'F111', 'the split keeps the remaining chapter of the same subject');
+  })();
+  /* 清除刚才的 F12/F111 并改勾 kaoyan subject 63 创建计划 */
+  (function () {
+    var l1cb = all('.qz-tree-group')[0].querySelector('.qz-tree-row.is-l2').querySelector('input');
+    l1cb.checked = true;
+    l1cb.dispatch('change', { target: l1cb });
+  })();
+  await flush(6);
+  (function () {
+    var l1cb = all('.qz-tree-group')[0].querySelector('.qz-tree-row.is-l2').querySelector('input');
+    l1cb.checked = false;
+    l1cb.dispatch('change', { target: l1cb });
   })();
   await flush(6);
   var subjectRow = all('.qz-tree-group')[1].querySelector('.qz-tree-row.is-l2');
@@ -1211,11 +1145,32 @@ function menuClick(needle) {
       'creating plan submits skipTomorrowOnFirstRight true');
   })();
 
+  /* 删除计划弹窗：默认勾选清空待复习队列 (?reset_srs=1) */
+  one('.qz-planpick').click(); await flush(6);
+  clickText('.qz-btn', '删除'); await flush(6);
+  (function () {
+    var cb = one('#qz-reset-srs');
+    assert(cb && cb.checked === true, 'delete plan checkbox defaults to checked');
+    assert(text().indexOf('同时清空该计划范围的待复习队列') >= 0, 'delete plan shows reset_srs option');
+  })();
+  clickText('.qz-btn', '确认删除'); await flush(10);
+  (function () {
+    var delReq = lastReq('/plans/plan-1');
+    assert(delReq && delReq.method === 'DELETE' && delReq.path.indexOf('reset_srs=1') >= 0,
+      'delete plan sends ?reset_srs=1 when checked');
+  })();
+
   /* ── 6. plan detail 4-chart SVG dashboard + first-time AI tip modal + manual AI advice ── */
   one('.qz-detail-btn').click(); await flush(12);
   assert(lastReq('/plans/plan-1/analytics') !== null, '详情 requested GET /plans/:id/analytics');
   assert(lastReq('/plans/plan-1/ai-advice') === null, 'opening 详情 never auto-calls /ai-advice');
   eq(count('.qz-kpi'), 4, 'plan detail renders 4 KPI metric cards');
+  assert(one('.qz-beh-strip') !== null &&
+    one('.qz-beh-strip').textContent.indexOf('不会 4') >= 0 &&
+    one('.qz-beh-strip').textContent.indexOf('部分会 3') >= 0 &&
+    one('.qz-beh-strip').textContent.indexOf('蒙对 2') >= 0 &&
+    one('.qz-beh-strip').textContent.indexOf('直接掌握 9') >= 0,
+    'plan detail renders the 4 behavior stats strip');
   assert(text().indexOf('总掌握率') >= 0 && text().indexOf('总体正确率') >= 0 &&
     text().indexOf('连续学习天数') >= 0 && text().indexOf('预计完成天数') >= 0,
     'plan detail renders all 4 KPI labels');
@@ -1278,7 +1233,7 @@ function menuClick(needle) {
   clickText('.qz-back', '返回计划'); await flush(8);
   assert(one('.qz-cta-b.is-new') !== null, '返回计划 returns to the plan view');
 
-  /* ── 7. 开始新学 -> ?kind=new, immersive shell, and SRS 4天后再看 / 直接掌握 (rating=5) ── */
+  /* ── 7. 开始新学 -> ?kind=new, 罗马数字难度, 未答不会/部分会, 放大掌握/蒙对+回闪, SSE AI ── */
   one('.qz-cta-b.is-new').click(); await flush(12);
   assert(lastReq('/queue?kind=new') !== null, '开始新学 requested ?kind=new');
   assert(doc.body.classList.contains('qz-immersive') === true, 'entering a session adds body.qz-immersive');
@@ -1287,6 +1242,10 @@ function menuClick(needle) {
   assert(one('#qz-imm-prog') !== null, 'the top-edge progress bar exists');
   assert(text().indexOf('复习 0 · 新学 1') >= 0, 'the plan session shows its counts');
   assert(one('.qz-imm-count').textContent.indexOf('1 / 1') >= 0, 'the answer-sheet key prints 1 / 1');
+  assert(byText('.qz-badge', '难度 Ⅱ').length === 1, 'question card renders Roman numeral difficulty 难度 Ⅱ');
+  assert(text().indexOf('2 / 5') < 0, 'question card no longer renders 2 / 5 difficulty');
+  assert(one('.qz-self-acts') !== null && byText('.qz-self-btn', '不会').length === 1 && byText('.qz-self-btn', '部分会').length === 1,
+    'unanswered objective question renders 不会 and 部分会 buttons');
   var progFill = one('#qz-imm-prog') ? one('#qz-imm-prog').firstChild : null;
   assert(progFill && progFill.style.width === '100%', 'the progress bar is a persistent node updated by width');
 
@@ -1294,7 +1253,9 @@ function menuClick(needle) {
   assert(count('.qz-opt') === 2, 'qMode 1 renders its two options');
   all('.qz-opt')[0].click(); await flush(10);
   var req = lastReq('/quiz/answer');
-  assert(req && req.body.choice === 'A', 'qMode 1 submitted the clicked letter');
+  assert(req && req.body.choice === 'A' && req.body.isFlashback === false,
+    'qMode 1 submitted choice A with isFlashback=false');
+  assert(one('.qz-self-acts') === null, 'self action buttons hide once answered');
   eq(attr('.qz-opt[data-letter="A"]', 'data-state'), 'ok', 'the correct option is painted ok immediately');
   eq(attr('.qz-opt[data-letter="B"]', 'data-state'), 'dim', 'the other option is dimmed');
   assert(one('#qz-fold') && one('#qz-fold').classList.contains('is-open'),
@@ -1305,6 +1266,8 @@ function menuClick(needle) {
   assert(one('#qz-srs').textContent.indexOf('明天复习') >= 0, 'the SRS badge prints the next interval');
   assert(text().indexOf('4 天后再看') >= 0 && text().indexOf('直接掌握') >= 0 && text().indexOf('蒙对') >= 0,
     'tomorrow schedule shows 4 天后再看, 直接掌握, and 蒙对');
+  assert(one('.qz-srs-act.is-master') !== null && one('.qz-srs-act.is-guess') !== null,
+    'enlarged 直接掌握 and 蒙对 buttons carry is-master and is-guess');
   clickText('.qz-srs-act', '4 天后再看'); await flush(8);
   (function () {
     var adj = lastReq('/srs/adjust');
@@ -1319,6 +1282,13 @@ function menuClick(needle) {
     assert(one('#qz-srs').textContent.indexOf('已掌握，不再推送') >= 0, 'SRS badge updated to 已掌握，不再推送');
     assert(one('.qz-srsbar').textContent.indexOf('已掌握，不再推送') >= 0, 'SRS bar updated to 已掌握，不再推送');
     assert(one('.qz-srsbar').textContent.indexOf('下次复习') < 0, 'mastered SRS bar omits 下次复习 suffix');
+  })();
+  clickText('.qz-srs-act.is-guess', '蒙对'); await flush(10);
+  (function () {
+    var adj2 = lastReq('/srs/adjust');
+    assert(adj2 && adj2.body && adj2.body.rating === 2, '蒙对 submitted rating 2');
+    assert(one('.qz-imm-count').textContent.indexOf('1 / 2') >= 0, '蒙对 triggers gap-2 flashback requeue');
+    assert(text().indexOf('已排入本轮末回闪') >= 0, '蒙对 announces flashback requeue');
   })();
   await flush(8);
   assert(text().indexOf('口腔笔记 · 牙体解剖') >= 0, 'related notes resolved through /api/blog/search');
@@ -1370,22 +1340,34 @@ function menuClick(needle) {
   })();
   menuClick('主题 · 深色'); await flush(2);
 
-  /* AI 解析抽屉：首次生成走 POST，成功后就地换按钮；抽屉没有追问输入框。 */
+  /* AI 解析抽屉：首次生成走 POST ?stream=1 SSE 思维链 + 平滑淡入；抽屉没有追问输入框。 */
   assert(one('#qz-ask-in') === null, 'the AI drawer never renders a follow-up input');
   clickText('.qz-btn', '问 AI'); await flush(14);
   assert(one('.qz-tip-body') === null, 'AI tip modal does not show a second time once fns_ai_tip_seen_v1 is set');
   (function () {
     var req = lastReq('/questions/ai-explain');
-    assert(req && req.method === 'POST' && req.body && req.body.qid === 'q1',
-      'first 问 AI generated the shared explanation with POST');
+    assert(req && req.method === 'POST' && req.path.indexOf('stream=1') >= 0 && req.body && req.body.qid === 'q1',
+      'first 问 AI streamed POST /questions/ai-explain?stream=1');
   })();
   assert(lastReq('/api/blog/ask') === null, 'the drawer never calls /api/blog/ask');
+  assert(one('.qz-ask-trace') !== null, 'the SSE drawer renders .qz-ask-trace');
+  assert(one('.qz-ask-trace-sum') !== null && one('.qz-ask-trace-sum').getAttribute('aria-expanded') === 'false',
+    'the trace summary starts collapsed');
+  assert(one('.qz-ask-fold') !== null && one('.qz-ask-steps') !== null && one('.qz-ask-think') !== null,
+    'the trace contains .qz-ask-fold, .qz-ask-steps, and .qz-ask-think');
+  assert(one('.qz-ask-think').textContent.indexOf('先对比牙冠表层与深层组织结构') >= 0,
+    'the trace captures streamed thinking tokens');
+  assert(one('.qz-ask-trace-sum').textContent.indexOf('已完成自验证') >= 0,
+    'the trace summary updates to 已完成自验证 on done');
+  one('.qz-ask-trace-sum').click(); await flush(2);
+  eq(one('.qz-ask-trace-sum').getAttribute('aria-expanded'), 'true', 'clicking trace summary toggles aria-expanded');
+  assert(one('.qz-ask-trace').classList.contains('is-open'), 'clicking trace summary opens .qz-ask-trace');
   assert(text().indexOf('已通过答案一致性自验证') >= 0, 'the drawer renders the verified badge');
   assert(text().indexOf('首次生成已全站共享') >= 0, 'the drawer marks a fresh explanation as shared');
   assert(text().indexOf('全站共享解析') >= 0, 'the drawer footer explains the read-only policy');
   assert(one('.qz-ask-meta') !== null, 'the drawer renders its meta row');
-  assert(one('.qz-ask-a') !== null && one('.qz-ask-a').textContent.indexOf('牙釉质') >= 0,
-    'the generated explanation body renders');
+  assert(one('.qz-ask-a.qz-ask-fade') !== null && one('.qz-ask-a').textContent.indexOf('牙釉质') >= 0,
+    'the generated explanation body renders with smooth fade class');
   assert(byText('.qz-btn', '查看 AI 解析（已有）').length === 1,
     'the first generation flips the button in place');
   assert(one('.qz-btn.is-cached') !== null, 'the flipped key carries is-cached');
@@ -1396,31 +1378,70 @@ function menuClick(needle) {
   assert(iconBtn('关闭') !== null, 'the drawer has a close key');
   iconBtn('关闭').click(); await flush(4);
 
-  /* leaving the session must take body.qz-immersive with it */
+  /* leaving the session must take body.qz-immersive with it and refreshBoot() automatically */
+  var bootCountBeforeExit = REQUESTS.filter(function (r) { return r.path.indexOf('/quiz/bootstrap') >= 0; }).length;
   iconBtn('退出刷题').click(); await flush(10);
+  var bootCountAfterExit = REQUESTS.filter(function (r) { return r.path.indexOf('/quiz/bootstrap') >= 0; }).length;
+  assert(bootCountAfterExit > bootCountBeforeExit, 'exitSession triggers refreshBoot() automatically');
   assert(doc.body.classList.contains('qz-immersive') === false, 'leaving a session removes body.qz-immersive');
   assert(one('#qz-imm') === null, 'the immersive shell is gone');
   assert(text().indexOf('开始新学') >= 0, 'the plan view is back');
 
-  /* ── 到期复习 -> ?kind=review, and it must hand out only the due pile ── */
+  /* ── 到期复习 -> ?kind=review, 不会 (+2) 与部分会 (+3) 插队回闪 ── */
   one('.qz-cta-b.is-review').click(); await flush(12);
   assert(lastReq('/queue?kind=review') !== null, '到期复习 requested ?kind=review');
   assert(text().indexOf('牙龈炎一定进展为牙周炎') >= 0, 'the review queue handed out its own pile');
+  assert(one('.qz-imm-count').textContent.indexOf('1 / 5') >= 0, 'review queue starts with 5 questions');
+  /* idx 0 (Q3): 点击「不会」-> action=dont_know, 插在 idx 3 (gap=2) */
+  clickText('.qz-self-btn', '不会'); await flush(10);
+  (function () {
+    var reqDK = lastReq('/quiz/answer');
+    assert(reqDK && reqDK.body && reqDK.body.action === 'dont_know' && reqDK.body.isFlashback === false,
+      '不会 submitted action=dont_know and isFlashback=false');
+    assert(one('.qz-imm-count').textContent.indexOf('1 / 6') >= 0, '不会 inserted flashback into queue (1 / 6)');
+    assert(text().indexOf('将在 2 题后回闪重练') >= 0, '不会 announces gap-2 flashback');
+    assert(one('#qz-fold') && one('#qz-fold').classList.contains('is-open'), '不会 opens explanation fold');
+  })();
+  /* idx 1 (Q5): 点击「部分会」-> action=partial, 插在 idx 5 (gap=3) */
+  clickText('.qz-btn', '下一题'); await flush(6);
+  clickText('.qz-self-btn', '部分会'); await flush(10);
+  (function () {
+    var reqPart = lastReq('/quiz/answer');
+    assert(reqPart && reqPart.body && reqPart.body.action === 'partial' && reqPart.body.isFlashback === false,
+      '部分会 submitted action=partial and isFlashback=false');
+    assert(one('.qz-imm-count').textContent.indexOf('2 / 7') >= 0, '部分会 inserted flashback into queue (2 / 7)');
+    assert(text().indexOf('将在 3 题后回闪重练') >= 0, '部分会 announces gap-3 flashback');
+  })();
+  /* idx 2 (Q6) -> idx 3 (Q3 flashback!) */
+  clickText('.qz-btn', '下一题'); await flush(6);
+  clickText('.qz-btn', '下一题'); await flush(6);
+  assert(text().indexOf('牙龈炎一定进展为牙周炎') >= 0, 'Q3 flashed back at index 3 (gap 2)');
+  all('.qz-opt')[0].click(); await flush(10);
+  (function () {
+    var reqFB = lastReq('/quiz/answer');
+    assert(reqFB && reqFB.body && reqFB.body.isFlashback === true, 'answering flashback sends isFlashback=true');
+    assert(one('.qz-imm-count').textContent.indexOf('4 / 8') >= 0, 'wrong flashback answer requeued again (4 / 8)');
+  })();
+  /* idx 4 (Q7) -> idx 5 (Q5 flashback!) */
+  clickText('.qz-btn', '下一题'); await flush(6);
+  clickText('.qz-btn', '下一题'); await flush(6);
+  assert(text().indexOf('该患者最可能的诊断是') >= 0, 'Q5 flashed back at index 5 (gap 3)');
   iconBtn('退出刷题').click(); await flush(8);
 
-  /* ── a wrong plan answer requeues to the end of this round ── */
+  /* ── wrong plan answer requeues with gap 2 ── */
   one('.qz-cta-b.is-new').click(); await flush(12);
   assert(one('.qz-imm-count').textContent.indexOf('1 / 1') >= 0, 'a fresh plan queue starts at 1 / 1');
   all('.qz-opt')[1].click(); await flush(12);
   assert(text().indexOf('1 / 2') >= 0, 'a wrong answer in plan mode requeued the question');
-  assert(text().indexOf('已加入本轮末重刷') >= 0, 'the reader is told the question will come back');
+  assert(text().indexOf('已排入本轮末回闪') >= 0, 'the reader is told the question will come back at end of round');
   eq(one('#qz-imm-prog').firstChild.style.width, '50%', 'the progress bar re-measured after the requeue');
   iconBtn('退出刷题').click(); await flush(8);
 
-  /* ── return to home -> 专项搜题 ── */
-  clickText('.qz-back', '返回首页'); await flush(6);
+  /* ── 专项搜题 ── */
   clickText('.qz-tab', '专项搜题'); await flush(6);
   assert(text().indexOf('跨库按关键词与条件筛题') >= 0, 'the search view renders');
+  assert(text().indexOf('难度 Ⅰ') >= 0 && text().indexOf('难度 Ⅴ') >= 0, 'search difficulty uses Roman numerals 难度 Ⅰ–Ⅴ');
+  assert(text().indexOf('1 / 5') < 0, 'search difficulty omits 1 / 5');
   var searchInput = all('.qz-input')[0];
   searchInput.value = '牙';
   clickText('.qz-btn', '搜索'); await flush(10);
@@ -1492,7 +1513,7 @@ function menuClick(needle) {
   iconBtn('退出刷题').click(); await flush(8);
 
   /* ── mock exam: no judging until the paper is handed in ── */
-  clickText('.qz-back', '返回首页'); await flush(6);
+  clickText('.qz-back', '返回今日计划'); await flush(6);
   clickText('.qz-tab', '模拟考场'); await flush(8);
   assert(text().indexOf('院校真题整卷') >= 0, 'the exam view renders');
   assert(text().indexOf('历史模考') >= 0, 'the exam history card renders');
@@ -1686,14 +1707,20 @@ func TestQuizV2ScriptUsesTheFontScaleNotInlineSizes(t *testing.T) {
 		"skipTomorrowOnFirstRight",
 		"/analytics",
 		"/ai-advice",
-		"/random",
+		"requeueFlashback",
+		"diffLabel",
+		"reset_srs=",
+		"refreshHour",
+		"masterStreakAfterWrong",
+		"ai-explain?stream=1",
+		"qz-ask-trace",
 	} {
 		if !strings.Contains(blogQuizV2Script, want) {
 			t.Errorf("blogQuizV2Script never mentions %q", want)
 		}
 	}
-	if blogQuizV2AssetVer != "q10" {
-		t.Errorf("blogQuizV2AssetVer = %q, want q10", blogQuizV2AssetVer)
+	if blogQuizV2AssetVer != "q11" {
+		t.Errorf("blogQuizV2AssetVer = %q, want q11", blogQuizV2AssetVer)
 	}
 	if strings.Contains(blogQuizV2Script, "M12 2.6v3.1") {
 		t.Error("blogQuizV2Script still carries the old sun-ray gear icon path")

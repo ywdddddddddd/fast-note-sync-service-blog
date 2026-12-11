@@ -449,12 +449,33 @@ const blogStudyGateShellCSS = `
 .is-gate .fns-gate{min-height:0;flex:1;padding:2.2rem 1.15rem 3.2rem}
 .gate-label{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;
   clip-path:inset(50%);white-space:nowrap;border:0}
+.gate-input-row{display:flex;align-items:stretch;gap:.5rem;width:100%}
+.gate-input-row .gate-input{flex:1 1 auto;min-width:0;width:auto;min-height:44px}
+.gate-paste{
+  flex:0 0 auto;appearance:none;white-space:nowrap;min-height:44px;padding:0 .85rem;
+  border-radius:.625rem;border:1px solid var(--border);background:var(--background);
+  color:var(--foreground);font:inherit;font-size:.875rem;font-weight:500;cursor:pointer;
+  transition:border-color .16s ease,background .16s ease,color .16s ease;
+}
+.gate-paste:hover{
+  border-color:color-mix(in srgb,var(--primary) 45%,var(--border));
+  background:color-mix(in srgb,var(--primary) 8%,var(--background));
+  color:var(--primary);
+}
+.gate-paste:focus-visible{
+  outline:2px solid color-mix(in srgb,var(--primary) 55%,transparent);
+  outline-offset:2px;
+}
 .gate-mig{margin:1rem 0 0;padding-top:.9rem;border-top:1px dashed var(--border);text-align:left}
 .gate-mig summary{cursor:pointer;font-size:.8125rem;font-weight:600}
 .gate-mig p{margin:.5rem 0 0;font-size:.75rem;line-height:1.8;color:var(--muted-foreground)}
 @media (max-width:860px){
   .is-gate .fns-gate{padding:1.4rem 1rem 2.4rem}
   .is-gate .gate-input{font-size:1rem}
+  .is-gate .gate-paste{min-height:44px;padding:0 .8rem;font-size:.875rem}
+}
+@media (prefers-reduced-motion:reduce){
+  .gate-paste{transition:none}
 }
 `
 
@@ -492,9 +513,13 @@ const blogStudyGatePage = `{{template "bloghead" .}}
     <p class="gate-sub">{{.Lead}}</p>
     <form class="gate-form" id="sg-form" method="post" action="/api/blog/quiz/auth" data-next="{{.Next}}">
       <label class="gate-label" for="sg-pass">学习口令</label>
-      <input class="gate-input" id="sg-pass" name="passphrase" type="password" required autofocus
-             autocomplete="current-password" spellcheck="false" enterkeyhint="go"
-             placeholder="输入学习口令" aria-describedby="sg-hint">
+      <div class="gate-input-row">
+        <input class="gate-input" id="sg-pass" name="passphrase" type="text" required autofocus
+               autocomplete="off" autocapitalize="none" autocorrect="off" inputmode="text"
+               spellcheck="false" enterkeyhint="go"
+               placeholder="输入或粘贴学习口令" aria-describedby="sg-hint">
+        <button class="gate-paste" id="sg-paste" type="button">粘贴口令</button>
+      </div>
       <button class="gate-btn" type="submit">解锁{{.Label}}</button>
       <p class="gate-err" id="sg-error" role="alert"></p>
     </form>
@@ -516,8 +541,13 @@ const blogStudyGatePage = `{{template "bloghead" .}}
   var form = document.getElementById('sg-form');
   if (!form) { return; }
   var input = document.getElementById('sg-pass');
+  var pasteBtn = document.getElementById('sg-paste');
   var err = document.getElementById('sg-error');
   var btn = form.querySelector('.gate-btn');
+
+  function cleanPass(s) {
+    return String(s || '').replace(/[\r\n\t]+/g, '').trim();
+  }
 
   function fail(msg) {
     if (err) { err.textContent = msg; }
@@ -525,9 +555,40 @@ const blogStudyGatePage = `{{template "bloghead" .}}
     if (input) { input.focus(); input.select(); }
   }
 
+  function pasteFallback() {
+    if (err) { err.textContent = '请长按上方输入框选择粘贴'; }
+    if (input) { input.focus(); }
+  }
+
+  if (input) {
+    input.addEventListener('paste', function () {
+      setTimeout(function () {
+        input.value = cleanPass(input.value);
+      }, 0);
+    });
+  }
+
+  if (pasteBtn) {
+    pasteBtn.addEventListener('click', function () {
+      if (!navigator.clipboard || typeof navigator.clipboard.readText !== 'function') {
+        pasteFallback();
+        return;
+      }
+      navigator.clipboard.readText().then(function (txt) {
+        if (input) {
+          input.value = cleanPass(txt);
+          input.focus();
+        }
+        if (err) { err.textContent = ''; }
+      }).catch(function () {
+        pasteFallback();
+      });
+    });
+  }
+
   form.addEventListener('submit', function (ev) {
     ev.preventDefault();
-    var pass = input ? input.value : '';
+    var pass = cleanPass(input ? input.value : '');
     if (!pass) { fail('请输入学习口令'); return; }
     if (err) { err.textContent = ''; }
     if (btn) { btn.disabled = true; }

@@ -1416,3 +1416,154 @@ func TestBlogQuizV2AIExplainAndLeaderboardOverHTTP(t *testing.T) {
 		t.Fatalf("ranked Me = %+v", ranked.Me)
 	}
 }
+
+// TestBlogQuizV2StreamExplainResetSRSAndLeaderboardFields exercises the new HTTP contracts:
+// - DELETE /api/blog/quiz/plans/:id?reset_srs=1 clears SRS cards in scope while keeping user state
+// - POST /api/blog/quiz/answer supports action & isFlashback
+// - GET /api/blog/quiz/leaderboard includes totalAttempts and todayPlan* fields
+// - POST /api/blog/quiz/questions/ai-explain?stream=1 streams SSE events and caches for subsequent hits
+func TestBlogQuizV2StreamExplainResetSRSAndLeaderboardFields(t *testing.T) {
+	quizGateLimiter.reset()
+	quizAIAdviceLimiter.reset()
+	quizQuestionAILimiter.reset()
+	t.Cleanup(func() {
+		quizGateLimiter.reset()
+		quizAIAdviceLimiter.reset()
+		quizQuestionAILimiter.reset()
+	})
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+
+	gin.SetMode(gin.TestMode)
+	share := new(mocks.MockShareService)
+	share.On("GetBlogNav", mock.Anything, mock.Anything).Return(nil, nil)
+
+	svcs := &app.Services{ShareService: share}
+	container := app.NewTestApp(svcs)
+	enabled := true
+	container.Config().Blog.Enabled = &enabled
+	container.Config().Blog.QuizPassphrases = []string{quizTestPassphrase}
+	container.Config().Blog.QuizBankPath = bankPath
+	container.Config().Blog.QuizUserDBPath = filepath.Join(t.TempDir(), "quiz-user.sqlite3")
+
+	var upstreamCalls int32
+	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		n := atomic.AddInt32(&upstreamCalls, 1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"分析中\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"初稿\"}}]}\n\n")
+		} else {
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"自验证中\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"<audit>A</audit><final>流式自验证讲解正文</final>\"}}]}\n\n")
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer mockAI.Close()
+
+	aiOn := true
+	container.Config().AI = config.AISettings{
+		Enabled: &aiOn,
+		Routes: []config.AIRouteSetting{
+			{Name: "stream-mock", BaseURL: mockAI.URL, APIKey: "sk-test", Model: "deepseek-chat"},
+		},
+	}
+
+	svc := service.NewQuizV2Service(&container.Config().Blog, "quiz-test-secret", zap.NewNop())
+	t.Cleanup(func() { _ = svc.Close() })
+	svcs.QuizV2Service = svc
+
+	r := gin.New()
+	registerBlogQuizV2APIRoutes(r, container)
+
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth",
+		`{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d", authRec.Code)
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	// 1. Create active plan, answer with action=dont_know, flashback, and check leaderboard fields.
+	planRec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans",
+		`{"name":"全库","scope":{"banks":["oral"]},"dailyNew":2,"dailyReview":2,"setActive":true}`, cookie)
+	if planRec.Code != http.StatusOK {
+		t.Fatalf("create plan = %d: %s", planRec.Code, planRec.Body.String())
+	}
+	var plan dto.QuizPlanDTO
+	_ = json.Unmarshal(planRec.Body.Bytes(), &plan)
+
+	dkRec := quizDo(r, http.MethodPost, "/api/blog/quiz/answer",
+		`{"qid":"bq1","choice":"A","action":"dont_know","planId":"`+plan.PlanID+`"}`, cookie)
+	if dkRec.Code != http.StatusOK {
+		t.Fatalf("dont_know answer = %d: %s", dkRec.Code, dkRec.Body.String())
+	}
+	var dkResp dto.QuizAnswerResp
+	_ = json.Unmarshal(dkRec.Body.Bytes(), &dkResp)
+	if dkResp.Correct || dkResp.UserState.DontKnowCount != 1 {
+		t.Fatalf("dont_know resp = %+v", dkResp)
+	}
+
+	fbRec := quizDo(r, http.MethodPost, "/api/blog/quiz/answer",
+		`{"qid":"bq1","choice":"A","isFlashback":true,"planId":"`+plan.PlanID+`"}`, cookie)
+	if fbRec.Code != http.StatusOK {
+		t.Fatalf("flashback answer = %d: %s", fbRec.Code, fbRec.Body.String())
+	}
+	var fbResp dto.QuizAnswerResp
+	_ = json.Unmarshal(fbRec.Body.Bytes(), &fbResp)
+	if !fbResp.Correct || fbResp.UserState.AttemptCount != 1 || fbResp.UserState.StreakCorrect != 0 {
+		t.Fatalf("flashback resp = %+v", fbResp)
+	}
+
+	lbRec := quizDo(r, http.MethodGet, "/api/blog/quiz/leaderboard?range=all&sort=done", "", cookie)
+	if lbRec.Code != http.StatusOK {
+		t.Fatalf("leaderboard = %d: %s", lbRec.Code, lbRec.Body.String())
+	}
+	var lb dto.QuizLeaderboardResp
+	_ = json.Unmarshal(lbRec.Body.Bytes(), &lb)
+	if lb.Me == nil || !lb.Me.HasActivePlan || lb.Me.TotalAttempts != 1 || lb.Me.TodayPlanDone != 1 || lb.Me.TodayPlanTarget != 2 {
+		t.Fatalf("leaderboard Me = %+v", lb.Me)
+	}
+
+	// 2. DeletePlan with reset_srs=1 clears SRS card while keeping user state.
+	delRec := quizDo(r, http.MethodDelete, "/api/blog/quiz/plans/"+plan.PlanID+"?reset_srs=1", "", cookie)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("delete reset_srs=1 = %d: %s", delRec.Code, delRec.Body.String())
+	}
+
+	// 3. SSE streaming AI explain (?stream=1) + cached SSE hit.
+	sseRec := quizDo(r, http.MethodPost, "/api/blog/quiz/questions/ai-explain?stream=1", `{"qid":"bq1"}`, cookie)
+	if sseRec.Code != http.StatusOK {
+		t.Fatalf("sse ai-explain = %d: %s", sseRec.Code, sseRec.Body.String())
+	}
+	if ct := sseRec.Header().Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("sse Content-Type = %q", ct)
+	}
+	if cc := sseRec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("sse Cache-Control = %q", cc)
+	}
+	if xab := sseRec.Header().Get("X-Accel-Buffering"); xab != "no" {
+		t.Fatalf("sse X-Accel-Buffering = %q", xab)
+	}
+	sseBody := sseRec.Body.String()
+	for _, want := range []string{`"type":"stage"`, `"type":"thinking"`, `"type":"delta"`, `"type":"done"`, "流式自验证讲解正文"} {
+		if !strings.Contains(sseBody, want) {
+			t.Fatalf("sse body missing %s:\n%s", want, sseBody)
+		}
+	}
+	if strings.Contains(sseBody, "<audit>") || strings.Contains(sseBody, "</final>") {
+		t.Fatalf("sse body leaked XML tag:\n%s", sseBody)
+	}
+
+	// Subsequent SSE request hits cache immediately without calling upstream again.
+	hitRec := quizDo(r, http.MethodPost, "/api/blog/quiz/questions/ai-explain?stream=1", `{"qid":"bq1"}`, cookie)
+	if hitRec.Code != http.StatusOK {
+		t.Fatalf("sse cache hit = %d", hitRec.Code)
+	}
+	if atomic.LoadInt32(&upstreamCalls) != 2 {
+		t.Fatalf("cache hit should not call upstream again: calls=%d", upstreamCalls)
+	}
+	if !strings.Contains(hitRec.Body.String(), `"cached":true`) || !strings.Contains(hitRec.Body.String(), `"type":"done"`) {
+		t.Fatalf("sse cache hit body = %s", hitRec.Body.String())
+	}
+}

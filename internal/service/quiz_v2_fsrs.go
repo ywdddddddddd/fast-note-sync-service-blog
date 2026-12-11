@@ -265,6 +265,127 @@ func FSRSSchedule(prev FSRSCard, rating int, now int64) FSRSCard {
 	return next
 }
 
+// FSRSScheduleForStudyDay schedules a card onto the profile's study-day boundaries: Again and
+// Hard always land on nextRefresh (same-sitting flashback is handled by the UI instead of a
+// 10-minute FSRS requeue), and Good/Easy shorten intervals for low-accuracy questions (Low-First).
+//
+// FSRSScheduleForStudyDay 按账号的学习日边界调度卡片：Again 与 Hard 统一落到下一个学习日刷新点
+// nextRefresh（当轮回闪由前端单独处理，不再用 10 分钟重排进复习队列），Good/Easy 对历史正确率偏低的
+// 题目按 Low-First 规则缩短间隔。
+func FSRSScheduleForStudyDay(prev FSRSCard, rating int, now int64, nextRefresh int64, histAccuracy float64, attempts int) FSRSCard {
+	if rating < FSRSRatingAgain || rating > FSRSRatingMastered {
+		rating = FSRSRatingGood
+	}
+	if now <= 0 {
+		now = 1
+	}
+	if nextRefresh <= now {
+		nextRefresh = now + fsrsDaySeconds
+	}
+
+	next := prev
+	next.LastReviewAt = now
+
+	if rating == FSRSRatingMastered {
+		d0 := fsrsClamp(prev.Difficulty, 1.0, 10.0)
+		reps := prev.Reps + 1
+		if reps < 1 {
+			reps = 1
+		}
+		next.State = FSRSStateReview
+		next.Reps = reps
+		next.Difficulty = fsrsClamp(d0-1.5, 1.0, 10.0)
+		next.Stability = float64(fsrsMasteredDays)
+		next.DueAt = now + int64(fsrsMasteredDays)*fsrsDaySeconds
+		return next
+	}
+
+	firstLearn := prev.Stability <= 0 || prev.LastReviewAt <= 0
+	var retention float64
+	if !firstLearn {
+		elapsed := float64(now-prev.LastReviewAt) / float64(fsrsDaySeconds)
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		stability := math.Max(prev.Stability, fsrsMinStability)
+		retention = fsrsClamp(math.Exp(math.Log(0.9)*elapsed/stability), 0.0, 1.0)
+	}
+	d0 := fsrsClamp(prev.Difficulty, 1.0, 10.0)
+
+	if rating == FSRSRatingAgain {
+		next.Lapses = prev.Lapses + 1
+		next.Reps = prev.Reps
+		next.State = FSRSStateRelearning
+		if firstLearn {
+			next.Difficulty = fsrsInitialDifficulty(FSRSRatingAgain)
+			next.Stability = math.Max(0.2, prev.Stability*0.25)
+		} else {
+			next.Difficulty = fsrsClamp(d0+1.2, 1.0, 10.0)
+			next.Stability = math.Max(0.2, prev.Stability*0.25)
+		}
+		next.DueAt = nextRefresh
+		return next
+	}
+
+	if rating == FSRSRatingHard {
+		next.Reps = prev.Reps + 1
+		if firstLearn {
+			next.State = FSRSStateLearning
+			next.Stability = fsrsInitialStability(FSRSRatingHard)
+			next.Difficulty = fsrsInitialDifficulty(FSRSRatingHard)
+		} else {
+			next.State = FSRSStateReview
+			next.Difficulty = fsrsClamp(d0+0.4, 1.0, 10.0)
+			next.Stability = math.Max(1.0, prev.Stability*(1.15+(1-retention)*0.2))
+		}
+		next.DueAt = nextRefresh
+		return next
+	}
+
+	// FSRSRatingGood or FSRSRatingEasy
+	next.Reps = prev.Reps + 1
+	var days int
+	if firstLearn {
+		next.State = FSRSStateLearning
+		next.Stability = fsrsInitialStability(rating)
+		next.Difficulty = fsrsInitialDifficulty(rating)
+		days = fsrsInitialIntervalDays(rating)
+	} else {
+		next.State = FSRSStateReview
+		if rating == FSRSRatingEasy {
+			next.Difficulty = fsrsClamp(d0-0.8, 1.0, 10.0)
+			next.Stability = math.Max(4.0, prev.Stability*(2.6+(10-d0)*0.15))
+			days = int(math.Round(next.Stability))
+			if days < 2 {
+				days = 2
+			}
+		} else {
+			next.Difficulty = fsrsClamp(d0-0.15, 1.0, 10.0)
+			next.Stability = math.Max(1.0, prev.Stability*(1.85+(10-d0)*0.12)*(0.9+(1-retention)*0.4))
+			days = int(math.Round(next.Stability))
+			if days < fsrsMinIntervalDays {
+				days = fsrsMinIntervalDays
+			}
+		}
+		if days > fsrsMaxIntervalDays {
+			days = fsrsMaxIntervalDays
+		}
+	}
+
+	if attempts >= 2 {
+		if histAccuracy < 0.6 {
+			days = int(math.Round(float64(days) * 0.6))
+		} else if histAccuracy < 0.8 {
+			days = int(math.Round(float64(days) * 0.8))
+		}
+		if days < 1 {
+			days = 1
+		}
+	}
+	next.DueAt = nextRefresh + int64(days-1)*fsrsDaySeconds
+	return next
+}
+
 // FormatNextInterval renders the gap between now and dueAt as the sentence a reader sees.
 //
 // FormatNextInterval 把 now 与 dueAt 之间的间隔渲染成读者看到的那句话。
@@ -276,10 +397,10 @@ func FormatNextInterval(now, dueAt int64) string {
 	if delta <= 0 {
 		return "本轮回炉"
 	}
-	if delta < fsrsDaySeconds {
-		return "本轮回炉"
+	if delta <= 36*3600 {
+		return "明天复习"
 	}
-	days := int(math.Round(float64(delta) / float64(fsrsDaySeconds)))
+	days := int(math.Ceil(float64(delta) / float64(fsrsDaySeconds)))
 	if days >= fsrsMasteredLabelDays {
 		return "已掌握，不再推送"
 	}

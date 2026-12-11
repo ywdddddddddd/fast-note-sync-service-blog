@@ -2,6 +2,7 @@ package routers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -511,7 +512,9 @@ func (h quizAPI) deletePlan(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := svc.DeletePlan(c.Request.Context(), profileID, c.Param("id")); err != nil {
+	rawReset := strings.TrimSpace(c.Query("reset_srs"))
+	resetSRS := rawReset == "1" || strings.EqualFold(rawReset, "true")
+	if err := svc.DeletePlan(c.Request.Context(), profileID, c.Param("id"), resetSRS); err != nil {
 		h.internal(c, "plans/delete", err)
 		return
 	}
@@ -760,6 +763,8 @@ func buildQuizAIAdvicePrompt(a *dto.QuizPlanAnalyticsDTO) string {
 		a.Summary.StreakDays, a.Summary.AvgDaily, a.Summary.EstimatedFinishDays)
 	fmt.Fprintf(&b, "掌握度分布：未学 %d / 学习中 %d / 复习中 %d / 已掌握 %d。\n",
 		a.Mastery.Unlearned, a.Mastery.Learning, a.Mastery.Reviewing, a.Mastery.Mastered)
+	fmt.Fprintf(&b, "学习行为分布：不会 %d 次、部分会 %d 次、蒙对 %d 次、直接掌握 %d 次。\n",
+		a.Behavior.DontKnowCount, a.Behavior.PartialCount, a.Behavior.GuessedCount, a.Behavior.DirectMasterCount)
 
 	if len(a.Forecast7d) > 0 {
 		parts := make([]string, 0, len(a.Forecast7d))
@@ -829,7 +834,7 @@ func (h quizAPI) planAIAdvice(c *gin.Context) {
 		return
 	}
 
-	today := time.Now().Format("2006-01-02")
+	today := svc.StudyDayYmd(ctx, profileID)
 	if !in.Refresh {
 		if cached, model, found, cacheErr := svc.GetPlanAIAdviceCache(ctx, profileID, planID, today); cacheErr == nil && found {
 			quizJSON(c, http.StatusOK, dto.QuizPlanAIAdviceResp{
@@ -940,11 +945,47 @@ func (h quizAPI) generateQuestionAIExplain(c *gin.Context) {
 		return
 	}
 
+	rawStream := strings.TrimSpace(c.Query("stream"))
+	wantStream := rawStream == "1" || strings.EqualFold(rawStream, "true") ||
+		strings.Contains(strings.ToLower(c.GetHeader("Accept")), "text/event-stream")
+
+	writeSSE := func(writeMu *sync.Mutex) func(service.QuizAIExplainEvent) {
+		flusher, canFlush := c.Writer.(http.Flusher)
+		w := c.Writer
+		return func(ev service.QuizAIExplainEvent) {
+			payload, err := json.Marshal(ev)
+			if err != nil {
+				return
+			}
+			writeMu.Lock()
+			_, _ = w.Write([]byte("data: "))
+			_, _ = w.Write(payload)
+			_, _ = w.Write([]byte("\n\n"))
+			if canFlush {
+				flusher.Flush()
+			}
+			writeMu.Unlock()
+		}
+	}
+	startSSEHeaders := func() {
+		c.Header("Content-Type", "text/event-stream; charset=utf-8")
+		c.Header("Cache-Control", "no-store")
+		c.Header("X-Accel-Buffering", "no")
+		c.Status(http.StatusOK)
+	}
+
 	ctx := c.Request.Context()
 	if cached, found, err := svc.GetQuestionAIExplain(ctx, qid); err != nil {
 		h.internal(c, "questions/ai-explain", err)
 		return
 	} else if found {
+		if wantStream {
+			var writeMu sync.Mutex
+			startSSEHeaders()
+			emit := writeSSE(&writeMu)
+			emit(service.QuizAIExplainEvent{Type: "done", Resp: cached})
+			return
+		}
 		quizJSON(c, http.StatusOK, cached)
 		return
 	}
@@ -965,6 +1006,28 @@ func (h quizAPI) generateQuestionAIExplain(c *gin.Context) {
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 150*time.Second)
 	defer cancel()
+
+	if wantStream {
+		if _, err := svc.GetQuestionByID(ctx, qid); err != nil {
+			if errors.Is(err, service.ErrQuizQuestionNotFound) {
+				quizFail(c, http.StatusNotFound, "题目不存在")
+				return
+			}
+			h.internal(c, "questions/ai-explain", err)
+			return
+		}
+		var writeMu sync.Mutex
+		startSSEHeaders()
+		emit := writeSSE(&writeMu)
+		if _, err := svc.GetOrGenerateQuestionAIExplainStream(callCtx, routes, qid, profileID, selfVerify, emit); err != nil {
+			if lg := h.app.Logger(); lg != nil {
+				lg.Warn("quiz ai explain stream failed",
+					zap.String("qid", qid), zap.String("error", err.Error()))
+			}
+			emit(service.QuizAIExplainEvent{Type: "error", Message: "AI 讲解生成失败，请稍后重试"})
+		}
+		return
+	}
 
 	resp, err := svc.GetOrGenerateQuestionAIExplain(callCtx, routes, qid, profileID, selfVerify)
 	if err != nil {

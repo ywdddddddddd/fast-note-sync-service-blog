@@ -806,6 +806,25 @@ func TestQuizV2RealBankEndToEnd(t *testing.T) {
 	if len(after.Plans) != 1 || after.Plans[0].PlanID != plan.PlanID {
 		t.Errorf("bootstrap plans = %+v, want the one plan", after.Plans)
 	}
+
+	// ── 12. Behavior stats in analytics & DeletePlan(resetSRS=true) preserves user state ──
+	if _, err := svc.SubmitAnswer(ctx, profile, dto.QuizAnswerReq{
+		QID: single.QID, Action: "dont_know", PlanID: plan.PlanID,
+	}); err != nil {
+		t.Fatalf("dont_know answer on real bank: %v", err)
+	}
+	if _, err := svc.AdjustSRS(ctx, profile, dto.QuizSRSAdjustReq{
+		QID: single.QID, Rating: FSRSRatingHard,
+	}); err != nil {
+		t.Fatalf("adjust guessed on real bank: %v", err)
+	}
+	if err := svc.DeletePlan(ctx, profile, plan.PlanID, true); err != nil {
+		t.Fatalf("delete real bank plan with resetSRS=true: %v", err)
+	}
+	stAfterDel, err := svc.qv2LoadState(ctx, profile, single.QID)
+	if err != nil || stAfterDel == nil || stAfterDel.DontKnowCount != 1 || stAfterDel.GuessedCount != 1 {
+		t.Fatalf("user state & behavior counts must survive DeletePlan(resetSRS=true): %+v err=%v", stAfterDel, err)
+	}
 }
 
 // qv2RealPick pages through a filter until one question satisfies keep, or fails the test.

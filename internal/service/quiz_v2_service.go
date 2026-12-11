@@ -235,19 +235,30 @@ func (s *QuizV2Service) Close() error {
 // 以后新增表也不需要迁移步骤。
 var qv2UserSchema = []string{
 	`CREATE TABLE IF NOT EXISTS quiz_user_state (
-		profile_id     TEXT    NOT NULL,
-		qid            TEXT    NOT NULL,
-		status         INTEGER NOT NULL DEFAULT 0,
-		last_choice    TEXT    NOT NULL DEFAULT '',
-		last_correct   INTEGER NOT NULL DEFAULT 0,
-		attempt_count  INTEGER NOT NULL DEFAULT 0,
-		wrong_count    INTEGER NOT NULL DEFAULT 0,
-		streak_correct INTEGER NOT NULL DEFAULT 0,
-		is_wrong_book  INTEGER NOT NULL DEFAULT 0,
-		is_favorite    INTEGER NOT NULL DEFAULT 0,
-		note_text      TEXT    NOT NULL DEFAULT '',
-		updated_at     INTEGER NOT NULL DEFAULT 0,
+		profile_id          TEXT    NOT NULL,
+		qid                 TEXT    NOT NULL,
+		status              INTEGER NOT NULL DEFAULT 0,
+		last_choice         TEXT    NOT NULL DEFAULT '',
+		last_correct        INTEGER NOT NULL DEFAULT 0,
+		attempt_count       INTEGER NOT NULL DEFAULT 0,
+		wrong_count         INTEGER NOT NULL DEFAULT 0,
+		streak_correct      INTEGER NOT NULL DEFAULT 0,
+		dont_know_count     INTEGER NOT NULL DEFAULT 0,
+		partial_count       INTEGER NOT NULL DEFAULT 0,
+		guessed_count       INTEGER NOT NULL DEFAULT 0,
+		direct_master_count INTEGER NOT NULL DEFAULT 0,
+		is_wrong_book       INTEGER NOT NULL DEFAULT 0,
+		is_favorite         INTEGER NOT NULL DEFAULT 0,
+		note_text           TEXT    NOT NULL DEFAULT '',
+		updated_at          INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (profile_id, qid)
+	)`,
+	`CREATE TABLE IF NOT EXISTS quiz_profile_daily_stats (
+		profile_id    TEXT    NOT NULL,
+		day_ymd       TEXT    NOT NULL,
+		attempts      INTEGER NOT NULL DEFAULT 0,
+		correct_count INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (profile_id, day_ymd)
 	)`,
 	`CREATE TABLE IF NOT EXISTS quiz_srs_cards (
 		profile_id     TEXT    NOT NULL,
@@ -406,7 +417,67 @@ func (s *QuizV2Service) openUserDB() (*sql.DB, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("quiz v2: migrate user schema: %w", err)
 	}
+	if err := qv2EnsureUserSchema(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("quiz v2: ensure user schema: %w", err)
+	}
 	return db, nil
+}
+
+// qv2EnsureUserSchema idempotently adds missing behavior columns onto legacy quiz_user_state
+// tables and ensures quiz_profile_daily_stats exists, guaranteeing zero data loss on upgrade.
+//
+// qv2EnsureUserSchema 幂等补齐老版本 quiz_user_state 缺失的行为统计列并创建每日统计表，
+// 保证老数据库 100% 零数据丢失平滑升级。
+func qv2EnsureUserSchema(db *sql.DB) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(quiz_user_state)`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool, 16)
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		cols[strings.ToLower(name)] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	for _, col := range []string{
+		"dont_know_count",
+		"partial_count",
+		"guessed_count",
+		"direct_master_count",
+	} {
+		if !cols[col] {
+			if _, err := db.ExecContext(ctx,
+				`ALTER TABLE quiz_user_state ADD COLUMN `+col+` INTEGER NOT NULL DEFAULT 0`); err != nil {
+				return err
+			}
+		}
+	}
+
+	_, err = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS quiz_profile_daily_stats (
+		profile_id    TEXT    NOT NULL,
+		day_ymd       TEXT    NOT NULL,
+		attempts      INTEGER NOT NULL DEFAULT 0,
+		correct_count INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (profile_id, day_ymd)
+	)`)
+	return err
 }
 
 // qv2MigrateUserDB applies idempotent column additions to existing quiz-user.sqlite3 databases
@@ -1517,6 +1588,21 @@ func qv2Today(now int64) string {
 	return time.Unix(now, 0).Format(qv2DayLayout)
 }
 
+// qv2StudyDayBounds resolves the active study-day key (YYYY-MM-DD), its start unix timestamp,
+// and the next rollover unix timestamp for a profile's local refreshHour (clamped to 0..6).
+//
+// qv2StudyDayBounds 根据账号的刷新小时（夹取 0..6，如 2 代表 02:00）计算当前所属学习日、
+// 学习日起始时间戳与下一个刷新时间戳。
+func qv2StudyDayBounds(nowUnix int64, refreshHour int) (dayYmd string, dayStart int64, nextRefresh int64) {
+	refreshHour = qv2ClampInt(refreshHour, 0, 6)
+	t := time.Unix(nowUnix, 0)
+	shifted := t.Add(-time.Duration(refreshHour) * time.Hour)
+	dayYmd = shifted.Format(qv2DayLayout)
+	dayStart = time.Date(shifted.Year(), shifted.Month(), shifted.Day(), refreshHour, 0, 0, 0, t.Location()).Unix()
+	nextRefresh = dayStart + 86400
+	return dayYmd, dayStart, nextRefresh
+}
+
 // qv2ClampInt bounds v to [lo, hi].
 //
 // qv2ClampInt 把 v 夹到 [lo, hi]。
@@ -1784,6 +1870,7 @@ func qv2SearchCond(search string, useFTS bool) (string, []any) {
 type qv2UserStat struct {
 	Status     int
 	Attempts   int
+	WrongCount int
 	IsWrong    bool
 	IsFavorite bool
 	UpdatedAt  int64
@@ -1794,9 +1881,10 @@ type qv2UserStat struct {
 //
 // qv2UserSnapshot 是一次读全计数所需的一切：每题状态、当前到期的卡片、以及有卡片的所有题目集合。
 type qv2UserSnapshot struct {
-	states map[string]qv2UserStat
-	due    map[string]int64
-	cards  map[string]struct{}
+	states  map[string]qv2UserStat
+	due     map[string]int64
+	cards   map[string]struct{}
+	cardMap map[string]FSRSCard
 }
 
 func (s *QuizV2Service) qv2LoadSnapshot(ctx context.Context, profileID string) (*qv2UserSnapshot, error) {
@@ -1805,12 +1893,13 @@ func (s *QuizV2Service) qv2LoadSnapshot(ctx context.Context, profileID string) (
 		return nil, err
 	}
 	snap := &qv2UserSnapshot{
-		states: make(map[string]qv2UserStat),
-		due:    make(map[string]int64),
-		cards:  make(map[string]struct{}),
+		states:  make(map[string]qv2UserStat),
+		due:     make(map[string]int64),
+		cards:   make(map[string]struct{}),
+		cardMap: make(map[string]FSRSCard),
 	}
 	rows, err := db.QueryContext(ctx,
-		`SELECT qid, status, attempt_count, is_wrong_book, is_favorite, updated_at
+		`SELECT qid, status, attempt_count, wrong_count, is_wrong_book, is_favorite, updated_at
 		   FROM quiz_user_state WHERE profile_id = ?`, profileID)
 	if err != nil {
 		return nil, err
@@ -1819,7 +1908,7 @@ func (s *QuizV2Service) qv2LoadSnapshot(ctx context.Context, profileID string) (
 		var qid string
 		var st qv2UserStat
 		var wrong, fav int
-		if err := rows.Scan(&qid, &st.Status, &st.Attempts, &wrong, &fav, &st.UpdatedAt); err != nil {
+		if err := rows.Scan(&qid, &st.Status, &st.Attempts, &st.WrongCount, &wrong, &fav, &st.UpdatedAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -1835,20 +1924,23 @@ func (s *QuizV2Service) qv2LoadSnapshot(ctx context.Context, profileID string) (
 
 	now := time.Now().Unix()
 	rows, err = db.QueryContext(ctx,
-		`SELECT qid, due_at FROM quiz_srs_cards WHERE profile_id = ?`, profileID)
+		`SELECT qid, state, stability, difficulty, reps, lapses, due_at, last_review_at
+		   FROM quiz_srs_cards WHERE profile_id = ?`, profileID)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var qid string
-		var due int64
-		if err := rows.Scan(&qid, &due); err != nil {
+		var c FSRSCard
+		if err := rows.Scan(&qid, &c.State, &c.Stability, &c.Difficulty, &c.Reps,
+			&c.Lapses, &c.DueAt, &c.LastReviewAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		snap.cards[qid] = struct{}{}
-		if due <= now {
-			snap.due[qid] = due
+		snap.cardMap[qid] = c
+		if c.DueAt <= now {
+			snap.due[qid] = c.DueAt
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -1873,7 +1965,9 @@ func (s *QuizV2Service) qv2LoadStates(ctx context.Context, profileID string, qid
 	}
 	for _, chunk := range qv2Chunks(qids, qv2ChunkSize) {
 		q := `SELECT qid, status, last_choice, last_correct, attempt_count, wrong_count,
-		             streak_correct, is_wrong_book, is_favorite, note_text, updated_at
+		             streak_correct, COALESCE(dont_know_count, 0), COALESCE(partial_count, 0),
+		             COALESCE(guessed_count, 0), COALESCE(direct_master_count, 0),
+		             is_wrong_book, is_favorite, note_text, updated_at
 		        FROM quiz_user_state WHERE profile_id = ? AND qid IN ` + qv2In(len(chunk))
 		args := append([]any{profileID}, qv2AnyStrings(chunk)...)
 		rows, err := db.QueryContext(ctx, q, args...)
@@ -1884,7 +1978,8 @@ func (s *QuizV2Service) qv2LoadStates(ctx context.Context, profileID string, qid
 			var st dto.QuizUserStateDTO
 			var lastCorrect, wrong, fav int
 			if err := rows.Scan(&st.QID, &st.Status, &st.LastChoice, &lastCorrect, &st.AttemptCount,
-				&st.WrongCount, &st.StreakCorrect, &wrong, &fav, &st.NoteText, &st.UpdatedAt); err != nil {
+				&st.WrongCount, &st.StreakCorrect, &st.DontKnowCount, &st.PartialCount,
+				&st.GuessedCount, &st.DirectMasterCount, &wrong, &fav, &st.NoteText, &st.UpdatedAt); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -1927,8 +2022,9 @@ func (s *QuizV2Service) qv2SaveState(ctx context.Context, profileID string, st d
 	_, err = db.ExecContext(ctx,
 		`INSERT INTO quiz_user_state
 		   (profile_id, qid, status, last_choice, last_correct, attempt_count, wrong_count,
-		    streak_correct, is_wrong_book, is_favorite, note_text, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		    streak_correct, dont_know_count, partial_count, guessed_count, direct_master_count,
+		    is_wrong_book, is_favorite, note_text, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(profile_id, qid) DO UPDATE SET
 		   status = excluded.status,
 		   last_choice = excluded.last_choice,
@@ -1936,13 +2032,18 @@ func (s *QuizV2Service) qv2SaveState(ctx context.Context, profileID string, st d
 		   attempt_count = excluded.attempt_count,
 		   wrong_count = excluded.wrong_count,
 		   streak_correct = excluded.streak_correct,
+		   dont_know_count = excluded.dont_know_count,
+		   partial_count = excluded.partial_count,
+		   guessed_count = excluded.guessed_count,
+		   direct_master_count = excluded.direct_master_count,
 		   is_wrong_book = excluded.is_wrong_book,
 		   is_favorite = excluded.is_favorite,
 		   note_text = excluded.note_text,
 		   updated_at = excluded.updated_at`,
 		profileID, st.QID, st.Status, st.LastChoice, qv2BoolToInt(st.LastCorrect),
-		st.AttemptCount, st.WrongCount, st.StreakCorrect, qv2BoolToInt(st.IsWrongBook),
-		qv2BoolToInt(st.IsFavorite), st.NoteText, st.UpdatedAt)
+		st.AttemptCount, st.WrongCount, st.StreakCorrect,
+		st.DontKnowCount, st.PartialCount, st.GuessedCount, st.DirectMasterCount,
+		qv2BoolToInt(st.IsWrongBook), qv2BoolToInt(st.IsFavorite), st.NoteText, st.UpdatedAt)
 	return err
 }
 
@@ -2590,6 +2691,7 @@ func (s *QuizV2Service) SubmitAnswer(ctx context.Context, profileID string, req 
 	if rating < FSRSRatingAgain || rating > FSRSRatingMastered {
 		rating = 0
 	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
 	// Recite mode shows the answer first and asks the reader to grade themselves, so even an
 	// objective question is judged by the rating there rather than by a selection.
 	//
@@ -2598,26 +2700,176 @@ func (s *QuizV2Service) SubmitAnswer(ctx context.Context, profileID string, req 
 	objective := !recite && !qv2IsSubjective(q.QMode, q.TypeStr)
 
 	var correct bool
-	if objective {
-		correct = qv2JudgeChoice(q.TypeStr, q.Answer, req.Choice)
-		if rating == 0 {
-			if correct {
+	switch action {
+	case "dont_know":
+		correct = false
+		rating = FSRSRatingAgain
+	case "partial":
+		correct = false
+		rating = FSRSRatingHard
+	default:
+		action = ""
+		if objective {
+			correct = qv2JudgeChoice(q.TypeStr, q.Answer, req.Choice)
+			if rating == 0 {
+				if correct {
+					rating = FSRSRatingGood
+				} else {
+					rating = FSRSRatingAgain
+				}
+			}
+		} else {
+			// A subjective question cannot be judged by a machine; the reader's own grade is the
+			// verdict, and an ungraded submission is treated as "good" rather than "wrong" so a
+			// client that forgets the rating does not silently fill the wrong book.
+			//
+			// 主观题机器判不了；读者自己的评分就是判定，而未评分提交按「良好」处理而不是「错」，
+			// 以免忘记传评分的客户端悄悄把错题本塞满。
+			if rating == 0 {
 				rating = FSRSRatingGood
+			}
+			correct = rating >= FSRSRatingGood
+		}
+	}
+
+	refreshHour, masterStreak := s.qv2ProfileSchedulePrefs(ctx, profileID)
+	now := time.Now().Unix()
+	dayYmd, _, nextRefresh := qv2StudyDayBounds(now, refreshHour)
+
+	prev, err := s.qv2LoadState(ctx, profileID, qid)
+	if err != nil {
+		return nil, err
+	}
+	st := dto.QuizUserStateDTO{QID: qid}
+	if prev != nil {
+		st = *prev
+	}
+	card, err := s.qv2LoadCard(ctx, profileID, qid)
+	if err != nil {
+		return nil, err
+	}
+
+	// Flashback isolation: same-sitting flashback reviews reinforce short-term recall without
+	// inflating streak_correct, attempt_count, daily plan quotas, or daily profile stats.
+	//
+	// 回闪隔离：当轮回闪答对不加 streak_correct、不计入每日学习配额与累计做题数，防刷满连对直接毕业；
+	// 回闪再错或点不会/部分会则清零 streak_correct 并保持 due_at = nextRefresh 留给明天复习。
+	if req.IsFlashback {
+		st.LastChoice = req.Choice
+		st.LastCorrect = correct
+		st.UpdatedAt = now
+		if correct {
+			if card.DueAt < nextRefresh {
+				if card.LastReviewAt <= 0 {
+					card.LastReviewAt = now
+				}
+				if card.State == FSRSStateNew {
+					card.State = FSRSStateRelearning
+				}
+				if card.Stability <= 0 {
+					card.Stability = 0.2
+				}
+				if card.Difficulty <= 0 {
+					card.Difficulty = 7.2
+				}
+				card.DueAt = nextRefresh
+				if err := s.qv2SaveCard(ctx, profileID, qid, card); err != nil {
+					return nil, err
+				}
+			}
+			if err := s.qv2SaveState(ctx, profileID, st); err != nil {
+				return nil, err
+			}
+			return &dto.QuizAnswerResp{
+				QID:           qid,
+				Correct:       true,
+				CorrectAnswer: q.Answer,
+				UserState:     st,
+				SRS:           qv2CardDTO(qid, card, now),
+			}, nil
+		}
+
+		st.StreakCorrect = 0
+		st.IsWrongBook = true
+		switch action {
+		case "dont_know":
+			st.DontKnowCount++
+			st.Status = QuizStatusWrong
+		case "partial":
+			st.PartialCount++
+			st.Status = QuizStatusFuzzy
+		default:
+			if rating == FSRSRatingHard {
+				st.Status = QuizStatusFuzzy
 			} else {
-				rating = FSRSRatingAgain
+				st.Status = QuizStatusWrong
 			}
 		}
-	} else {
-		// A subjective question cannot be judged by a machine; the reader's own grade is the
-		// verdict, and an ungraded submission is treated as "good" rather than "wrong" so a
-		// client that forgets the rating does not silently fill the wrong book.
-		//
-		// 主观题机器判不了；读者自己的评分就是判定，而未评分提交按「良好」处理而不是「错」，
-		// 以免忘记传评分的客户端悄悄把错题本塞满。
-		if rating == 0 {
-			rating = FSRSRatingGood
+		if card.LastReviewAt <= 0 {
+			card.LastReviewAt = now
 		}
-		correct = rating >= FSRSRatingGood
+		if card.State == FSRSStateNew {
+			card.State = FSRSStateRelearning
+		}
+		if card.Stability <= 0 {
+			card.Stability = 0.2
+		}
+		if card.Difficulty <= 0 {
+			card.Difficulty = 7.2
+		}
+		card.DueAt = nextRefresh
+		if err := s.qv2SaveCard(ctx, profileID, qid, card); err != nil {
+			return nil, err
+		}
+		if err := s.qv2SaveState(ctx, profileID, st); err != nil {
+			return nil, err
+		}
+		if err := s.qv2SaveCheckpoint(ctx, profileID, req.ScopeKey, qid, req.Index); err != nil {
+			s.logger.Warn("quiz v2: checkpoint update failed", zap.String("profile", profileID), zap.Error(err))
+		}
+		return &dto.QuizAnswerResp{
+			QID:           qid,
+			Correct:       false,
+			CorrectAnswer: q.Answer,
+			UserState:     st,
+			SRS:           qv2CardDTO(qid, card, now),
+		}, nil
+	}
+
+	firstAttempt := st.AttemptCount == 0
+	st.AttemptCount++
+	st.LastChoice = req.Choice
+	st.LastCorrect = correct
+	st.UpdatedAt = now
+	switch action {
+	case "dont_know":
+		st.DontKnowCount++
+	case "partial":
+		st.PartialCount++
+	}
+	switch {
+	case correct:
+		st.Status = QuizStatusMastered
+		st.StreakCorrect++
+		st.IsWrongBook = false
+	case rating == FSRSRatingHard:
+		st.Status = QuizStatusFuzzy
+		st.StreakCorrect = 0
+		st.WrongCount++
+		st.IsWrongBook = true
+	default:
+		st.Status = QuizStatusWrong
+		st.StreakCorrect = 0
+		st.WrongCount++
+		st.IsWrongBook = true
+	}
+
+	graduatedByStreak := false
+	if correct && action == "" && st.WrongCount > 0 && st.StreakCorrect >= masterStreak {
+		rating = FSRSRatingMastered
+		st.Status = QuizStatusMastered
+		st.IsWrongBook = false
+		graduatedByStreak = true
 	}
 
 	// First-learn relief: when a brand-new question (no SRS card yet) is answered right / rated
@@ -2627,16 +2879,24 @@ func (s *QuizV2Service) SubmitAnswer(ctx context.Context, profileID string, req 
 	// 首学减负：此前无 SRS 卡片的新题首次做对 / 评 Good，且关联计划（或活跃计划）开启了
 	// 「一次做对跳过明日复习」，则自动把首学评分提升为 Easy（4 天后再巩固，不再压进明天）。
 	if correct && rating == FSRSRatingGood && s.qv2PlanSkipTomorrow(ctx, profileID, req.PlanID) {
-		if existingCard, err := s.qv2LoadCard(ctx, profileID, qid); err == nil &&
-			existingCard.Stability <= 0 && existingCard.LastReviewAt <= 0 {
+		if card.Stability <= 0 && card.LastReviewAt <= 0 {
 			rating = FSRSRatingEasy
 		}
 	}
 
-	now := time.Now().Unix()
-	outcome, err := s.qv2ApplyAnswer(ctx, profileID, qid, req.Choice, correct, rating, now, true)
-	if err != nil {
+	if err := s.qv2SaveState(ctx, profileID, st); err != nil {
 		return nil, err
+	}
+
+	histAccuracy := float64(max(0, st.AttemptCount-st.WrongCount)) / float64(max(1, st.AttemptCount))
+	nextCard := FSRSScheduleForStudyDay(card, rating, now, nextRefresh, histAccuracy, st.AttemptCount)
+	if err := s.qv2SaveCard(ctx, profileID, qid, nextCard); err != nil {
+		return nil, err
+	}
+
+	if err := s.qv2BumpProfileDailyStats(ctx, profileID, dayYmd, 1, qv2BoolToInt(correct)); err != nil {
+		s.logger.Warn("quiz v2: profile daily stats update failed",
+			zap.String("profile", profileID), zap.Error(err))
 	}
 
 	if planID := strings.TrimSpace(req.PlanID); planID != "" {
@@ -2646,7 +2906,7 @@ func (s *QuizV2Service) SubmitAnswer(ctx context.Context, profileID string, req 
 		//
 		// 计划内的复习即使发生在第一次作答也计为复习：队列就是这样把它发出来的，
 		// 每日配额必须反映读者真正做了什么。
-		if outcome.FirstAttempt && !req.IsSRS {
+		if firstAttempt && !req.IsSRS {
 			newInc = 1
 		} else {
 			reviewInc = 1
@@ -2657,7 +2917,7 @@ func (s *QuizV2Service) SubmitAnswer(ctx context.Context, profileID string, req 
 		} else {
 			wrongInc = 1
 		}
-		if err := s.qv2BumpDailyLog(ctx, profileID, planID, now, newInc, reviewInc, correctInc, wrongInc); err != nil {
+		if err := s.qv2BumpDailyLog(ctx, profileID, planID, dayYmd, newInc, reviewInc, correctInc, wrongInc); err != nil {
 			s.logger.Warn("quiz v2: daily log update failed",
 				zap.String("profile", profileID), zap.String("plan", planID), zap.Error(err))
 		}
@@ -2666,16 +2926,17 @@ func (s *QuizV2Service) SubmitAnswer(ctx context.Context, profileID string, req 
 		s.logger.Warn("quiz v2: checkpoint update failed", zap.String("profile", profileID), zap.Error(err))
 	}
 
-	resp := &dto.QuizAnswerResp{
+	srsDTO := qv2CardDTO(qid, nextCard, now)
+	if graduatedByStreak && srsDTO != nil {
+		srsDTO.NextLabel = fmt.Sprintf("连续答对 %d 次已掌握，不再推送", st.StreakCorrect)
+	}
+	return &dto.QuizAnswerResp{
 		QID:           qid,
 		Correct:       correct,
 		CorrectAnswer: q.Answer,
-		UserState:     outcome.State,
-	}
-	if outcome.HasCard {
-		resp.SRS = qv2CardDTO(qid, outcome.Card, now)
-	}
-	return resp, nil
+		UserState:     st,
+		SRS:           srsDTO,
+	}, nil
 }
 
 // qv2BumpDailyLog adds today's counts to a plan's log. The upsert adds rather than overwrites,
@@ -2683,7 +2944,7 @@ func (s *QuizV2Service) SubmitAnswer(ctx context.Context, profileID string, req 
 //
 // qv2BumpDailyLog 把今日计数累加到计划的日志里。upsert 是相加而不是覆盖，
 // 因此并发的作答不会互相吞掉对方的增量。
-func (s *QuizV2Service) qv2BumpDailyLog(ctx context.Context, profileID, planID string, now int64,
+func (s *QuizV2Service) qv2BumpDailyLog(ctx context.Context, profileID, planID, dayYmd string,
 	newInc, reviewInc, correctInc, wrongInc int) error {
 	db, err := s.user()
 	if err != nil {
@@ -2698,7 +2959,25 @@ func (s *QuizV2Service) qv2BumpDailyLog(ctx context.Context, profileID, planID s
 		   review_done = review_done + excluded.review_done,
 		   correct_done = correct_done + excluded.correct_done,
 		   wrong_done = wrong_done + excluded.wrong_done`,
-		profileID, planID, qv2Today(now), newInc, reviewInc, correctInc, wrongInc)
+		profileID, planID, dayYmd, newInc, reviewInc, correctInc, wrongInc)
+	return err
+}
+
+// qv2BumpProfileDailyStats records non-flashback attempt and correctness increments per study day.
+//
+// qv2BumpProfileDailyStats 按学习日累加非回闪提交的作答次数与正确次数，供近 7 天排行榜使用。
+func (s *QuizV2Service) qv2BumpProfileDailyStats(ctx context.Context, profileID, dayYmd string, attemptsInc, correctInc int) error {
+	db, err := s.user()
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO quiz_profile_daily_stats (profile_id, day_ymd, attempts, correct_count)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(profile_id, day_ymd) DO UPDATE SET
+		   attempts = attempts + excluded.attempts,
+		   correct_count = correct_count + excluded.correct_count`,
+		profileID, dayYmd, attemptsInc, correctInc)
 	return err
 }
 
@@ -2721,52 +3000,83 @@ func (s *QuizV2Service) AdjustSRS(ctx context.Context, profileID string, req dto
 	if err != nil {
 		return nil, err
 	}
+	st, err := s.qv2LoadState(ctx, profileID, qid)
+	if err != nil {
+		return nil, err
+	}
+	refreshHour, _ := s.qv2ProfileSchedulePrefs(ctx, profileID)
 	now := time.Now().Unix()
-	next := FSRSSchedule(card, req.Rating, now)
+	_, _, nextRefresh := qv2StudyDayBounds(now, refreshHour)
+
+	attempts := 0
+	histAccuracy := 1.0
+	if st != nil {
+		attempts = st.AttemptCount
+		if st.AttemptCount > 0 {
+			histAccuracy = float64(max(0, st.AttemptCount-st.WrongCount)) / float64(st.AttemptCount)
+		}
+	}
+	next := FSRSScheduleForStudyDay(card, req.Rating, now, nextRefresh, histAccuracy, attempts)
 	if err := s.qv2SaveCard(ctx, profileID, qid, next); err != nil {
 		return nil, err
 	}
 
-	// Keep the status badge honest: re-grading a question as "again" must show up as wrong,
-	// re-grading it as "easy" must clear the wrong book, and graduating it with "mastered" (5)
-	// always records status=1, is_wrong_book=0 even if no prior state row existed.
+	// Keep the status badge and behavior counters honest: "guessed" (Hard=2) marks fuzzy/wrong-book
+	// and increments guessed_count; "mastered" (5) graduates and increments direct_master_count.
 	//
-	// 让状态角标保持诚实：重判为「重来」显示为错题，重判为「太简单」清掉错题本；
-	// 当评分为 5（直接掌握）时，无论是否已有状态行都统一落为 status=1, is_wrong_book=0。
-	if st, err := s.qv2LoadState(ctx, profileID, qid); err == nil {
-		if st != nil {
-			switch {
-			case req.Rating >= FSRSRatingGood:
-				st.Status = QuizStatusMastered
-				st.IsWrongBook = false
-				if req.Rating == FSRSRatingMastered && st.AttemptCount == 0 {
-					st.AttemptCount = 1
-					st.LastCorrect = true
-				}
-			case req.Rating == FSRSRatingHard:
-				st.Status = QuizStatusFuzzy
-				st.IsWrongBook = true
-			default:
-				st.Status = QuizStatusWrong
-				st.IsWrongBook = true
+	// 保持状态角标与行为计数诚实：蒙对（Hard=2）记入 guessed_count 并留待明日复习；
+	// 直接掌握（5）记入 direct_master_count 并毕业移出复习队列。
+	if st != nil {
+		switch {
+		case req.Rating == FSRSRatingMastered:
+			st.DirectMasterCount++
+			st.Status = QuizStatusMastered
+			st.IsWrongBook = false
+			if st.AttemptCount == 0 {
+				st.AttemptCount = 1
+				st.LastCorrect = true
 			}
-			st.UpdatedAt = now
-			if err := s.qv2SaveState(ctx, profileID, *st); err != nil {
-				return nil, err
-			}
-		} else if req.Rating == FSRSRatingMastered {
-			newState := dto.QuizUserStateDTO{
-				QID:           qid,
-				Status:        QuizStatusMastered,
-				LastCorrect:   true,
-				AttemptCount:  1,
-				StreakCorrect: 1,
-				IsWrongBook:   false,
-				UpdatedAt:     now,
-			}
-			if err := s.qv2SaveState(ctx, profileID, newState); err != nil {
-				return nil, err
-			}
+		case req.Rating >= FSRSRatingGood:
+			st.Status = QuizStatusMastered
+			st.IsWrongBook = false
+		case req.Rating == FSRSRatingHard:
+			st.GuessedCount++
+			st.StreakCorrect = 0
+			st.Status = QuizStatusFuzzy
+			st.IsWrongBook = true
+		default:
+			st.StreakCorrect = 0
+			st.Status = QuizStatusWrong
+			st.IsWrongBook = true
+		}
+		st.UpdatedAt = now
+		if err := s.qv2SaveState(ctx, profileID, *st); err != nil {
+			return nil, err
+		}
+	} else if req.Rating == FSRSRatingMastered {
+		newState := dto.QuizUserStateDTO{
+			QID:               qid,
+			Status:            QuizStatusMastered,
+			LastCorrect:       true,
+			AttemptCount:      1,
+			StreakCorrect:     1,
+			DirectMasterCount: 1,
+			IsWrongBook:       false,
+			UpdatedAt:         now,
+		}
+		if err := s.qv2SaveState(ctx, profileID, newState); err != nil {
+			return nil, err
+		}
+	} else if req.Rating == FSRSRatingHard {
+		newState := dto.QuizUserStateDTO{
+			QID:          qid,
+			Status:       QuizStatusFuzzy,
+			GuessedCount: 1,
+			IsWrongBook:  true,
+			UpdatedAt:    now,
+		}
+		if err := s.qv2SaveState(ctx, profileID, newState); err != nil {
+			return nil, err
 		}
 	}
 	return qv2CardDTO(qid, next, now), nil
@@ -2814,10 +3124,11 @@ func (s *QuizV2Service) UpdateMeta(ctx context.Context, profileID string, req dt
 // qv2DefaultPrefs 是读者在动过任何设置之前得到的偏好。
 func qv2DefaultPrefs() dto.QuizUserPrefs {
 	return dto.QuizUserPrefs{
-		AutoNext:       true,
-		ShuffleOptions: false,
-		FontSize:       "md",
-		ReciteDefault:  false,
+		AutoNext:               true,
+		ShuffleOptions:         false,
+		FontSize:               "md",
+		ReciteDefault:          false,
+		MasterStreakAfterWrong: 5,
 	}
 }
 
@@ -2852,6 +3163,13 @@ func (s *QuizV2Service) SavePrefs(ctx context.Context, profileID string, prefs d
 	}
 	if strings.TrimSpace(prefs.FontSize) == "" {
 		prefs.FontSize = "md"
+	}
+	if prefs.RefreshHour != nil {
+		rh := qv2ClampInt(*prefs.RefreshHour, 0, 6)
+		prefs.RefreshHour = &rh
+	}
+	if prefs.MasterStreakAfterWrong != 0 {
+		prefs.MasterStreakAfterWrong = qv2ClampInt(prefs.MasterStreakAfterWrong, 2, 10)
 	}
 	prefs.Nickname = qv2SanitizeNickname(prefs.Nickname)
 	raw, err := json.Marshal(prefs)
@@ -2895,7 +3213,44 @@ func (s *QuizV2Service) qv2LoadPrefs(ctx context.Context, profileID string) (dto
 	if strings.TrimSpace(prefs.FontSize) == "" {
 		prefs.FontSize = "md"
 	}
+	if prefs.RefreshHour != nil {
+		rh := qv2ClampInt(*prefs.RefreshHour, 0, 6)
+		prefs.RefreshHour = &rh
+	}
+	if prefs.MasterStreakAfterWrong <= 0 {
+		prefs.MasterStreakAfterWrong = 5
+	} else {
+		prefs.MasterStreakAfterWrong = qv2ClampInt(prefs.MasterStreakAfterWrong, 2, 10)
+	}
 	return prefs, nil
+}
+
+// qv2ProfileSchedulePrefs resolves the profile's refreshHour (default 2) and masterStreakAfterWrong (default 5).
+//
+// qv2ProfileSchedulePrefs 读取账号的每日刷新小时（默认 2）与错后连对毕业阈值（默认 5）。
+func (s *QuizV2Service) qv2ProfileSchedulePrefs(ctx context.Context, profileID string) (refreshHour int, masterStreak int) {
+	refreshHour = 2
+	masterStreak = 5
+	prefs, err := s.qv2LoadPrefs(ctx, profileID)
+	if err != nil {
+		return refreshHour, masterStreak
+	}
+	if prefs.RefreshHour != nil {
+		refreshHour = qv2ClampInt(*prefs.RefreshHour, 0, 6)
+	}
+	if prefs.MasterStreakAfterWrong != 0 {
+		masterStreak = qv2ClampInt(prefs.MasterStreakAfterWrong, 2, 10)
+	}
+	return refreshHour, masterStreak
+}
+
+// StudyDayYmd returns the profile's active study-day YYYY-MM-DD key under its refreshHour setting.
+//
+// StudyDayYmd 按账号的刷新小时设置返回当前所属学习日（YYYY-MM-DD）。
+func (s *QuizV2Service) StudyDayYmd(ctx context.Context, profileID string) string {
+	refreshHour, _ := s.qv2ProfileSchedulePrefs(ctx, profileID)
+	dayYmd, _, _ := qv2StudyDayBounds(time.Now().Unix(), refreshHour)
+	return dayYmd
 }
 
 // ── Plans ────────────────────────────────────────────────────────────────────────────────
@@ -3059,19 +3414,20 @@ func (s *QuizV2Service) qv2PlanScopeQIDs(ctx context.Context, plan dto.QuizPlanD
 	return qv2CandidateQIDs(ctx, bankDB, w)
 }
 
-// qv2TodayLog reads today's counters for one plan.
+// qv2TodayLog reads today's counters for one plan using the given study-day refreshHour.
 //
-// qv2TodayLog 读取一个计划今日的计数。
-func (s *QuizV2Service) qv2TodayLog(ctx context.Context, profileID, planID string, now int64) (newDone, reviewDone, correctDone, wrongDone int, err error) {
+// qv2TodayLog 按指定学习日刷新小时读取一个计划今日的计数。
+func (s *QuizV2Service) qv2TodayLog(ctx context.Context, profileID, planID string, now int64, refreshHour int) (newDone, reviewDone, correctDone, wrongDone int, err error) {
 	db, err := s.user()
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
+	dayYmd, _, _ := qv2StudyDayBounds(now, refreshHour)
 	err = db.QueryRowContext(ctx,
 		`SELECT COALESCE(new_done, 0), COALESCE(review_done, 0), COALESCE(correct_done, 0),
 		        COALESCE(wrong_done, 0)
 		   FROM quiz_plan_daily_logs WHERE profile_id = ? AND plan_id = ? AND day_ymd = ?`,
-		profileID, planID, qv2Today(now)).
+		profileID, planID, dayYmd).
 		Scan(&newDone, &reviewDone, &correctDone, &wrongDone)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, 0, 0, 0, nil
@@ -3079,11 +3435,81 @@ func (s *QuizV2Service) qv2TodayLog(ctx context.Context, profileID, planID strin
 	return newDone, reviewDone, correctDone, wrongDone, err
 }
 
+func qv2CardRetention(card FSRSCard, now int64) float64 {
+	if card.LastReviewAt <= 0 {
+		return 0
+	}
+	elapsedDays := float64(now-card.LastReviewAt) / float64(fsrsDaySeconds)
+	if elapsedDays < 0 {
+		elapsedDays = 0
+	}
+	return math.Exp(math.Log(0.9) * elapsedDays / math.Max(card.Stability, fsrsMinStability))
+}
+
+// qv2SortDueQIDs ranks due review cards Low-First: lowest historical accuracy first (unattempted
+// questions last), then lowest retention R, then earliest due_at, then qid.
+//
+// qv2SortDueQIDs 按 Low-First 对到期复习卡排序：历史正确率越低越优先（无尝试记录排最后），
+// 其次按记忆保持度 R 升序，再按 due_at 与 qid 升序。
+func qv2SortDueQIDs(due []string, snap *qv2UserSnapshot, now int64) {
+	sort.SliceStable(due, func(i, j int) bool {
+		qi, qj := due[i], due[j]
+		si := snap.states[qi]
+		sj := snap.states[qj]
+		hasI := si.Attempts > 0
+		hasJ := sj.Attempts > 0
+		if hasI != hasJ {
+			return hasI
+		}
+		if hasI && hasJ {
+			accI := float64(max(0, si.Attempts-si.WrongCount)) / float64(max(1, si.Attempts))
+			accJ := float64(max(0, sj.Attempts-sj.WrongCount)) / float64(max(1, sj.Attempts))
+			if accI != accJ {
+				return accI < accJ
+			}
+		}
+		ci := snap.cardMap[qi]
+		cj := snap.cardMap[qj]
+		rI := qv2CardRetention(ci, now)
+		rJ := qv2CardRetention(cj, now)
+		if rI != rJ {
+			return rI < rJ
+		}
+		if ci.DueAt != cj.DueAt {
+			return ci.DueAt < cj.DueAt
+		}
+		return qi < qj
+	})
+}
+
+func (s *QuizV2Service) qv2DeferDueCards(ctx context.Context, profileID string, qids []string, nextRefresh int64) error {
+	if len(qids) == 0 {
+		return nil
+	}
+	db, err := s.user()
+	if err != nil {
+		return err
+	}
+	for _, chunk := range qv2Chunks(qids, qv2ChunkSize) {
+		q := `UPDATE quiz_srs_cards SET due_at = ? WHERE profile_id = ? AND qid IN ` + qv2In(len(chunk))
+		args := append([]any{nextRefresh, profileID}, qv2AnyStrings(chunk)...)
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // qv2PlanStats fills in a plan's live progress against a snapshot taken once per request.
 //
 // qv2PlanStats 用每请求取一次的快照填充计划的实时进度。
 func (s *QuizV2Service) qv2PlanStats(ctx context.Context, profileID string, row qv2PlanRow,
 	snap *qv2UserSnapshot) (dto.QuizPlanDTO, error) {
+	return s.qv2PlanStatsInternal(ctx, profileID, row, snap, true)
+}
+
+func (s *QuizV2Service) qv2PlanStatsInternal(ctx context.Context, profileID string, row qv2PlanRow,
+	snap *qv2UserSnapshot, deferOverflow bool) (dto.QuizPlanDTO, error) {
 
 	out := row.qv2PlanDTO()
 	scopeQIDs, err := s.qv2PlanScopeQIDs(ctx, out)
@@ -3091,13 +3517,13 @@ func (s *QuizV2Service) qv2PlanStats(ctx context.Context, profileID string, row 
 		return out, err
 	}
 	out.TotalInScope = len(scopeQIDs)
-	// unlearned is how many questions in scope still have no memory card, which is exactly the
-	// pile the "new" queue draws from. Counting it here is free: the snapshot is already in hand,
-	// and it is what caps today's remaining-new badge.
-	//
-	// unlearned 是范围里仍未建立记忆卡片的题数，正是 "new" 队列抽取的那一堆。在这里数它是免费的：
-	// 快照已经在手，而它正是今日剩余新学角标的封顶值。
+
+	refreshHour, _ := s.qv2ProfileSchedulePrefs(ctx, profileID)
+	now := time.Now().Unix()
+	_, _, nextRefresh := qv2StudyDayBounds(now, refreshHour)
+
 	unlearned := 0
+	dueInScope := make([]string, 0, 32)
 	for _, qid := range scopeQIDs {
 		if st, ok := snap.states[qid]; ok && st.Attempts > 0 {
 			out.LearnedCount++
@@ -3106,11 +3532,10 @@ func (s *QuizV2Service) qv2PlanStats(ctx context.Context, profileID string, row 
 			unlearned++
 		}
 		if _, ok := snap.due[qid]; ok {
-			out.DueCount++
+			dueInScope = append(dueInScope, qid)
 		}
 	}
-	now := time.Now().Unix()
-	newDone, reviewDone, correctDone, wrongDone, err := s.qv2TodayLog(ctx, profileID, row.PlanID, now)
+	newDone, reviewDone, correctDone, wrongDone, err := s.qv2TodayLog(ctx, profileID, row.PlanID, now, refreshHour)
 	if err != nil {
 		return out, err
 	}
@@ -3118,11 +3543,26 @@ func (s *QuizV2Service) qv2PlanStats(ctx context.Context, profileID string, row 
 	out.TodayReviewDone = reviewDone
 	out.TodayCorrect = correctDone
 	out.TodayWrong = wrongDone
-	// The two badges are capped by reality, not only by the quota: a plan that asks for 200 new
-	// questions a day must not promise 200 when only 12 are left inside its scope.
-	//
-	// 两个角标由现实封顶，而不只由配额封顶：一个每天 200 道新题的计划，在范围里只剩 12 道时
-	// 不该承诺 200。
+
+	remReview := max(0, row.DailyReview-reviewDone)
+	if len(dueInScope) > remReview {
+		qv2SortDueQIDs(dueInScope, snap, now)
+		overflow := dueInScope[remReview:]
+		if deferOverflow {
+			if err := s.qv2DeferDueCards(ctx, profileID, overflow, nextRefresh); err != nil {
+				return out, err
+			}
+			for _, qid := range overflow {
+				delete(snap.due, qid)
+				if c, ok := snap.cardMap[qid]; ok {
+					c.DueAt = nextRefresh
+					snap.cardMap[qid] = c
+				}
+			}
+		}
+		dueInScope = dueInScope[:remReview]
+	}
+	out.DueCount = len(dueInScope)
 	out.TodayRemNew = qv2ClampInt(row.DailyNew-newDone, 0, unlearned)
 	out.TodayRemReview = qv2ClampInt(row.DailyReview-reviewDone, 0, out.DueCount)
 	return out, nil
@@ -3145,7 +3585,8 @@ func (s *QuizV2Service) ListPlans(ctx context.Context, profileID string) ([]dto.
 		return nil, err
 	}
 	for _, row := range rows {
-		d, err := s.qv2PlanStats(ctx, profileID, row, snap)
+		deferDB := row.IsActive != 0 || len(rows) == 1
+		d, err := s.qv2PlanStatsInternal(ctx, profileID, row, snap, deferDB)
 		if err != nil {
 			// A plan whose scope cannot be counted (bank replaced, table missing) is still a
 			// plan the reader can edit; report it with zero progress rather than failing the list.
@@ -3260,12 +3701,12 @@ func (s *QuizV2Service) UpsertPlan(ctx context.Context, profileID string, req dt
 	return &d, nil
 }
 
-// DeletePlan removes a plan and its daily logs. The logs go with it because they are keyed by
-// plan id and would otherwise accumulate as orphans.
+// DeletePlan removes a plan and its daily logs. When resetSRS is true it also deletes SRS
+// cards belonging to the plan's scope without touching quiz_user_state or the wrong book.
 //
-// DeletePlan 删除一个计划及其每日日志。日志随之删除，因为它们以计划 id 为键，
-// 否则会作为孤儿不断堆积。
-func (s *QuizV2Service) DeletePlan(ctx context.Context, profileID, planID string) error {
+// DeletePlan 删除一个计划及其每日日志。当 resetSRS 为 true 时，同时清理计划范围内题目的 SRS
+// 记忆卡片进度，但绝不触碰 quiz_user_state 与错题本。
+func (s *QuizV2Service) DeletePlan(ctx context.Context, profileID, planID string, resetSRS bool) error {
 	profileID = strings.TrimSpace(profileID)
 	planID = strings.TrimSpace(planID)
 	if profileID == "" || planID == "" {
@@ -3274,6 +3715,19 @@ func (s *QuizV2Service) DeletePlan(ctx context.Context, profileID, planID string
 	db, err := s.user()
 	if err != nil {
 		return err
+	}
+	if resetSRS {
+		if row, loadErr := s.qv2LoadPlanRow(ctx, profileID, planID); loadErr == nil && row != nil {
+			if scopeQIDs, scopeErr := s.qv2PlanScopeQIDs(ctx, row.qv2PlanDTO()); scopeErr == nil && len(scopeQIDs) > 0 {
+				for _, chunk := range qv2Chunks(scopeQIDs, qv2ChunkSize) {
+					q := `DELETE FROM quiz_srs_cards WHERE profile_id = ? AND qid IN ` + qv2In(len(chunk))
+					args := append([]any{profileID}, qv2AnyStrings(chunk)...)
+					if _, delErr := db.ExecContext(ctx, q, args...); delErr != nil {
+						return delErr
+					}
+				}
+			}
+		}
 	}
 	if _, err := db.ExecContext(ctx,
 		`DELETE FROM quiz_plan_daily_logs WHERE profile_id = ? AND plan_id = ?`, profileID, planID); err != nil {
@@ -3510,7 +3964,7 @@ func (s *QuizV2Service) GetPlanQueueByKind(ctx context.Context, profileID, planI
 				due = append(due, qid)
 			}
 		}
-		sort.SliceStable(due, func(i, j int) bool { return snap.due[due[i]] < snap.due[due[j]] })
+		qv2SortDueQIDs(due, snap, time.Now().Unix())
 		if len(due) > remReview {
 			due = due[:remReview]
 		}
@@ -4190,11 +4644,13 @@ func (s *QuizV2Service) Bootstrap(ctx context.Context, profileID string) (*dto.Q
 	if err != nil {
 		return nil, err
 	}
+	refreshHour, _ := s.qv2ProfileSchedulePrefs(ctx, profileID)
 	now := time.Now().Unix()
+	dayYmd, _, _ := qv2StudyDayBounds(now, refreshHour)
 	if err := db.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(new_done + review_done), 0), COALESCE(SUM(correct_done), 0)
 		   FROM quiz_plan_daily_logs WHERE profile_id = ? AND day_ymd = ?`,
-		profileID, qv2Today(now)).Scan(&out.TodayDone, &out.TodayCorrect); err != nil {
+		profileID, dayYmd).Scan(&out.TodayDone, &out.TodayCorrect); err != nil {
 		s.logger.Warn("quiz v2: today counters unavailable", zap.String("profile", profileID), zap.Error(err))
 	}
 	return out, nil
@@ -4552,11 +5008,15 @@ type qv2ScopeMeta struct {
 }
 
 type qv2AnalyticsState struct {
-	Status        int
-	AttemptCount  int
-	WrongCount    int
-	StreakCorrect int
-	IsWrongBook   bool
+	Status            int
+	AttemptCount      int
+	WrongCount        int
+	StreakCorrect     int
+	DontKnowCount     int
+	PartialCount      int
+	GuessedCount      int
+	DirectMasterCount int
+	IsWrongBook       bool
 }
 
 type qv2DailyLogRow struct {
@@ -4637,7 +5097,9 @@ func (s *QuizV2Service) GetPlanAnalytics(ctx context.Context, profileID, planID 
 	// 一次性读取本档案的全部作答状态与 SRS 卡片。
 	stateMap := make(map[string]qv2AnalyticsState, len(snap.states))
 	stRows, err := userDB.QueryContext(ctx,
-		`SELECT qid, status, attempt_count, wrong_count, streak_correct, is_wrong_book
+		`SELECT qid, status, attempt_count, wrong_count, streak_correct,
+		        COALESCE(dont_know_count, 0), COALESCE(partial_count, 0),
+		        COALESCE(guessed_count, 0), COALESCE(direct_master_count, 0), is_wrong_book
 		   FROM quiz_user_state WHERE profile_id = ?`, profileID)
 	if err != nil {
 		return nil, err
@@ -4646,7 +5108,8 @@ func (s *QuizV2Service) GetPlanAnalytics(ctx context.Context, profileID, planID 
 		var qid string
 		var st qv2AnalyticsState
 		var wrongBook int
-		if err := stRows.Scan(&qid, &st.Status, &st.AttemptCount, &st.WrongCount, &st.StreakCorrect, &wrongBook); err != nil {
+		if err := stRows.Scan(&qid, &st.Status, &st.AttemptCount, &st.WrongCount, &st.StreakCorrect,
+			&st.DontKnowCount, &st.PartialCount, &st.GuessedCount, &st.DirectMasterCount, &wrongBook); err != nil {
 			stRows.Close()
 			return nil, err
 		}
@@ -4682,11 +5145,11 @@ func (s *QuizV2Service) GetPlanAnalytics(ctx context.Context, profileID, planID 
 	}
 	cRows.Close()
 
-	nowTime := time.Now()
-	todayStart := time.Date(nowTime.Year(), nowTime.Month(), nowTime.Day(), 0, 0, 0, 0, nowTime.Location())
+	refreshHour, _ := s.qv2ProfileSchedulePrefs(ctx, profileID)
+	todayYmd, dayStartUnix, _ := qv2StudyDayBounds(time.Now().Unix(), refreshHour)
 	dayBounds := make([]int64, 8)
 	for i := 0; i < 8; i++ {
-		dayBounds[i] = todayStart.AddDate(0, 0, i).Unix()
+		dayBounds[i] = dayStartUnix + int64(i)*fsrsDaySeconds
 	}
 
 	forecast := make([]dto.QuizAnalyticsForecastDTO, 7)
@@ -4721,12 +5184,19 @@ func (s *QuizV2Service) GetPlanAnalytics(ctx context.Context, profileID, planID 
 	nodeMap := make(map[string]*nodeAgg, 32)
 
 	mastery := dto.QuizAnalyticsMasteryDTO{Total: len(metas)}
+	var behavior dto.QuizPlanBehaviorStatsDTO
 	var scopeDone, scopeCorrect, scopeWrongBook int
 
 	for _, m := range metas {
 		st, hasState := stateMap[m.QID]
 		attempted := hasState && st.AttemptCount > 0
 		card, hasCard := cardMap[m.QID]
+		if hasState {
+			behavior.DontKnowCount += st.DontKnowCount
+			behavior.PartialCount += st.PartialCount
+			behavior.GuessedCount += st.GuessedCount
+			behavior.DirectMasterCount += st.DirectMasterCount
+		}
 
 		// Exact 4-way mutually exclusive mastery classification; sum strictly equals Total.
 		// 精确互斥的四档掌握度分类，四者之和严格等于 Total。
@@ -4876,7 +5346,7 @@ func (s *QuizV2Service) GetPlanAnalytics(ctx context.Context, profileID, planID 
 	activeDays14 := 0
 	totalDone14 := 0
 	for offset := -13; offset <= 0; offset++ {
-		day := todayStart.AddDate(0, 0, offset)
+		day := time.Unix(dayStartUnix+int64(offset)*fsrsDaySeconds, 0)
 		ymd := day.Format(qv2DayLayout)
 		l := logsByDay[ymd]
 		var acc float64
@@ -4904,11 +5374,11 @@ func (s *QuizV2Service) GetPlanAnalytics(ctx context.Context, profileID, planID 
 	}
 	streak := 0
 	startOffset := 0
-	if !dayActive(todayStart.Format(qv2DayLayout)) {
+	if !dayActive(todayYmd) {
 		startOffset = -1
 	}
 	for offset := startOffset; ; offset-- {
-		ymd := todayStart.AddDate(0, 0, offset).Format(qv2DayLayout)
+		ymd := time.Unix(dayStartUnix+int64(offset)*fsrsDaySeconds, 0).Format(qv2DayLayout)
 		if !dayActive(ymd) {
 			break
 		}
@@ -4938,11 +5408,11 @@ func (s *QuizV2Service) GetPlanAnalytics(ctx context.Context, profileID, planID 
 		Plan:       planDTO,
 		Summary:    summary,
 		Mastery:    mastery,
+		Behavior:   behavior,
 		Trend14d:   trend,
 		Forecast7d: forecast,
 		WeakNodes:  weakNodes,
 	}
-	todayYmd := todayStart.Format(qv2DayLayout)
 	if advice, _, ok, err := s.GetPlanAIAdviceCache(ctx, profileID, planID, todayYmd); err == nil && ok {
 		out.CachedAdvice = advice
 		out.AdviceDayYmd = todayYmd
@@ -5158,15 +5628,33 @@ func (s *QuizV2Service) SaveQuestionAIExplain(ctx context.Context, qid, content 
 // GetOrGenerateQuestionAIExplain 返回某道题的共享讲解，缓存未命中时生成一次。同一道题的并发请求
 // 会被合并：第一个生成，其余等待它的结果，而不是再付一次模型调用。
 func (s *QuizV2Service) GetOrGenerateQuestionAIExplain(ctx context.Context, routes []AskRoute, qid, createdBy string, selfVerify bool) (*dto.QuizQuestionAIExplainResp, error) {
+	return s.GetOrGenerateQuestionAIExplainStream(ctx, routes, qid, createdBy, selfVerify, nil)
+}
+
+// GetOrGenerateQuestionAIExplainStream is the streaming variant of GetOrGenerateQuestionAIExplain.
+// Cache hits immediately emit a done event; concurrent waiters emit a waiting stage before
+// receiving done (cached=true); the leader streams stage/thinking/delta events, persists the
+// result, and emits done.
+//
+// GetOrGenerateQuestionAIExplainStream 是流式版本的共享 AI 讲解获取/生成入口：
+// 缓存命中直接发 done；并发等待方发 stage 后等待首位落盘发 done（cached: true）；
+// 首位执行流式生成、落盘并发出 done。
+func (s *QuizV2Service) GetOrGenerateQuestionAIExplainStream(ctx context.Context, routes []AskRoute, qid, createdBy string, selfVerify bool, emit func(QuizAIExplainEvent)) (*dto.QuizQuestionAIExplainResp, error) {
 	qid = strings.TrimSpace(qid)
 	if qid == "" {
 		return nil, ErrQuizQuestionNotFound
+	}
+	send := func(ev QuizAIExplainEvent) {
+		if emit != nil {
+			emit(ev)
+		}
 	}
 	cached, found, err := s.GetQuestionAIExplain(ctx, qid)
 	if err != nil {
 		return nil, err
 	}
 	if found {
+		send(QuizAIExplainEvent{Type: "done", Resp: cached})
 		return cached, nil
 	}
 
@@ -5176,6 +5664,11 @@ func (s *QuizV2Service) GetOrGenerateQuestionAIExplain(ctx context.Context, rout
 	}
 	if call, running := s.explainCalls[qid]; running {
 		s.explainMu.Unlock()
+		send(QuizAIExplainEvent{
+			Type:  "stage",
+			Icon:  "hourglass",
+			Stage: "已有同伴正在生成本题讲解，等待共享结果…",
+		})
 		select {
 		case <-call.done:
 		case <-ctx.Done():
@@ -5189,13 +5682,14 @@ func (s *QuizV2Service) GetOrGenerateQuestionAIExplain(ctx context.Context, rout
 		}
 		resp := *call.resp
 		resp.Cached = true
+		send(QuizAIExplainEvent{Type: "done", Resp: &resp})
 		return &resp, nil
 	}
 	call := &qv2ExplainCall{done: make(chan struct{})}
 	s.explainCalls[qid] = call
 	s.explainMu.Unlock()
 
-	resp, genErr := s.qv2GenerateQuestionAIExplain(ctx, routes, qid, createdBy, selfVerify)
+	resp, genErr := s.qv2GenerateQuestionAIExplainStream(ctx, routes, qid, createdBy, selfVerify, emit)
 
 	s.explainMu.Lock()
 	delete(s.explainCalls, qid)
@@ -5206,21 +5700,22 @@ func (s *QuizV2Service) GetOrGenerateQuestionAIExplain(ctx context.Context, rout
 	if genErr != nil {
 		return nil, genErr
 	}
+	send(QuizAIExplainEvent{Type: "done", Resp: resp})
 	return resp, nil
 }
 
-// qv2GenerateQuestionAIExplain runs the model, persists the result and returns the row that is
-// actually stored. Re-reading matters: if another process won the insert, the returned text has
+// qv2GenerateQuestionAIExplainStream runs the model, persists the result and returns the row that
+// is actually stored. Re-reading matters: if another process won the insert, the returned text has
 // to be the text the cache holds, not the one this process happened to generate.
 //
-// qv2GenerateQuestionAIExplain 调用模型、落盘并返回真正存入的那一行。重新读取很关键：
+// qv2GenerateQuestionAIExplainStream 调用模型、落盘并返回真正存入的那一行。重新读取很关键：
 // 若另一个进程抢先写入，返回的正文必须是缓存里的那一份，而不是本进程碰巧生成的那一份。
-func (s *QuizV2Service) qv2GenerateQuestionAIExplain(ctx context.Context, routes []AskRoute, qid, createdBy string, selfVerify bool) (*dto.QuizQuestionAIExplainResp, error) {
+func (s *QuizV2Service) qv2GenerateQuestionAIExplainStream(ctx context.Context, routes []AskRoute, qid, createdBy string, selfVerify bool, emit func(QuizAIExplainEvent)) (*dto.QuizQuestionAIExplainResp, error) {
 	q, err := s.GetQuestionByID(ctx, qid)
 	if err != nil {
 		return nil, err
 	}
-	content, verified, model, err := GenerateQuestionAIExplain(ctx, routes, q, selfVerify)
+	content, verified, model, err := GenerateQuestionAIExplainStream(ctx, routes, q, selfVerify, emit)
 	if err != nil {
 		return nil, err
 	}
@@ -5302,11 +5797,16 @@ type qv2LeaderboardProfile struct {
 //
 // qv2LeaderboardRow 是一个档案的聚合进度及其在榜单上展示的身份。
 type qv2LeaderboardRow struct {
-	profile  qv2LeaderboardProfile
-	nickname string
-	done     int
-	correct  int
-	accuracy float64
+	profile            qv2LeaderboardProfile
+	nickname           string
+	done               int
+	correct            int
+	totalAttempts      int
+	accuracy           float64
+	todayPlanTarget    int
+	todayPlanDone      int
+	todayPlanCompleted bool
+	hasActivePlan      bool
 }
 
 // qv2LeaderboardDisplayName picks the public name: the reader's nickname when set, otherwise the
@@ -5318,6 +5818,36 @@ func qv2LeaderboardDisplayName(nickname string, slot int, maskedKey string) stri
 		return nickname
 	}
 	return fmt.Sprintf("口令 #%d · %s", slot, maskedKey)
+}
+
+func (s *QuizV2Service) qv2ProfilePlanProgress(ctx context.Context, profileID string, now int64, refreshHour int) (target, done int, completed, hasActive bool) {
+	db, err := s.user()
+	if err != nil {
+		return 0, 0, false, false
+	}
+	var row qv2PlanRow
+	err = db.QueryRowContext(ctx,
+		`SELECT plan_id, name, scope_json, q_modes_json, type_strs_json, daily_new, daily_review,
+		        COALESCE(skip_tomorrow, 1), is_active, created_at, updated_at
+		   FROM quiz_plans WHERE profile_id = ? AND is_active = 1 LIMIT 1`, profileID).
+		Scan(&row.PlanID, &row.Name, &row.ScopeJSON, &row.QModesJSON, &row.TypeStrsJSON, &row.DailyNew,
+			&row.DailyReview, &row.SkipTomorrow, &row.IsActive, &row.CreatedAt, &row.UpdatedAt)
+	if err != nil {
+		return 0, 0, false, false
+	}
+	if snap, snapErr := s.qv2LoadSnapshot(ctx, profileID); snapErr == nil {
+		if planDTO, planErr := s.qv2PlanStatsInternal(ctx, profileID, row, snap, false); planErr == nil {
+			target = planDTO.DailyNew + min(planDTO.DailyReview, planDTO.TodayReviewDone+planDTO.TodayRemReview)
+			done = planDTO.TodayNewDone + planDTO.TodayReviewDone
+			completed = target > 0 && done >= target
+			return target, done, completed, true
+		}
+	}
+	newDone, revDone, _, _, _ := s.qv2TodayLog(ctx, profileID, row.PlanID, now, refreshHour)
+	target = row.DailyNew + row.DailyReview
+	done = newDone + revDone
+	completed = target > 0 && done >= target
+	return target, done, completed, true
 }
 
 // GetLeaderboard aggregates every active passphrase into one ranking. Only profiles that are
@@ -5366,11 +5896,18 @@ func (s *QuizV2Service) GetLeaderboard(ctx context.Context, currentProfileID, ra
 		return nil, err
 	}
 
-	ids := make([]string, 0, len(profiles))
+	ids := make([]string, 0, len(profiles)+1)
 	for _, p := range profiles {
 		ids = append(ids, p.profileID)
 	}
+	if !meActive {
+		ids = append(ids, currentProfileID)
+	}
 	nicknames := make(map[string]string, len(ids))
+	refreshHours := make(map[string]int, len(ids))
+	for _, id := range ids {
+		refreshHours[id] = 2
+	}
 	for _, chunk := range qv2Chunks(ids, qv2ChunkSize) {
 		rows, err := db.QueryContext(ctx,
 			`SELECT profile_id, prefs_json FROM quiz_user_prefs WHERE profile_id IN `+qv2In(len(chunk)),
@@ -5387,43 +5924,144 @@ func (s *QuizV2Service) GetLeaderboard(ctx context.Context, currentProfileID, ra
 			var prefs dto.QuizUserPrefs
 			if json.Unmarshal([]byte(raw), &prefs) == nil {
 				nicknames[id] = qv2SanitizeNickname(prefs.Nickname)
+				if prefs.RefreshHour != nil {
+					refreshHours[id] = qv2ClampInt(*prefs.RefreshHour, 0, 6)
+				}
 			}
 		}
 		rows.Close()
 	}
 
-	query := `SELECT profile_id, COUNT(*),
-	                 SUM(CASE WHEN last_correct = 1 THEN 1 ELSE 0 END)
-	            FROM quiz_user_state
-	           WHERE attempt_count > 0`
-	args := make([]any, 0, 1)
-	if rangeKey == "7d" {
-		query += ` AND updated_at >= ?`
-		args = append(args, time.Now().Unix()-7*86400)
+	type statAgg struct {
+		done          int
+		correct       int
+		totalAttempts int
 	}
-	query += ` GROUP BY profile_id`
-	rows, err := db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	stats := make(map[string][2]int, len(profiles))
-	for rows.Next() {
-		var id string
-		var done, correct int
-		if err := rows.Scan(&id, &done, &correct); err != nil {
-			rows.Close()
+	stats := make(map[string]statAgg, len(profiles))
+	now := time.Now().Unix()
+
+	if rangeKey == "all" {
+		rows, err := db.QueryContext(ctx,
+			`SELECT profile_id, COUNT(*),
+			        COALESCE(SUM(attempt_count), 0),
+			        COALESCE(SUM(CASE WHEN wrong_count > 0 THEN wrong_count WHEN last_correct = 0 THEN 1 ELSE 0 END), 0)
+			   FROM quiz_user_state
+			  WHERE attempt_count > 0
+			  GROUP BY profile_id`)
+		if err != nil {
 			return nil, err
 		}
-		stats[id] = [2]int{done, correct}
+		for rows.Next() {
+			var id string
+			var done, attempts, wrong int
+			if err := rows.Scan(&id, &done, &attempts, &wrong); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			stats[id] = statAgg{
+				done:          done,
+				correct:       max(0, attempts-wrong),
+				totalAttempts: attempts,
+			}
+		}
+		rows.Close()
+	} else {
+		// 7d: prefer quiz_profile_daily_stats per profile study-day window, with fallback to
+		// quiz_user_state for legacy rows created before daily stats existed.
+		type dailyRow struct {
+			dayYmd   string
+			attempts int
+			correct  int
+		}
+		dailyByProfile := make(map[string][]dailyRow, len(profiles))
+		earliestYmd := time.Unix(now-8*fsrsDaySeconds, 0).Format(qv2DayLayout)
+		dRows, err := db.QueryContext(ctx,
+			`SELECT profile_id, day_ymd, COALESCE(attempts, 0), COALESCE(correct_count, 0)
+			   FROM quiz_profile_daily_stats
+			  WHERE day_ymd >= ?`, earliestYmd)
+		if err != nil {
+			return nil, err
+		}
+		for dRows.Next() {
+			var id, ymd string
+			var att, corr int
+			if err := dRows.Scan(&id, &ymd, &att, &corr); err != nil {
+				dRows.Close()
+				return nil, err
+			}
+			dailyByProfile[id] = append(dailyByProfile[id], dailyRow{dayYmd: ymd, attempts: att, correct: corr})
+		}
+		dRows.Close()
+
+		state7d := make(map[string]statAgg, len(profiles))
+		sRows, err := db.QueryContext(ctx,
+			`SELECT profile_id, COUNT(*),
+			        COALESCE(SUM(attempt_count), 0),
+			        COALESCE(SUM(CASE WHEN wrong_count > 0 THEN wrong_count WHEN last_correct = 0 THEN 1 ELSE 0 END), 0)
+			   FROM quiz_user_state
+			  WHERE attempt_count > 0 AND updated_at >= ?
+			  GROUP BY profile_id`, now-7*fsrsDaySeconds)
+		if err != nil {
+			return nil, err
+		}
+		for sRows.Next() {
+			var id string
+			var done, attempts, wrong int
+			if err := sRows.Scan(&id, &done, &attempts, &wrong); err != nil {
+				sRows.Close()
+				return nil, err
+			}
+			state7d[id] = statAgg{
+				done:          done,
+				correct:       max(0, attempts-wrong),
+				totalAttempts: attempts,
+			}
+		}
+		sRows.Close()
+
+		for _, p := range profiles {
+			rh := refreshHours[p.profileID]
+			startYmd, _, _ := qv2StudyDayBounds(now-6*fsrsDaySeconds, rh)
+			var dailyAttempts, dailyCorrect int
+			for _, dr := range dailyByProfile[p.profileID] {
+				if dr.dayYmd >= startYmd {
+					dailyAttempts += dr.attempts
+					dailyCorrect += dr.correct
+				}
+			}
+			st := state7d[p.profileID]
+			if dailyAttempts > 0 {
+				done := st.done
+				if done == 0 {
+					done = dailyAttempts
+				}
+				stats[p.profileID] = statAgg{
+					done:          done,
+					correct:       dailyCorrect,
+					totalAttempts: dailyAttempts,
+				}
+			} else if st.done > 0 {
+				stats[p.profileID] = st
+			}
+		}
 	}
-	rows.Close()
 
 	all := make([]qv2LeaderboardRow, 0, len(profiles))
 	for _, p := range profiles {
 		st := stats[p.profileID]
-		row := qv2LeaderboardRow{profile: p, nickname: nicknames[p.profileID], done: st[0], correct: st[1]}
+		row := qv2LeaderboardRow{
+			profile:       p,
+			nickname:      nicknames[p.profileID],
+			done:          st.done,
+			correct:       st.correct,
+			totalAttempts: st.totalAttempts,
+		}
+		if row.totalAttempts > 0 {
+			row.accuracy = float64(row.correct) / float64(row.totalAttempts)
+		}
 		if row.done > 0 {
-			row.accuracy = float64(row.correct) / float64(row.done)
+			row.todayPlanTarget, row.todayPlanDone, row.todayPlanCompleted, row.hasActivePlan =
+				s.qv2ProfilePlanProgress(ctx, p.profileID, now, refreshHours[p.profileID])
 		}
 		all = append(all, row)
 	}
@@ -5478,16 +6116,21 @@ func (s *QuizV2Service) GetLeaderboard(ctx context.Context, currentProfileID, ra
 			entryRank = rank
 		}
 		entry := dto.QuizLeaderboardEntryDTO{
-			Rank:         entryRank,
-			DisplayName:  qv2LeaderboardDisplayName(row.nickname, row.profile.slot, row.profile.maskedKey),
-			MaskedKey:    row.profile.maskedKey,
-			Nickname:     row.nickname,
-			Slot:         row.profile.slot,
-			DoneCount:    row.done,
-			CorrectCount: row.correct,
-			Accuracy:     row.accuracy,
-			Qualified:    qualified,
-			IsMe:         row.profile.profileID == currentProfileID,
+			Rank:               entryRank,
+			DisplayName:        qv2LeaderboardDisplayName(row.nickname, row.profile.slot, row.profile.maskedKey),
+			MaskedKey:          row.profile.maskedKey,
+			Nickname:           row.nickname,
+			Slot:               row.profile.slot,
+			DoneCount:          row.done,
+			CorrectCount:       row.correct,
+			TotalAttempts:      row.totalAttempts,
+			Accuracy:           row.accuracy,
+			Qualified:          qualified,
+			IsMe:               row.profile.profileID == currentProfileID,
+			TodayPlanTarget:    row.todayPlanTarget,
+			TodayPlanDone:      row.todayPlanDone,
+			TodayPlanCompleted: row.todayPlanCompleted,
+			HasActivePlan:      row.hasActivePlan,
 		}
 		out.Items = append(out.Items, entry)
 		if entry.IsMe {
@@ -5500,13 +6143,18 @@ func (s *QuizV2Service) GetLeaderboard(ctx context.Context, currentProfileID, ra
 		// The caller has not answered a question yet, so it is not in Items; Me still has to
 		// carry its identity and a zero rank.
 		// 调用者还没做过题，因此不在 Items 中；Me 仍要带上它的身份与 0 名次。
+		meTarget, meDone, meCompleted, meHasPlan := s.qv2ProfilePlanProgress(ctx, currentProfileID, now, refreshHours[currentProfileID])
 		out.Me = &dto.QuizLeaderboardEntryDTO{
-			Rank:        0,
-			DisplayName: qv2LeaderboardDisplayName(nicknames[currentProfileID], meProfile.slot, meProfile.maskedKey),
-			MaskedKey:   meProfile.maskedKey,
-			Nickname:    nicknames[currentProfileID],
-			Slot:        meProfile.slot,
-			IsMe:        true,
+			Rank:               0,
+			DisplayName:        qv2LeaderboardDisplayName(nicknames[currentProfileID], meProfile.slot, meProfile.maskedKey),
+			MaskedKey:          meProfile.maskedKey,
+			Nickname:           nicknames[currentProfileID],
+			Slot:               meProfile.slot,
+			IsMe:               true,
+			TodayPlanTarget:    meTarget,
+			TodayPlanDone:      meDone,
+			TodayPlanCompleted: meCompleted,
+			HasActivePlan:      meHasPlan,
 		}
 	}
 	return out, nil
