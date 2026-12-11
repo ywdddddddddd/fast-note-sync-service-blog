@@ -348,6 +348,37 @@ const Q4 = {
   userState: { qid: 'q4', status: 0, isFavorite: false, isWrongBook: false, noteText: '' }
 };
 
+/* 新 3 库的 A3/A4 有两种形状：带共用病例前缀的（Q5）和源导出里丢了 group 的（Q6）。
+   Q7 是 A2 单题，用来证明那条提示只认 A3/A4。 */
+const Q5 = {
+  qid: 'q5', rawId: 'r5', bankKey: 'final', subjectId: 'F11', subjectName: '医学细胞生物学',
+  chapterId: 'F111', chapterName: '第一章 绪论', typeStr: 'A3/A4型题', qMode: 1,
+  stem: '该患者最可能的诊断是？', options: [opt('A', '牙髓炎'), opt('B', '牙周炎')],
+  answer: 'A', explanation: '结合病史判断。', restoreText: '', outlineText: '',
+  sortOrder: 5, groupSeq: 1, difficulty: 2, dupSchoolCount: 1, dupSchools: [],
+  group: {
+    groupKey: 'g9', groupType: 'a3a4', sharedStem: '患者男，35 岁，右下后牙痛三天。',
+    sharedOptions: [], totalInGroup: 2
+  },
+  userState: { qid: 'q5', status: 0, isFavorite: false, isWrongBook: false, noteText: '' }
+};
+const Q6 = {
+  qid: 'q6', rawId: 'r6', bankKey: 'final', subjectId: 'F11', subjectName: '医学细胞生物学',
+  chapterId: 'F111', chapterName: '第一章 绪论', typeStr: 'A3/A4型题', qMode: 1,
+  stem: '该患者下一步应做什么检查？', options: [opt('A', 'X 线片'), opt('B', 'CT')],
+  answer: 'A', explanation: '先拍片。', restoreText: '', outlineText: '',
+  sortOrder: 6, groupSeq: 0, difficulty: 2, dupSchoolCount: 1, dupSchools: [],
+  userState: { qid: 'q6', status: 0, isFavorite: false, isWrongBook: false, noteText: '' }
+};
+const Q7 = {
+  qid: 'q7', rawId: 'r7', bankKey: 'final', subjectId: 'F11', subjectName: '医学细胞生物学',
+  chapterId: 'F111', chapterName: '第一章 绪论', typeStr: 'A2型题', qMode: 1,
+  stem: '该患者最可能的诊断是？', options: [opt('A', '牙髓炎'), opt('B', '牙周炎')],
+  answer: 'A', explanation: 'A2 是单个降级题。', restoreText: '', outlineText: '',
+  sortOrder: 7, groupSeq: 0, difficulty: 2, dupSchoolCount: 1, dupSchools: [],
+  userState: { qid: 'q7', status: 0, isFavorite: false, isWrongBook: false, noteText: '' }
+};
+
 const PLAN = {
   planId: 'plan-1', name: '真实题库 · 跨库计划',
   scope: { banks: [], subjects: ['63'], chapters: [] },
@@ -360,10 +391,15 @@ const PLAN = {
 
 const BOOT = {
   available: true, gateEnabled: false, profileHint: 'abcdef12',
+  /* 6 大题库，顺序就是产品口径。首库是 final 而不是 kaoyan：S.bank 的初值必须能在
+     列表里找到，否则章节页会对着一个不存在的库画「读取目录」。 */
   banks: [
-    { bankKey: 'kaoyan', name: '考研考点题库', subjectLabel: '学科', chapterLabel: '章节', questionCount: 2550, doneCount: 0, correctCount: 0, wrongCount: 0 },
-    { bankKey: 'school', name: '院校真题', subjectLabel: '院校', chapterLabel: '年份', questionCount: 24202, doneCount: 0, correctCount: 0, wrongCount: 0 },
-    { bankKey: 'assistant', name: '口腔执业助理', subjectLabel: '学科', chapterLabel: '章节', questionCount: 9032, doneCount: 0, correctCount: 0, wrongCount: 0 }
+    { bankKey: 'final', name: '口腔专业期末考试题', subjectLabel: '大类', chapterLabel: '章节', questionCount: 1200, doneCount: 0, correctCount: 0, wrongCount: 0 },
+    { bankKey: 'kaoyan', name: '考研考点分类题', subjectLabel: '学科', chapterLabel: '章节', questionCount: 2550, doneCount: 0, correctCount: 0, wrongCount: 0 },
+    { bankKey: 'school', name: '历年考研院校真题', subjectLabel: '院校', chapterLabel: '年份', questionCount: 24202, doneCount: 0, correctCount: 0, wrongCount: 0 },
+    { bankKey: 'assistant', name: '口腔执业助理考试题', subjectLabel: '学科', chapterLabel: '章节', questionCount: 9032, doneCount: 0, correctCount: 0, wrongCount: 0 },
+    { bankKey: 'practitioner', name: '口腔执业医师考试题', subjectLabel: '年份', chapterLabel: '单元', questionCount: 6000, doneCount: 0, correctCount: 0, wrongCount: 0 },
+    { bankKey: 'attending', name: '口腔医学综合主治考试题', subjectLabel: '学科', chapterLabel: '章节', questionCount: 3000, doneCount: 0, correctCount: 0, wrongCount: 0 }
   ],
   prefs: {
     autoNext: false, shuffleOptions: false, fontSize: 'md', reciteDefault: false, activePlanId: 'plan-1',
@@ -374,8 +410,31 @@ const BOOT = {
 };
 
 const TREES_BY_BANK = {
-  kaoyan: {
+  /* 3 层库：大类 → 学科 → 章节。两个学科各两个章节，反选拆分才有兄弟可拆。 */
+  final: {
     bank: BOOT.banks[0],
+    nodes: [{
+      nodeId: 'F1', bankKey: 'final', parentId: '', title: '大一期末', identityId: 'F1',
+      level: 1, sortOrder: 1, questionCount: 400, doneCount: 0, correctCount: 0, wrongCount: 0,
+      children: [{
+        nodeId: 'F11', bankKey: 'final', parentId: 'F1', title: '医学细胞生物学', identityId: 'F11',
+        level: 2, sortOrder: 1, questionCount: 200, doneCount: 0, correctCount: 0, wrongCount: 0,
+        children: [
+          { nodeId: 'F111', bankKey: 'final', parentId: 'F11', title: '第一章 绪论', identityId: 'F111', level: 3, sortOrder: 1, questionCount: 80, doneCount: 0, correctCount: 0, wrongCount: 0 },
+          { nodeId: 'F112', bankKey: 'final', parentId: 'F11', title: '第二章 细胞膜', identityId: 'F112', level: 3, sortOrder: 2, questionCount: 120, doneCount: 0, correctCount: 0, wrongCount: 0 }
+        ]
+      }, {
+        nodeId: 'F12', bankKey: 'final', parentId: 'F1', title: '口腔解剖生理学', identityId: 'F12',
+        level: 2, sortOrder: 2, questionCount: 200, doneCount: 0, correctCount: 0, wrongCount: 0,
+        children: [
+          { nodeId: 'F121', bankKey: 'final', parentId: 'F12', title: '第一章 牙体解剖', identityId: 'F121', level: 3, sortOrder: 1, questionCount: 90, doneCount: 0, correctCount: 0, wrongCount: 0 },
+          { nodeId: 'F122', bankKey: 'final', parentId: 'F12', title: '第二章 颌面部', identityId: 'F122', level: 3, sortOrder: 2, questionCount: 110, doneCount: 0, correctCount: 0, wrongCount: 0 }
+        ]
+      }]
+    }]
+  },
+  kaoyan: {
+    bank: BOOT.banks[1],
     nodes: [{
       nodeId: '63', bankKey: 'kaoyan', parentId: '', title: '口腔颌面外科学', identityId: '63',
       level: 1, sortOrder: 1, questionCount: 535, doneCount: 0, correctCount: 0, wrongCount: 0,
@@ -386,7 +445,7 @@ const TREES_BY_BANK = {
     }]
   },
   school: {
-    bank: BOOT.banks[1],
+    bank: BOOT.banks[2],
     nodes: [{
       nodeId: '11', bankKey: 'school', parentId: '', title: '安徽医科大学', identityId: '11',
       level: 1, sortOrder: 1, questionCount: 120, doneCount: 0, correctCount: 0, wrongCount: 0,
@@ -397,13 +456,51 @@ const TREES_BY_BANK = {
     }]
   },
   assistant: {
-    bank: BOOT.banks[2],
+    bank: BOOT.banks[3],
     nodes: [{
       nodeId: '302022-4', bankKey: 'assistant', parentId: '', title: '第4站', identityId: '302022-4',
       level: 1, sortOrder: 1, questionCount: 80, doneCount: 0, correctCount: 0, wrongCount: 0,
       children: [{
         nodeId: '302022-4015', bankKey: 'assistant', parentId: '302022-4', title: '病例分析（牙体牙髓）', identityId: '302022-4015',
         level: 2, sortOrder: 1, questionCount: 20, doneCount: 0, correctCount: 0, wrongCount: 0
+      }]
+    }]
+  },
+  /* 执医历年真题：年份刷题 → 年份 → 单元。模拟考场按这棵树组整年卷或单单元卷。 */
+  practitioner: {
+    bank: BOOT.banks[4],
+    nodes: [{
+      nodeId: 'P1', bankKey: 'practitioner', parentId: '', title: '年份刷题', identityId: 'P1',
+      level: 1, sortOrder: 1, questionCount: 1042, doneCount: 0, correctCount: 0, wrongCount: 0,
+      children: [{
+        nodeId: 'P2025', bankKey: 'practitioner', parentId: 'P1', title: '2025', identityId: 'P2025',
+        level: 2, sortOrder: 1, questionCount: 600, doneCount: 0, correctCount: 0, wrongCount: 0,
+        children: [
+          { nodeId: 'P2025-1', bankKey: 'practitioner', parentId: 'P2025', title: '第一单元', identityId: 'P2025-1', level: 3, sortOrder: 1, questionCount: 150, doneCount: 0, correctCount: 0, wrongCount: 0 },
+          { nodeId: 'P2025-2', bankKey: 'practitioner', parentId: 'P2025', title: '第二单元', identityId: 'P2025-2', level: 3, sortOrder: 2, questionCount: 150, doneCount: 0, correctCount: 0, wrongCount: 0 },
+          { nodeId: 'P2025-3', bankKey: 'practitioner', parentId: 'P2025', title: '第三单元', identityId: 'P2025-3', level: 3, sortOrder: 3, questionCount: 150, doneCount: 0, correctCount: 0, wrongCount: 0 },
+          { nodeId: 'P2025-4', bankKey: 'practitioner', parentId: 'P2025', title: '第四单元', identityId: 'P2025-4', level: 3, sortOrder: 4, questionCount: 150, doneCount: 0, correctCount: 0, wrongCount: 0 }
+        ]
+      }, {
+        nodeId: 'P2024', bankKey: 'practitioner', parentId: 'P1', title: '2024', identityId: 'P2024',
+        level: 2, sortOrder: 2, questionCount: 442, doneCount: 0, correctCount: 0, wrongCount: 0,
+        children: [
+          { nodeId: 'P2024-1', bankKey: 'practitioner', parentId: 'P2024', title: '第一单元', identityId: 'P2024-1', level: 3, sortOrder: 1, questionCount: 110, doneCount: 0, correctCount: 0, wrongCount: 0 },
+          { nodeId: 'P2024-2', bankKey: 'practitioner', parentId: 'P2024', title: '第二单元', identityId: 'P2024-2', level: 3, sortOrder: 2, questionCount: 110, doneCount: 0, correctCount: 0, wrongCount: 0 },
+          { nodeId: 'P2024-3', bankKey: 'practitioner', parentId: 'P2024', title: '第三单元', identityId: 'P2024-3', level: 3, sortOrder: 3, questionCount: 110, doneCount: 0, correctCount: 0, wrongCount: 0 },
+          { nodeId: 'P2024-4', bankKey: 'practitioner', parentId: 'P2024', title: '第四单元', identityId: 'P2024-4', level: 3, sortOrder: 4, questionCount: 112, doneCount: 0, correctCount: 0, wrongCount: 0 }
+        ]
+      }]
+    }]
+  },
+  attending: {
+    bank: BOOT.banks[5],
+    nodes: [{
+      nodeId: 'A1', bankKey: 'attending', parentId: '', title: '基础知识', identityId: 'A1',
+      level: 1, sortOrder: 1, questionCount: 500, doneCount: 0, correctCount: 0, wrongCount: 0,
+      children: [{
+        nodeId: 'A11', bankKey: 'attending', parentId: 'A1', title: '口腔组织病理学', identityId: 'A11',
+        level: 2, sortOrder: 1, questionCount: 200, doneCount: 0, correctCount: 0, wrongCount: 0
       }]
     }]
   }
@@ -552,6 +649,8 @@ function fetchShim(path, opt) {
     const status = qsParam(path, 'status');
     const qmodes = qsParam(path, 'q_modes');
     let items = [Q1, Q2, Q3, Q4];
+    /* 章节 final/F111 专门给三条 A3/A4 形状：带病例、丢病例、A2 单题。 */
+    if (qsParam(path, 'scope_key') === 'chapter:final:F111') { items = [Q5, Q6, Q7]; }
     if (status === 'high_freq') { items = [Q1]; }
     else if (mode === 'wrong') { items = [Q3]; }
     else if (mode === 'favorite') { items = [Q1]; }
@@ -697,7 +796,7 @@ function menuClick(needle) {
   /* ── 1. the new random-20 home + mechanical gear icon + 6-item bottom nav ── */
   assert(text().indexOf('每日随机') >= 0, 'the home renders the 每日随机 eyebrow');
   assert(text().indexOf('随机 20 题') >= 0, 'the home renders 随机 20 题 title');
-  assert(text().indexOf('全库 35,784 题') >= 0, 'the home summarizes total questions in scope');
+  assert(text().indexOf('全库 45,984 题') >= 0, 'the home summarizes total questions in scope');
   assert(text().indexOf('修改范围') >= 0, 'the home renders 修改范围 button');
   assert(text().indexOf('开始随机 20 题') >= 0, 'the home renders 开始随机 20 题 CTA');
   assert(one('#qz-mig') === null, 'no migration banner is created when there is no old wrong book');
@@ -715,23 +814,23 @@ function menuClick(needle) {
   /* ── 2. random scope dialog: collapsible 3-bank tree + save prefs + random session ── */
   clickText('.qz-btn', '修改范围'); await flush(10);
   assert(text().indexOf('修改随机范围') >= 0, 'the random scope dialog opened');
-  eq(count('.qz-tree-group'), 3, 'the random scope tree renders 3 top-level banks');
+  eq(count('.qz-tree-group'), 6, 'the random scope tree renders 6 top-level banks');
   (function () {
     var bankRows = all('.qz-tree-row.is-bank');
     var bodies = all('.qz-tree-group').map(function (g) { return g.querySelector('.qz-tree-body'); });
-    eq(bankRows.length, 3, 'there are 3 bank header rows');
+    eq(bankRows.length, 6, 'there are 6 bank header rows');
     assert(bankRows.every(function (r) { return r.querySelector('.qz-caret').getAttribute('aria-expanded') === 'false'; }),
-      'all 3 banks start collapsed by default');
+      'all 6 banks start collapsed by default');
     assert(bodies.every(function (b) { return b && b.hidden === true; }),
-      'all 3 bank subtrees are hidden when collapsed');
-    bankRows[0].querySelector('.qz-caret').click();
-    assert(bankRows[0].querySelector('.qz-caret').getAttribute('aria-expanded') === 'true',
-      'clicking bank 1 caret expands bank 1');
-    assert(bodies[0].hidden === false && bodies[1].hidden === true && bodies[2].hidden === true,
-      'only bank 1 opened while banks 2 and 3 stayed collapsed');
+      'all 6 bank subtrees are hidden when collapsed');
+    bankRows[1].querySelector('.qz-caret').click();
+    assert(bankRows[1].querySelector('.qz-caret').getAttribute('aria-expanded') === 'true',
+      'clicking the kaoyan caret expands that bank');
+    assert(bodies[1].hidden === false && bodies[0].hidden === true && bodies[2].hidden === true,
+      'only the kaoyan bank opened while the others stayed collapsed');
   })();
   (function () {
-    var subjectRow = all('.qz-tree-row.is-l2')[0];
+    var subjectRow = all('.qz-tree-group')[1].querySelector('.qz-tree-row.is-l2');
     var subjectCb = subjectRow.querySelector('input');
     subjectCb.checked = true;
     subjectCb.dispatch('change', { target: subjectCb });
@@ -774,6 +873,188 @@ function menuClick(needle) {
   eq(doc.documentElement.dataset.qzFont, 'md', 'the chosen size lands on the html dataset');
   clickText('.qz-btn', '完成'); await flush(2);
 
+  /* ── 3.5 章节刷题：6 库顺序 + 3 层目录树 + 整科开刷 ── */
+  clickText('.qz-tab', '章节刷题'); await flush(10);
+  eq(count('.qz-bank'), 6, '章节刷题 renders all 6 bank cards');
+  (function () {
+    var names = all('.qz-bank-t').map(function (n) { return n.textContent; });
+    eq(names.join('|'),
+      '口腔专业期末考试题|考研考点分类题|历年考研院校真题|口腔执业助理考试题|口腔执业医师考试题|口腔医学综合主治考试题',
+      'the 6 banks follow the product order');
+  })();
+  clickText('.qz-bank', '口腔专业期末考试题'); await flush(10);
+  assert(one('.qz-bank.is-on').textContent.indexOf('口腔专业期末考试题') >= 0,
+    'clicking a bank card selects it');
+  (function () {
+    var h = byText('.qz-acc-h', '大一期末')[0];
+    assert(h !== null, 'the 3-level L1 root renders as an accordion header');
+    eq(h.getAttribute('aria-expanded'), 'false', 'the 3-level L1 starts collapsed');
+    var body = h.parentNode.querySelector('.qz-acc-b');
+    assert(body && body.hidden === true, 'the L1 subtree stays hidden until expanded');
+  })();
+  byText('.qz-acc-h', '大一期末')[0].click(); await flush(4);
+  eq(byText('.qz-acc-h', '大一期末')[0].getAttribute('aria-expanded'), 'true',
+    'clicking the L1 header expands it');
+  eq(byText('.qz-node-act', '整科开刷').length, 2, 'both L2 subjects carry a 整科开刷 key');
+  (function () {
+    var sub = byText('.qz-node.is-group', '医学细胞生物学')[0];
+    assert(sub !== null, 'the L2 subject renders as its own group row');
+    eq(sub.querySelector('.qz-node-h').getAttribute('aria-expanded'), 'false',
+      'the L2 subject starts collapsed');
+  })();
+  byText('.qz-node.is-group', '医学细胞生物学')[0].querySelector('.qz-node-h').click(); await flush(4);
+  eq(byText('.qz-node.is-group', '医学细胞生物学')[0].querySelector('.qz-node-h').getAttribute('aria-expanded'), 'true',
+    'clicking the L2 row expands its chapters');
+  eq(byText('.qz-node', '第一章 绪论').length, 1, 'the L3 chapter renders as a leaf row');
+  clickText('.qz-node', '第一章 绪论'); await flush(12);
+  (function () {
+    var req = lastReq('/quiz/questions');
+    assert(req !== null, 'opening an L3 leaf requested questions');
+    eq(qsParam(req.path, 'chapter_id'), 'F111', 'an L3 leaf opens by chapter_id');
+    eq(qsParam(req.path, 'subject_id'), 'F11', 'an L3 leaf carries its parent subject_id');
+  })();
+  /* A3/A4 缺共用病例前缀时的轻量提示：有 group 不显示，没有才显示，A2 单题永不显示。 */
+  assert(byText('.qz-case-hint', '未含共用病例前缀').length === 0,
+    'an A3/A4 question that still carries its shared case shows no hint');
+  assert(text().indexOf('患者男，35 岁') >= 0, 'the shared case is rendered above the stem');
+  clickText('.qz-btn', '下一题'); await flush(8);
+  assert(byText('.qz-case-hint', '未含共用病例前缀').length === 1,
+    'an A3/A4 question whose export lost the shared case shows the hint');
+  clickText('.qz-btn', '下一题'); await flush(8);
+  assert(byText('.qz-case-hint', '未含共用病例前缀').length === 0,
+    'an A2 question never shows the A3/A4 hint');
+  iconBtn('退出刷题').click(); await flush(10);
+  clickText('.qz-node-act', '整科开刷'); await flush(12);
+  (function () {
+    var req = lastReq('/quiz/questions');
+    eq(qsParam(req.path, 'subject_id'), 'F11', '整科开刷 sends the subject id');
+    eq(qsParam(req.path, 'chapter_id'), '', '整科开刷 never sends a chapter id');
+  })();
+  iconBtn('退出刷题').click(); await flush(10);
+  clickText('.qz-back', '返回首页'); await flush(8);
+
+  /* ── 3.6 范围树：勾 L1 再反选一个 L3 叶子，拆分后作用域依然精确 ── */
+  clickText('.qz-btn', '修改范围'); await flush(10);
+  clickText('.qz-btn', '恢复全库'); await flush(8);
+  eq(count('.qz-tree-group'), 6, 'the scope tree renders all 6 banks');
+  assert(all('.qz-tree-row.is-bank').every(function (r) {
+    return r.querySelector('.qz-caret').getAttribute('aria-expanded') === 'false';
+  }), 'every bank is collapsed once the scope is empty');
+  all('.qz-tree-row.is-bank')[0].querySelector('.qz-caret').click(); await flush(2);
+  (function () {
+    var cb = all('.qz-tree-group')[0].querySelector('.qz-tree-row.is-l2').querySelector('input');
+    cb.checked = true;
+    cb.dispatch('change', { target: cb });
+  })();
+  await flush(8);
+  (function () {
+    var est = lastReq('/plans/estimate');
+    assert(est && est.body && est.body.scope, 'checking the L1 re-estimated the scope');
+    eq(est.body.scope.banks.length, 0, 'a partial selection keeps scope.banks empty');
+    eq(est.body.scope.subjects.join(','), 'F1', 'the L1 node id lands in scope.subjects');
+    eq(est.body.scope.chapters.length, 0, 'checking a whole L1 clears its explicit chapters');
+    eq(all('.qz-tree-row.is-bank')[0].querySelector('input').indeterminate, true,
+      'the bank shows a half tick while a descendant is checked');
+  })();
+  all('.qz-tree-group')[0].querySelector('.qz-tree-row.is-l2').querySelector('.qz-caret').click(); await flush(2);
+  (function () {
+    var sub = all('.qz-tree-group')[0].querySelectorAll('.qz-tree-row.is-l3')[0];
+    assert(sub !== null, 'the L2 subject row is rendered under the expanded L1');
+    eq(sub.querySelector('input').checked, true, 'a subject under a checked L1 shows as checked');
+  })();
+  (function () {
+    var leaf = all('.qz-tree-row.is-l4').filter(function (r) {
+      return r.textContent.indexOf('第二章 细胞膜') >= 0;
+    })[0];
+    assert(leaf !== null, 'the L3 chapter renders as an is-l4 row');
+    var cb = leaf.querySelector('input');
+    eq(cb.checked, true, 'a chapter under a checked L1 shows as checked');
+    cb.checked = false;
+    cb.dispatch('change', { target: cb });
+  })();
+  await flush(8);
+  (function () {
+    var est = lastReq('/plans/estimate');
+    eq(est.body.scope.banks.length, 0, 'unchecking one chapter never falls back to the whole bank');
+    eq(est.body.scope.subjects.join(','), 'F12', 'the split keeps the other subject whole');
+    eq(est.body.scope.chapters.join(','), 'F111', 'the split keeps the remaining chapter of the same subject');
+  })();
+  clickText('.qz-btn', '恢复全库'); await flush(8);
+  all('.qz-tree-row.is-bank')[0].querySelector('.qz-caret').click(); await flush(2);
+  (function () {
+    var leaf = all('.qz-tree-row.is-l4').filter(function (r) {
+      return r.textContent.indexOf('第一章 绪论') >= 0;
+    })[0];
+    var cb = leaf.querySelector('input');
+    cb.checked = true;
+    cb.dispatch('change', { target: cb });
+  })();
+  await flush(8);
+  (function () {
+    var est = lastReq('/plans/estimate');
+    eq(est.body.scope.chapters.join(','), 'F111', 'ticking one leaf puts only that leaf in chapters');
+    eq(est.body.scope.subjects.length, 0, 'ticking one leaf leaves subjects empty');
+    var l1cb = all('.qz-tree-group')[0].querySelector('.qz-tree-row.is-l2').querySelector('input');
+    eq(l1cb.indeterminate, true, 'the L1 shows a half tick when only one descendant is checked');
+    eq(l1cb.checked, false, 'a half-ticked L1 is not fully checked');
+  })();
+
+  /* 整库反选单章：banks 标记必须拆开，否则下一帧整库又把它勾回来。 */
+  clickText('.qz-btn', '恢复全库'); await flush(8);
+  (function () {
+    var bankCb = all('.qz-tree-row.is-bank')[0].querySelector('input');
+    bankCb.checked = true;
+    bankCb.dispatch('change', { target: bankCb });
+  })();
+  await flush(8);
+  (function () {
+    var est = lastReq('/plans/estimate');
+    eq(est.body.scope.banks.join(','), 'final', 'ticking the bank puts it in scope.banks');
+    var leaf = all('.qz-tree-row.is-l4').filter(function (r) {
+      return r.textContent.indexOf('第二章 细胞膜') >= 0;
+    })[0];
+    var cb = leaf.querySelector('input');
+    eq(cb.checked, true, 'a chapter under a whole bank shows as checked');
+    cb.checked = false;
+    cb.dispatch('change', { target: cb });
+  })();
+  await flush(8);
+  (function () {
+    var est = lastReq('/plans/estimate');
+    eq(est.body.scope.banks.length, 0, 'unchecking one chapter drops the whole-bank flag');
+    eq(est.body.scope.subjects.join(','), 'F12', 'the whole-bank split keeps the other subject whole');
+    eq(est.body.scope.chapters.join(','), 'F111', 'the whole-bank split keeps the remaining chapter');
+  })();
+
+  /* 整学科反选单章：学科标记同样要拆成兄弟章节。 */
+  clickText('.qz-btn', '恢复全库'); await flush(8);
+  (function () {
+    var sub = all('.qz-tree-row.is-l3').filter(function (r) {
+      return r.textContent.indexOf('医学细胞生物学') >= 0;
+    })[0];
+    var cb = sub.querySelector('input');
+    cb.checked = true;
+    cb.dispatch('change', { target: cb });
+  })();
+  await flush(8);
+  (function () {
+    var est = lastReq('/plans/estimate');
+    eq(est.body.scope.subjects.join(','), 'F11', 'ticking the subject puts it in scope.subjects');
+    var leaf = all('.qz-tree-row.is-l4').filter(function (r) {
+      return r.textContent.indexOf('第二章 细胞膜') >= 0;
+    })[0];
+    var cb = leaf.querySelector('input');
+    cb.checked = false;
+    cb.dispatch('change', { target: cb });
+  })();
+  await flush(8);
+  (function () {
+    var est = lastReq('/plans/estimate');
+    eq(est.body.scope.subjects.length, 0, 'unchecking one chapter drops the whole-subject flag');
+    eq(est.body.scope.chapters.join(','), 'F111', 'the whole-subject split keeps the remaining chapter');
+  })();
+  clickText('.qz-btn', '取消'); await flush(4);
+
   /* ── 4. 计划刷题 secondary view + top-right 详情 button ── */
   clickText('.qz-tab', '计划刷题'); await flush(8);
   assert(text().indexOf('真实题库 · 跨库计划') >= 0, 'the plan view renders the active plan name');
@@ -794,10 +1075,11 @@ function menuClick(needle) {
   assert(text().indexOf('学习计划') >= 0, 'the plan picker opened');
   clickText('.qz-btn', '编辑当前计划'); await flush(10);
   (function () {
-    /* PLAN has subjects: ['63'] in kaoyan, so kaoyan auto-expands while school & assistant stay collapsed. */
+    /* PLAN has subjects: ['63'] in kaoyan, so kaoyan (index 1 of the 6 banks) auto-expands
+       while the other five stay collapsed. */
     var bankCarets = all('.qz-tree-row.is-bank').map(function (r) { return r.querySelector('.qz-caret'); });
-    eq(bankCarets[0].getAttribute('aria-expanded'), 'true', 'editing plan auto-expands bank with selected subject');
-    eq(bankCarets[1].getAttribute('aria-expanded'), 'false', 'unrelated bank 2 stays collapsed');
+    eq(bankCarets[0].getAttribute('aria-expanded'), 'false', 'the first bank has no selection and stays collapsed');
+    eq(bankCarets[1].getAttribute('aria-expanded'), 'true', 'editing plan auto-expands the bank with the selected subject');
     eq(bankCarets[2].getAttribute('aria-expanded'), 'false', 'unrelated bank 3 stays collapsed');
     var skipCb = one('#qz-skip-tomorrow');
     assert(skipCb && skipCb.checked === true, 'edit plan echoes skipTomorrowOnFirstRight true');
@@ -820,7 +1102,7 @@ function menuClick(needle) {
     bankCb.dispatch('change', { target: bankCb });
   })();
   await flush(6);
-  var subjectRow = all('.qz-tree-row.is-l2')[0];
+  var subjectRow = all('.qz-tree-group')[1].querySelector('.qz-tree-row.is-l2');
   var subjectCb = subjectRow.querySelector('input');
   subjectCb.checked = true;
   subjectCb.dispatch('change', { target: subjectCb }); await flush(6);
@@ -1110,6 +1392,63 @@ function menuClick(needle) {
   clickText('.qz-tab', '模拟考场'); await flush(8);
   assert(text().indexOf('院校真题整卷') >= 0, 'the exam view renders');
   assert(text().indexOf('历史模考') >= 0, 'the exam history card renders');
+  assert(text().indexOf('执医历年真题') >= 0, 'the exam view renders the practitioner paper entry');
+  clickText('.qz-exam-opt', '执医历年真题'); await flush(12);
+  (function () {
+    var dlg = all('.qz-dialog').pop();
+    var sel = dlg.querySelector('.qz-select');
+    assert(sel !== null, 'the practitioner dialog renders a year select');
+    eq(sel.children.length, 2, 'the year select lists both years');
+    eq(sel.children[0].textContent, '2025（600 题）', 'the year option prints the year and its count');
+    eq(sel.children[1].textContent, '2024（442 题）', 'the older year is listed too');
+    eq(dlg.querySelectorAll('.qz-pill').filter(function (n) {
+      return n.textContent.indexOf('全套 4 单元（整年）') >= 0;
+    }).length, 1, 'the whole-year pill is offered first');
+  })();
+  (function () {
+    var dlg = all('.qz-dialog').pop();
+    var go = dlg.querySelectorAll('.qz-btn').filter(function (n) {
+      return n.textContent.indexOf('开始考试') >= 0;
+    });
+    eq(go.length, 1, 'the practitioner dialog has exactly one start key');
+    go[0].click();
+  })();
+  await flush(12);
+  (function () {
+    var req = lastReq('/quiz/exam/start');
+    assert(req !== null, 'the practitioner paper started');
+    eq(req.body.mode, 'practitioner', 'the paper starts in practitioner mode');
+    eq(req.body.bank, 'practitioner', 'the paper is drawn from the practitioner bank');
+    eq(req.body.subjectId, 'P2025', 'the whole-year paper sends the year node as subjectId');
+    eq(req.body.chapterId, '', 'the whole-year paper sends no chapterId');
+    eq(req.body.durationMin, 240, 'the whole-year paper runs 240 minutes');
+  })();
+  iconBtn('退出刷题').click(); await flush(10);
+  clickText('.qz-exam-opt', '执医历年真题'); await flush(12);
+  (function () {
+    var dlg = all('.qz-dialog').pop();
+    var pills = dlg.querySelectorAll('.qz-pill').filter(function (n) {
+      return n.textContent.indexOf('第二单元') >= 0;
+    });
+    eq(pills.length, 1, 'the default year renders one pill per unit');
+    pills[0].click();
+  })();
+  await flush(4);
+  (function () {
+    var dlg = all('.qz-dialog').pop();
+    var go = dlg.querySelectorAll('.qz-btn').filter(function (n) {
+      return n.textContent.indexOf('开始考试') >= 0;
+    });
+    go[0].click();
+  })();
+  await flush(12);
+  (function () {
+    var req = lastReq('/quiz/exam/start');
+    eq(req.body.subjectId, 'P2025', 'a single unit still sends its year as subjectId');
+    eq(req.body.chapterId, 'P2025-2', 'a single unit sends the unit node as chapterId');
+    eq(req.body.durationMin, 120, 'a single unit runs 120 minutes');
+  })();
+  iconBtn('退出刷题').click(); await flush(10);
   clickText('.qz-exam-opt', '自定义模考'); await flush(4);
   clickText('.qz-btn', '开始考试'); await flush(12);
   assert(doc.body.classList.contains('qz-immersive') === true, 'the exam runs in the immersive shell');
@@ -1249,8 +1588,8 @@ func TestQuizV2ScriptUsesTheFontScaleNotInlineSizes(t *testing.T) {
 			t.Errorf("blogQuizV2Script never mentions %q", want)
 		}
 	}
-	if blogQuizV2AssetVer != "q8" {
-		t.Errorf("blogQuizV2AssetVer = %q, want q8", blogQuizV2AssetVer)
+	if blogQuizV2AssetVer != "q9" {
+		t.Errorf("blogQuizV2AssetVer = %q, want q9", blogQuizV2AssetVer)
 	}
 	if strings.Contains(blogQuizV2Script, "M12 2.6v3.1") {
 		t.Error("blogQuizV2Script still carries the old sun-ray gear icon path")

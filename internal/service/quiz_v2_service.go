@@ -85,11 +85,36 @@ const (
 const qv2SessionTTLSeconds int64 = 180 * 86400
 
 const (
-	qv2DayLayout      = "2006-01-02"
-	qv2CandidateLimit = 50000
+	qv2DayLayout = "2006-01-02"
+	// qv2CandidateLimit caps the candidate qid read. It must stay above the whole bank: a scope
+	// that silently stops at the cap would make "随机 20 题" draw from the first 50k questions
+	// only, and a plan would under-count its own range without saying so. The shipped bank is
+	// ~36k rows today and the target is a full 150k+ library, so the cap is set well past it.
+	//
+	// qv2CandidateLimit 是候选 qid 读取的上限。它必须高于整库：一个悄悄停在上限的范围会让
+	// 「随机 20 题」只从最前面五万题里抽，计划也会无声地少算自己的范围。现网题库约 3.6 万行，
+	// 目标是 15 万+ 的全库，因此上限设得远高于它。
+	qv2CandidateLimit = 300000
 	qv2DefaultLimit   = 20
 	qv2MaxLimit       = 200
 	qv2ChunkSize      = 400
+)
+
+const (
+	// qv2BankCheckInterval is how often a live bank handle re-stats its file. Two seconds keeps a
+	// hot reload visible almost immediately while costing one stat per two seconds instead of one
+	// per query.
+	//
+	// qv2BankCheckInterval 是已打开的题库句柄重新 stat 文件的间隔。两秒让热重载几乎立刻生效，
+	// 代价是每两秒一次 stat，而不是每次查询一次。
+	qv2BankCheckInterval = 2 * time.Second
+	// qv2BankCloseDelay is how long the replaced handle stays open. In-flight queries on the old
+	// connection keep running to completion, so a reload never fails a request that was already
+	// reading the previous bank.
+	//
+	// qv2BankCloseDelay 是被替换句柄保持打开的时长。旧连接上正在进行的查询会跑完，
+	// 因此热重载绝不会让一个已经在读旧题库的请求失败。
+	qv2BankCloseDelay = 30 * time.Second
 )
 
 // ErrQuizPlanNotFound is returned when a requested study plan does not exist for this profile.
@@ -99,19 +124,26 @@ var ErrQuizPlanNotFound = errors.New("quiz v2: plan not found")
 
 // QuizV2Service is the practice engine. It is safe for concurrent use: the user database is
 // limited to one connection (SQLite allows a single writer anyway), and the bank connection is
-// guarded by bankMu because it is opened lazily and may be reopened when a deployment drops a
-// new bank file in place.
+// guarded by bankMu because it is opened lazily, may be reopened when a deployment drops a new
+// bank file in place, and owns the directory-tree index built alongside it.
 //
 // QuizV2Service 是练习引擎。它可并发使用：用户库限制为单连接（SQLite 本就只允许一个写者），
-// 题库连接由 bankMu 保护，因为它是懒加载的，且部署替换题库文件后可能重新打开。
+// 题库连接由 bankMu 保护，因为它是懒加载的、部署替换题库文件后可能重新打开，并拥有随它一起
+// 构建的目录树索引。
 type QuizV2Service struct {
 	cfg        *config.BlogConfig
 	signSecret string
 	logger     *zap.Logger
 
-	bankMu  sync.Mutex
-	bankDB  *sql.DB
-	qidBank map[string]string // qid -> bank_key, built once per bank connection
+	bankMu        sync.Mutex
+	bankDB        *sql.DB
+	bankRetired   []*sql.DB         // replaced handles still serving in-flight queries
+	bankPath      string            // file the open handle was opened from
+	bankModTime   time.Time         // its mtime when opened, to notice an atomic replacement
+	bankSize      int64             // its size when opened, for the same reason
+	bankCheckedAt time.Time         // when the file was last stat'ed
+	qidBank       map[string]string // qid -> bank_key, built once per bank connection
+	nodeCache     *qv2NodeIndex     // directory tree of the open bank, built with it
 
 	userMu  sync.Mutex
 	userDB  *sql.DB
@@ -157,7 +189,18 @@ func (s *QuizV2Service) Close() error {
 		}
 		s.bankDB = nil
 		s.qidBank = nil
+		s.nodeCache = nil
+		s.bankPath = ""
+		s.bankModTime = time.Time{}
+		s.bankSize = 0
+		s.bankCheckedAt = time.Time{}
 	}
+	for _, retired := range s.bankRetired {
+		if err := retired.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	s.bankRetired = nil
 	s.bankMu.Unlock()
 
 	s.userMu.Lock()
@@ -392,44 +435,423 @@ func (s *QuizV2Service) user() (*sql.DB, error) {
 
 // ── Question bank ──────────────────────────────────────────────────────────────────────────
 
-// bank returns the read-only bank handle, opening it on first use. A missing file is not an
-// error condition the caller must handle differently from a closed bank: both mean
-// Available() == false, and both are retried on the next call so dropping the file in place
-// starts working without a restart.
+// bank returns the read-only bank handle, opening it on first use and swapping it for a new file
+// when a deployment replaces the bank in place. A missing file is not an error condition the
+// caller must handle differently from a closed bank: both mean Available() == false, and both are
+// retried on the next call so dropping the file in place starts working without a restart.
 //
-// bank 返回只读题库句柄，首次使用时打开。文件缺失与题库关闭对调用者是同一种情况：
-// 都意味着 Available() == false，且都会在下一次调用时重试，因此把文件放进去无需重启即可生效。
+// bank 返回只读题库句柄，首次使用时打开，并在部署原地替换题库文件后换成新文件。文件缺失与
+// 题库关闭对调用者是同一种情况：都意味着 Available() == false，且都会在下一次调用时重试，
+// 因此把文件放进去无需重启即可生效。
 func (s *QuizV2Service) bank() (*sql.DB, error) {
 	s.bankMu.Lock()
 	defer s.bankMu.Unlock()
 	return s.bankLocked()
 }
 
-func (s *QuizV2Service) bankLocked() (*sql.DB, error) {
-	if s.bankDB != nil {
-		return s.bankDB, nil
+// bankAndIndex returns the bank handle together with the directory index built from it, both
+// under the same lock, so a caller can never pair a fresh index with a stale connection.
+//
+// bankAndIndex 返回题库句柄与由它构建的目录索引，两者在同一把锁下取得，调用者因此绝不会
+// 把新索引和旧连接配在一起。
+func (s *QuizV2Service) bankAndIndex() (*sql.DB, *qv2NodeIndex, error) {
+	s.bankMu.Lock()
+	defer s.bankMu.Unlock()
+	db, err := s.bankLocked()
+	if err != nil {
+		return nil, nil, err
 	}
+	return db, s.nodeCache, nil
+}
+
+// bankLocked returns the open bank, opening it or reloading it as needed. Callers must hold
+// bankMu.
+//
+// The reload is what makes a deployment a file copy rather than a restart: every
+// qv2BankCheckInterval the file is stat'ed, and a new mtime/size (an atomic rename has landed)
+// triggers a fresh read-only connection. The new file is validated before it is trusted, and a
+// half-written or corrupt replacement leaves the old handle serving — a bad copy must degrade to
+// "still the previous bank", never to an outage. The old handle is closed qv2BankCloseDelay
+// later so queries already running on it finish instead of failing.
+//
+// bankLocked 返回已打开的题库，需要时打开或热重载。调用者必须持有 bankMu。
+//
+// 热重载正是让一次部署变成「拷贝文件」而不是「重启」的东西：每隔 qv2BankCheckInterval 对文件做
+// 一次 stat，mtime/大小变化（原子重命名已就位）就新建一个只读连接。新文件在启用前先验证，
+// 半写完或损坏的替换文件会让旧句柄继续服务——一次坏的拷贝必须退化成「还是上一个题库」，
+// 绝不能变成一次故障。旧句柄在 qv2BankCloseDelay 之后才关闭，使已经在它上面运行的查询跑完
+// 而不是失败。
+func (s *QuizV2Service) bankLocked() (*sql.DB, error) {
 	path := s.cfg.QuizBankFile()
+	if s.bankDB != nil {
+		if time.Since(s.bankCheckedAt) < qv2BankCheckInterval {
+			return s.bankDB, nil
+		}
+		if s.bankFileUnchangedLocked(path) {
+			s.bankCheckedAt = time.Now()
+			return s.bankDB, nil
+		}
+	}
 	st, err := os.Stat(path)
 	if err != nil {
+		if s.bankDB != nil {
+			// The file vanished or became unreadable after a successful open. Keep serving the
+			// handle we already have rather than turning a transient filesystem hiccup into an
+			// empty quiz page.
+			//
+			// 文件在成功打开后消失或变得不可读。继续用已经拿到的句柄服务，
+			// 而不是把一次瞬时的文件系统抖动变成一张空白刷题页。
+			s.logger.Warn("quiz v2: bank file stat failed, keeping the open bank",
+				zap.String("path", path), zap.Error(err))
+			s.bankCheckedAt = time.Now()
+			return s.bankDB, nil
+		}
 		return nil, fmt.Errorf("quiz v2: bank file unavailable: %w", err)
 	}
 	if st.IsDir() {
+		if s.bankDB != nil {
+			s.bankCheckedAt = time.Now()
+			return s.bankDB, nil
+		}
 		return nil, fmt.Errorf("quiz v2: bank path is a directory: %s", path)
 	}
+
+	db, idx, err := qv2OpenBankFile(path)
+	if err != nil {
+		if s.bankDB != nil {
+			// A replacement that is still being written, or a copy that was truncated: report it
+			// and keep the previous bank. The next check retries once the copy completes.
+			//
+			// 仍在写入的替换文件，或被截断的拷贝：记一条日志并保留上一个题库。
+			// 下一次检查会在拷贝完成后重试。
+			s.logger.Warn("quiz v2: bank reload failed, keeping the open bank",
+				zap.String("path", path), zap.Error(err))
+			s.bankCheckedAt = time.Now()
+			return s.bankDB, nil
+		}
+		return nil, err
+	}
+
+	oldDB := s.bankDB
+	s.bankDB = db
+	s.nodeCache = idx
+	s.qidBank = nil
+	s.bankPath = path
+	s.bankModTime = st.ModTime()
+	s.bankSize = st.Size()
+	s.bankCheckedAt = time.Now()
+	if oldDB != nil {
+		s.bankRetired = append(s.bankRetired, oldDB)
+		time.AfterFunc(qv2BankCloseDelay, func() {
+			s.bankMu.Lock()
+			s.retireBankLocked(oldDB)
+			s.bankMu.Unlock()
+		})
+	}
+	return db, nil
+}
+
+// retireBankLocked closes one replaced handle and forgets it. Closing twice is harmless: the
+// shutdown path may have closed it already, and a SQLite handle reports that as an error the
+// caller has no reason to act on.
+//
+// retireBankLocked 关闭一个被替换的句柄并忘掉它。重复关闭是无害的：关停路径可能已经关过它，
+// 而 SQLite 句柄只会把它报成一个调用者无需处理的错误。
+func (s *QuizV2Service) retireBankLocked(db *sql.DB) {
+	for i, retired := range s.bankRetired {
+		if retired == db {
+			s.bankRetired = append(s.bankRetired[:i], s.bankRetired[i+1:]...)
+			break
+		}
+	}
+	_ = db.Close()
+}
+
+// bankFileUnchangedLocked reports whether the file on disk is still the one the open handle came
+// from. A different path, mtime or size means a replacement landed and the handle must be
+// rebuilt; an unchanged file only refreshes bankCheckedAt.
+//
+// bankFileUnchangedLocked 报告磁盘上的文件是否仍是已打开句柄所来自的那一个。路径、mtime 或大小
+// 不同意味着替换已经就位、句柄必须重建；文件未变则只刷新 bankCheckedAt。
+func (s *QuizV2Service) bankFileUnchangedLocked(path string) bool {
+	if path != s.bankPath {
+		return false
+	}
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() {
+		return false
+	}
+	return st.ModTime().Equal(s.bankModTime) && st.Size() == s.bankSize
+}
+
+// qv2OpenBankFile opens a bank file read-only and validates it, returning the handle together
+// with the directory index built from it.
+//
+// qv2OpenBankFile 以只读方式打开题库文件并验证它，返回句柄以及由它构建的目录索引。
+func qv2OpenBankFile(path string) (*sql.DB, *qv2NodeIndex, error) {
 	db, err := sql.Open(gosqlite.DriverName, qv2DSN(path, "query_only(1)", "busy_timeout(5000)"))
 	if err != nil {
-		return nil, fmt.Errorf("quiz v2: open bank: %w", err)
+		return nil, nil, fmt.Errorf("quiz v2: open bank: %w", err)
 	}
 	db.SetMaxOpenConns(4)
 	db.SetMaxIdleConns(2)
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("quiz v2: ping bank: %w", err)
+		return nil, nil, fmt.Errorf("quiz v2: ping bank: %w", err)
 	}
-	s.bankDB = db
-	s.qidBank = nil
-	return db, nil
+	if err := qv2ValidateBank(db); err != nil {
+		_ = db.Close()
+		return nil, nil, err
+	}
+	return db, qv2BuildNodeIndex(db), nil
+}
+
+// qv2ValidateBank proves a freshly opened file really is a question bank. A truncated copy, a
+// zero-length file or an unrelated SQLite database all fail here, which is what lets a reload
+// reject them without touching the handle that is still serving.
+//
+// Only quiz_questions is required: it is the table every read path needs, and it is what a
+// half-written copy loses first. quiz_banks is optional on purpose — a bank built without the
+// summary table still serves questions, and qv2BankSummaries derives the picker from the
+// questions themselves — so requiring it here would reject a bank the engine can use.
+//
+// qv2ValidateBank 证明刚打开的文件确实是一个题库。被截断的拷贝、零字节文件或一个无关的 SQLite
+// 数据库都会在这里失败，热重载因此能在不碰仍在服务的句柄的前提下拒绝它们。
+//
+// 只要求 quiz_questions：它是每条读取路径都需要的表，也是半写完的拷贝最先丢掉的东西。
+// quiz_banks 刻意是可选的——没有摘要表的题库仍能提供题目，qv2BankSummaries 会从题目本身推导出
+// 选择器列表——在这里强制要求它反而会拒绝一个引擎本来能用的题库。
+func qv2ValidateBank(db *sql.DB) error {
+	var questions int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM quiz_questions`).Scan(&questions); err != nil {
+		return fmt.Errorf("quiz v2: bank is not a readable question bank: %w", err)
+	}
+	return nil
+}
+
+// ── Directory tree index ─────────────────────────────────────────────────────────────────
+
+// qv2NodeInfo is one node of the bank's directory tree, held in memory for the lifetime of the
+// bank connection.
+//
+// Chapters is the whole point of the index: it is every chapter_id value stored in
+// quiz_questions for the leaves under this node. A leaf owns its own value, a subject owns the
+// union of its chapters, and a level-1 year group owns every chapter of every paper under it —
+// which is what makes "整科开刷" and "整卷模考" exact instead of a prefix guess.
+//
+// qv2NodeInfo 是题库目录树的一个节点，在题库连接的生命周期内常驻内存。
+//
+// Chapters 正是这个索引存在的理由：它是该节点之下每个叶子在 quiz_questions 里对应的全部
+// chapter_id 值。叶子拥有自己的值，学科拥有其全部章节的并集，而 Level-1 的年份组拥有其下
+// 每一份卷子的每一章——「整科开刷」与「整卷模考」因此是精确的，而不是一次前缀猜测。
+type qv2NodeInfo struct {
+	NodeID     string
+	BankKey    string
+	ParentID   string
+	Level      int
+	IdentityID string
+	Children   []string
+	Chapters   []string
+}
+
+// ownChapterKey is the chapter_id this node itself owns, when its id follows the bank's
+// "bank:c:<chapter_id>" naming. Subject-style ids ("bank:s:...", "bank:g:...") own nothing.
+//
+// ownChapterKey 是该节点自身拥有的 chapter_id，前提是它的 id 遵循题库的
+// 「库:c:<chapter_id>」命名。学科式 id（「库:s:…」「库:g:…」）不拥有任何章节。
+func (n *qv2NodeInfo) ownChapterKey() string {
+	if strings.HasPrefix(n.NodeID, n.BankKey+":c:") {
+		return qv2ScopeID(n.NodeID)
+	}
+	return ""
+}
+
+// qv2NodeIndex is the bank's directory tree in memory. It is built once per bank connection
+// (including every hot reload) and never mutated afterwards, so readers need no lock of their
+// own: bankMu already hands it out together with the connection it was built from.
+//
+// qv2NodeIndex 是内存中的题库目录树。它每个题库连接（含每次热重载）构建一次，之后不再改动，
+// 因此读取方不需要自己的锁：bankMu 已经把它和它所来自的连接一起交出。
+type qv2NodeIndex struct {
+	nodes   map[string]*qv2NodeInfo
+	byIdent map[string][]string // identity_id -> node ids, for the tree rollup fallback
+}
+
+// qv2BuildNodeIndex reads the directory tree and precomputes every node's chapter set. A bank
+// without a quiz_nodes table yields an empty index: every scope then falls back to the legacy
+// value/name match, which is exactly how the engine behaved before the index existed.
+//
+// qv2BuildNodeIndex 读取目录树并预先算好每个节点的章节集合。没有 quiz_nodes 表的题库得到空索引：
+// 所有范围都退回旧的值/名称匹配，也就是索引出现之前引擎的行为。
+func qv2BuildNodeIndex(db *sql.DB) *qv2NodeIndex {
+	idx := &qv2NodeIndex{
+		nodes:   make(map[string]*qv2NodeInfo, 256),
+		byIdent: make(map[string][]string, 256),
+	}
+	rows, err := db.Query(`SELECT node_id, COALESCE(bank_key, ''), COALESCE(parent_id, ''),
+	                              COALESCE(level, 0), COALESCE(identity_id, '')
+	                         FROM quiz_nodes`)
+	if err != nil {
+		return idx
+	}
+	defer rows.Close()
+	order := make([]string, 0, 256)
+	for rows.Next() {
+		n := &qv2NodeInfo{}
+		if err := rows.Scan(&n.NodeID, &n.BankKey, &n.ParentID, &n.Level, &n.IdentityID); err != nil {
+			return idx
+		}
+		if _, dup := idx.nodes[n.NodeID]; dup {
+			continue
+		}
+		idx.nodes[n.NodeID] = n
+		order = append(order, n.NodeID)
+	}
+	if err := rows.Err(); err != nil {
+		return idx
+	}
+
+	for _, id := range order {
+		n := idx.nodes[id]
+		if n.ParentID == "" {
+			continue
+		}
+		if parent, ok := idx.nodes[n.ParentID]; ok {
+			parent.Children = append(parent.Children, id)
+		}
+	}
+
+	// Bottom-up chapter sets. The state map makes a corrupt tree (a parent cycle) terminate
+	// instead of recursing until the stack dies.
+	//
+	// 自底向上求章节集合。state 让一棵损坏的树（父节点成环）终止，而不是递归到栈溢出。
+	const (
+		qv2NodeVisiting = 1
+		qv2NodeDone     = 2
+	)
+	state := make(map[string]uint8, len(order))
+	var collect func(id string) []string
+	collect = func(id string) []string {
+		n := idx.nodes[id]
+		if n == nil {
+			return nil
+		}
+		switch state[id] {
+		case qv2NodeDone:
+			return n.Chapters
+		case qv2NodeVisiting:
+			return nil
+		}
+		state[id] = qv2NodeVisiting
+		var out []string
+		if own := n.ownChapterKey(); own != "" {
+			out = append(out, own)
+		}
+		for _, child := range n.Children {
+			out = append(out, collect(child)...)
+		}
+		if len(n.Children) == 0 && len(out) == 0 {
+			// A leaf that does not follow the "bank:c:value" naming is matched through its
+			// identity, which is what the older banks store in chapter_id.
+			//
+			// 不遵循「库:c:值」命名的叶子通过 identity 匹配，老题库正是把它存进 chapter_id。
+			if ident := strings.TrimSpace(n.IdentityID); ident != "" {
+				out = append(out, ident)
+			}
+		}
+		n.Chapters = qv2TrimList(out)
+		state[id] = qv2NodeDone
+		return n.Chapters
+	}
+	for _, id := range order {
+		collect(id)
+	}
+
+	for _, id := range order {
+		n := idx.nodes[id]
+		if ident := strings.TrimSpace(n.IdentityID); ident != "" {
+			idx.byIdent[ident] = append(idx.byIdent[ident], id)
+		}
+	}
+	return idx
+}
+
+// node looks one node up. A nil index answers nil, so callers never need a nil check of their own.
+//
+// node 查找一个节点。空索引返回 nil，调用者因此不必自己判空。
+func (x *qv2NodeIndex) node(id string) *qv2NodeInfo {
+	if x == nil {
+		return nil
+	}
+	return x.nodes[strings.TrimSpace(id)]
+}
+
+// scopeClause renders the precise filter for a set of tree node ids: one
+// "(bank_key = ? AND chapter_id IN (...))" term per bank, ORed together. Ids that are not nodes
+// of this bank are ignored here and handled by the legacy fallback in qv2ApplyScope.
+//
+// A node with no chapters still contributes an empty set rather than being dropped: a branch
+// that holds no questions must count zero, not everything.
+//
+// scopeClause 为一组目录节点 id 渲染精确筛选：每个库一个
+// 「(bank_key = ? AND chapter_id IN (...))」项，彼此 OR。不是本库节点的 id 在这里被忽略，
+// 由 qv2ApplyScope 的旧兜底分支处理。
+//
+// 没有章节的节点仍然贡献一个空集合而不是被丢掉：一个不含题目的分支必须计为 0，而不是全部。
+func (x *qv2NodeIndex) scopeClause(ids []string) (string, []any) {
+	if x == nil || len(ids) == 0 {
+		return "", nil
+	}
+	banks := make([]string, 0, 2)
+	byBank := make(map[string][]string, 2)
+	for _, id := range ids {
+		n := x.node(id)
+		if n == nil {
+			continue
+		}
+		if _, seen := byBank[n.BankKey]; !seen {
+			banks = append(banks, n.BankKey)
+		}
+		byBank[n.BankKey] = append(byBank[n.BankKey], n.Chapters...)
+	}
+	if len(banks) == 0 {
+		return "", nil
+	}
+	parts := make([]string, 0, len(banks))
+	args := make([]any, 0, len(banks)*2)
+	for _, bank := range banks {
+		chapters := qv2TrimList(byBank[bank])
+		// The IN list is chunked because a level-1 node of a large bank can own thousands of
+		// chapters, and SQLite has a hard limit on bound parameters.
+		//
+		// IN 列表分块，因为大库的 Level-1 节点可能拥有数千个章节，而 SQLite 对绑定参数有硬上限。
+		terms := make([]string, 0, 1)
+		var chapterArgs []any
+		for _, chunk := range qv2Chunks(chapters, qv2ChunkSize) {
+			terms = append(terms, "chapter_id IN "+qv2In(len(chunk)))
+			chapterArgs = append(chapterArgs, qv2AnyStrings(chunk)...)
+		}
+		if len(terms) == 0 {
+			terms = append(terms, "chapter_id IN "+qv2In(0))
+		}
+		parts = append(parts, "(bank_key = ? AND ("+strings.Join(terms, " OR ")+"))")
+		args = append(args, bank)
+		args = append(args, chapterArgs...)
+	}
+	return "(" + strings.Join(parts, " OR ") + ")", args
+}
+
+// unresolved returns the ids that are not nodes of this bank's tree, in their original order.
+//
+// unresolved 返回不是本库目录节点的 id，保持原顺序。
+func (x *qv2NodeIndex) unresolved(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if x.node(id) == nil {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // Available reports whether a readable bank is present. It does not touch the user database:
@@ -711,15 +1133,27 @@ func qv2ScopeIDs(in []string) []string {
 // subject covers all of its chapters and selecting a chapter narrows to it; an empty scope
 // means the whole bank.
 //
+// A subject or chapter that names a tree node resolves through idx into an exact
+// (bank_key, chapter_id IN (...)) set, which is the only correct reading of a node id: the
+// stripped value alone ("15001") collides with the same chapter number in another bank, and a
+// level-1 or level-2 node (a whole subject, a whole year) has no column of its own to match.
+// Everything that is not a node id — a bare id, a display name, a plan written by hand — keeps
+// the legacy value/name match.
+//
 // qv2ApplyScope 添加计划范围的并集筛选。三个列表之间是 OR，因此选中某学科即覆盖其下全部章节，
 // 选中某章节则收窄到它；全空表示整个题库。
-func qv2ApplyScope(w *qv2Where, bank string, scope dto.QuizPlanScope) {
+//
+// 指向目录节点的学科或章节通过 idx 收敛成一个精确的 (bank_key, chapter_id IN (...)) 集合，
+// 这是读一个节点 id 唯一正确的方式：只取剥掉前缀后的值（「15001」）会与另一个库里的同号章节撞车，
+// 而 Level-1/Level-2 节点（整个学科、整个年份）根本没有自己的列可匹配。
+// 不是节点 id 的一切——裸 id、显示名称、手写的计划——保留旧的值/名称匹配。
+func qv2ApplyScope(w *qv2Where, bank string, scope dto.QuizPlanScope, idx *qv2NodeIndex) {
 	if b := strings.TrimSpace(bank); b != "" {
 		w.add("bank_key = ?", b)
 	}
 	banks := qv2TrimList(scope.Banks)
-	subjects := qv2ScopeIDs(scope.Subjects)
-	chapters := qv2ScopeIDs(scope.Chapters)
+	subjects := qv2TrimList(scope.Subjects)
+	chapters := qv2TrimList(scope.Chapters)
 
 	var parts []string
 	var args []any
@@ -727,19 +1161,48 @@ func qv2ApplyScope(w *qv2Where, bank string, scope dto.QuizPlanScope) {
 		parts = append(parts, "bank_key IN "+qv2In(len(banks)))
 		args = append(args, qv2AnyStrings(banks)...)
 	}
-	if len(subjects) > 0 {
-		parts = append(parts, "(subject_id IN "+qv2In(len(subjects))+" OR subject_name IN "+qv2In(len(subjects))+")")
-		args = append(args, qv2AnyStrings(subjects)...)
-		args = append(args, qv2AnyStrings(subjects)...)
+	if cond, nodeArgs := idx.scopeClause(append(append([]string{}, subjects...), chapters...)); cond != "" {
+		parts = append(parts, cond)
+		args = append(args, nodeArgs...)
 	}
-	if len(chapters) > 0 {
-		parts = append(parts, "(chapter_id IN "+qv2In(len(chapters))+" OR chapter_name IN "+qv2In(len(chapters))+")")
-		args = append(args, qv2AnyStrings(chapters)...)
-		args = append(args, qv2AnyStrings(chapters)...)
+	if loose := idx.unresolved(subjects); len(loose) > 0 {
+		values := qv2ScopeIDs(loose)
+		parts = append(parts, "(subject_id IN "+qv2In(len(values))+" OR subject_name IN "+qv2In(len(values))+")")
+		args = append(args, qv2AnyStrings(values)...)
+		args = append(args, qv2AnyStrings(values)...)
+	}
+	if loose := idx.unresolved(chapters); len(loose) > 0 {
+		values := qv2ScopeIDs(loose)
+		parts = append(parts, "(chapter_id IN "+qv2In(len(values))+" OR chapter_name IN "+qv2In(len(values))+")")
+		args = append(args, qv2AnyStrings(values)...)
+		args = append(args, qv2AnyStrings(values)...)
 	}
 	if len(parts) > 0 {
 		w.add("("+strings.Join(parts, " OR ")+")", args...)
 	}
+}
+
+// qv2NodeFilter adds the filter for one tree node id or bare value. A node with children — a
+// subject, a year group, a whole paper — expands to every chapter under it, so "整科开刷" and
+// "整卷模考" both work; a leaf, a bare id or a display name keeps the original value/name match.
+//
+// qv2NodeFilter 添加一个目录节点 id 或裸值的筛选。有子节点的节点——一个学科、一个年份组、
+// 一整卷——展开成它下面每一个章节，使「整科开刷」与「整卷模考」都能用；叶子节点、裸 id
+// 或显示名称保留原来的值/名称匹配。
+func qv2NodeFilter(w *qv2Where, column, raw string, idx *qv2NodeIndex) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return
+	}
+	if n := idx.node(raw); n != nil && len(n.Children) > 0 {
+		if cond, args := idx.scopeClause([]string{raw}); cond != "" {
+			w.add(cond, args...)
+			return
+		}
+	}
+	value := qv2ScopeID(raw)
+	name := strings.TrimSuffix(column, "_id") + "_name"
+	w.add("("+column+" IN (?,?) OR "+name+" IN (?,?))", value, raw, value, raw)
 }
 
 // qv2ApplyModes adds the mode and type filters.
@@ -1815,7 +2278,7 @@ func (s *QuizV2Service) qv2FilterByStatus(ctx context.Context, profileID, token 
 // QueryQuestions 按筛选返回一页题目，以及该范围的续做断点。候选先以 qid 列表读出，
 // 使状态桶可以在 Go 里套用——用户库是另一个连接，无法 join。
 func (s *QuizV2Service) QueryQuestions(ctx context.Context, profileID string, req dto.QuizQueryReq) (*dto.QuizQuestionsResp, error) {
-	bankDB, err := s.bank()
+	bankDB, idx, err := s.bankAndIndex()
 	if err != nil {
 		return nil, err
 	}
@@ -1847,20 +2310,15 @@ func (s *QuizV2Service) QueryQuestions(ctx context.Context, profileID string, re
 		if bank := strings.TrimSpace(req.Bank); bank != "" {
 			w.add("bank_key = ?", bank)
 		}
-		if sid := strings.TrimSpace(req.SubjectID); sid != "" {
-			// The workbench sends the tree node id (kaoyan:s:66); the bank stores the value
-			// (66). Match both, plus the display name, so a node id, a bare id and a name all
-			// narrow the same way.
-			//
-			// 工作台发的是目录节点 id（kaoyan:s:66），题库存的是值（66）。两者都匹配，
-			// 再加上显示名称，使节点 id、裸 id 与名称都能同样收窄。
-			w.add("(subject_id IN (?,?) OR subject_name IN (?,?))",
-				qv2ScopeID(sid), sid, qv2ScopeID(sid), sid)
-		}
-		if cid := strings.TrimSpace(req.ChapterID); cid != "" {
-			w.add("(chapter_id IN (?,?) OR chapter_name IN (?,?))",
-				qv2ScopeID(cid), cid, qv2ScopeID(cid), cid)
-		}
+		// The workbench sends the tree node id (kaoyan:s:66, final:g:y1). A node that has
+		// children — a whole subject, a whole year, a whole paper — expands to every chapter
+		// under it, so "整科开刷" and "整卷模考" are exact; a leaf keeps the value/name match.
+		//
+		// 工作台发的是目录节点 id（kaoyan:s:66、final:g:y1）。有子节点的节点——整个学科、
+		// 整个年份、整卷——展开成它下面每一个章节，使「整科开刷」与「整卷模考」精确；
+		// 叶子节点保留值/名称匹配。
+		qv2NodeFilter(w, "subject_id", req.SubjectID, idx)
+		qv2NodeFilter(w, "chapter_id", req.ChapterID, idx)
 		qv2ApplyModes(w, req.QModes, req.TypeStrs)
 		if req.Difficulty > 0 {
 			w.add("difficulty = ?", req.Difficulty)
@@ -2523,12 +2981,12 @@ func (s *QuizV2Service) qv2PlanSkipTomorrow(ctx context.Context, profileID, plan
 //
 // qv2PlanScopeQIDs 返回一个计划覆盖的有序 qid。
 func (s *QuizV2Service) qv2PlanScopeQIDs(ctx context.Context, plan dto.QuizPlanDTO) ([]string, error) {
-	bankDB, err := s.bank()
+	bankDB, idx, err := s.bankAndIndex()
 	if err != nil {
 		return nil, err
 	}
 	w := &qv2Where{}
-	qv2ApplyScope(w, "", plan.Scope)
+	qv2ApplyScope(w, "", plan.Scope, idx)
 	qv2ApplyModes(w, plan.QModes, plan.TypeStrs)
 	return qv2CandidateQIDs(ctx, bankDB, w)
 }
@@ -2800,12 +3258,12 @@ func (s *QuizV2Service) SetActivePlan(ctx context.Context, profileID, planID str
 //
 // EstimatePlanScope 统计一个范围会覆盖多少题，使计划编辑器在读者确认之前就能说「这个范围有 1234 题」。
 func (s *QuizV2Service) EstimatePlanScope(ctx context.Context, scope dto.QuizPlanScope, qModes []int, typeStrs []string) (int, error) {
-	bankDB, err := s.bank()
+	bankDB, idx, err := s.bankAndIndex()
 	if err != nil {
 		return 0, err
 	}
 	w := &qv2Where{}
-	qv2ApplyScope(w, "", scope)
+	qv2ApplyScope(w, "", scope, idx)
 	qv2ApplyModes(w, qModes, typeStrs)
 	var n int
 	err = bankDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM quiz_questions`+w.clause(), w.args...).Scan(&n)
@@ -3049,7 +3507,7 @@ func (s *QuizV2Service) GetPlanQueueByKind(ctx context.Context, profileID, planI
 // StartExam 组装一份试卷。此时还不落库：中途放弃的模考不该出现在历史里，
 // 而提交请求本身携带了判分所需的一切。
 func (s *QuizV2Service) StartExam(ctx context.Context, profileID string, req dto.QuizExamStartReq) (*dto.QuizExamStartResp, error) {
-	bankDB, err := s.bank()
+	bankDB, idx, err := s.bankAndIndex()
 	if err != nil {
 		return nil, err
 	}
@@ -3057,17 +3515,13 @@ func (s *QuizV2Service) StartExam(ctx context.Context, profileID string, req dto
 	if bank := strings.TrimSpace(req.Bank); bank != "" {
 		w.add("bank_key = ?", bank)
 	}
-	if sid := strings.TrimSpace(req.SubjectID); sid != "" {
-		// Same boundary as QueryQuestions: a tree node id must be reduced to the bank value.
-		//
-		// 与 QueryQuestions 同一条边界：目录节点 id 必须还原成题库值。
-		w.add("(subject_id IN (?,?) OR subject_name IN (?,?))",
-			qv2ScopeID(sid), sid, qv2ScopeID(sid), sid)
-	}
-	if cid := strings.TrimSpace(req.ChapterID); cid != "" {
-		w.add("(chapter_id IN (?,?) OR chapter_name IN (?,?))",
-			qv2ScopeID(cid), cid, qv2ScopeID(cid), cid)
-	}
+	// Same boundary as QueryQuestions: a level-1 or level-2 node id expands to the chapters
+	// under it, so "执医某年份全套 4 个单元" assembles a whole paper from one node id.
+	//
+	// 与 QueryQuestions 同一条边界：Level-1/Level-2 节点 id 展开成它下面的章节，
+	// 因此「执医某年份全套 4 个单元」用一个节点 id 就能组出整卷。
+	qv2NodeFilter(w, "subject_id", req.SubjectID, idx)
+	qv2NodeFilter(w, "chapter_id", req.ChapterID, idx)
 	qv2ApplyModes(w, req.QModes, nil)
 
 	qids, err := qv2CandidateQIDs(ctx, bankDB, w)
@@ -3773,6 +4227,21 @@ func (s *QuizV2Service) GetTree(ctx context.Context, profileID, bankKey string) 
 			byIdentity[id] = append(byIdentity[id], i)
 		}
 	}
+	// touch marks a node and every ancestor of it. A question belongs to exactly one leaf, and
+	// its progress is the leaf's plus every level above it, which is what makes the L1/L2/L3
+	// numbers of a three-level bank add up.
+	//
+	// touch 标记一个节点及其全部祖先。一道题只属于一个叶子，它的进度是叶子的加上它上面每一层，
+	// 这正是三层题库的 L1/L2/L3 数字能够对上的原因。
+	touched := make(map[int]struct{}, 8)
+	touch := func(ni int) {
+		for cur := ni; cur >= 0; cur = parentOf[cur] {
+			if _, seen := touched[cur]; seen {
+				break
+			}
+			touched[cur] = struct{}{}
+		}
+	}
 	snap, err := s.qv2LoadSnapshot(ctx, profileID)
 	if err != nil {
 		return nil, err
@@ -3787,14 +4256,43 @@ func (s *QuizV2Service) GetTree(ctx context.Context, profileID, bankKey string) 
 				break
 			}
 			st, hasState := snap.states[qid]
-			touched := make(map[int]struct{}, 4)
-			for _, identity := range []string{subjectID, chapterID} {
-				if identity == "" {
-					continue
+			for k := range touched {
+				delete(touched, k)
+			}
+			// 1. The exact node the bank names for this chapter id. This is the only rule that
+			//    is right for both shapes: "bank:c:<chapter_id>" for a two-level bank and
+			//    "bank:c:<paper>-<chapter>" for a three-level one.
+			//
+			// 1. 题库为该 chapter_id 命名的确切节点。只有这条规则对两种形状都正确：
+			//    两层的「库:c:<chapter_id>」与三层的「库:c:<卷>-<章>」。
+			matched := false
+			if chapterID != "" {
+				if ni, ok := index[summary.BankKey+":c:"+chapterID]; ok && nodes[ni].BankKey == summary.BankKey {
+					touch(ni)
+					matched = true
 				}
-				for _, ni := range byIdentity[identity] {
-					for cur := ni; cur >= 0; cur = parentOf[cur] {
-						touched[cur] = struct{}{}
+				// 2. Fallback for the older banks, which name a chapter by its identity
+				//    (assistant's "302022-" rows): the identity is unique per bank only, so the
+				//    node's own bank_key is checked before it is counted.
+				//
+				// 2. 老题库的兜底，它们用 identity 命名章节（assistant 的「302022-」行）：
+				//    identity 只在库内唯一，因此计数前先校验节点自己的 bank_key。
+				for _, ni := range byIdentity[chapterID] {
+					if nodes[ni].BankKey != summary.BankKey {
+						continue
+					}
+					touch(ni)
+					matched = true
+				}
+			}
+			// 3. A question whose chapter is not in the tree at all still belongs to its
+			//    subject, so it rolls up there instead of disappearing from every level.
+			//
+			// 3. 章节根本不在树里的题仍然属于它的学科，因此向上汇总到学科，而不是从每一层消失。
+			if !matched && subjectID != "" {
+				for _, ni := range byIdentity[subjectID] {
+					if nodes[ni].BankKey == summary.BankKey {
+						touch(ni)
 					}
 				}
 			}
@@ -3854,13 +4352,13 @@ func (s *QuizV2Service) RandomQuestions(ctx context.Context, profileID string, r
 	if profileID == "" {
 		return nil, errors.New("quiz v2: profile id required")
 	}
-	bankDB, err := s.bank()
+	bankDB, idx, err := s.bankAndIndex()
 	if err != nil {
 		return nil, err
 	}
 
 	w := &qv2Where{}
-	qv2ApplyScope(w, "", req.Scope)
+	qv2ApplyScope(w, "", req.Scope, idx)
 	qv2ApplyModes(w, req.QModes, nil)
 
 	candidates, err := qv2CandidateQIDs(ctx, bankDB, w)
@@ -4003,9 +4501,9 @@ type qv2DailyLogRow struct {
 // qv2PlanScopeMetas returns the lightweight per-question taxonomy metadata for one plan scope.
 //
 // qv2PlanScopeMetas 返回一个计划范围内每道题的轻量分类元数据，供掌握度与薄弱章节聚合使用。
-func (s *QuizV2Service) qv2PlanScopeMetas(ctx context.Context, bankDB *sql.DB, plan dto.QuizPlanDTO) ([]qv2ScopeMeta, error) {
+func (s *QuizV2Service) qv2PlanScopeMetas(ctx context.Context, bankDB *sql.DB, plan dto.QuizPlanDTO, idx *qv2NodeIndex) ([]qv2ScopeMeta, error) {
 	w := &qv2Where{}
-	qv2ApplyScope(w, "", plan.Scope)
+	qv2ApplyScope(w, "", plan.Scope, idx)
 	qv2ApplyModes(w, plan.QModes, plan.TypeStrs)
 	q := `SELECT qid, COALESCE(bank_key, ''), COALESCE(subject_id, ''), COALESCE(subject_name, ''),
 	             COALESCE(chapter_id, ''), COALESCE(chapter_name, '')
@@ -4045,7 +4543,7 @@ func (s *QuizV2Service) GetPlanAnalytics(ctx context.Context, profileID, planID 
 	if row == nil {
 		return nil, fmt.Errorf("%w: %s", ErrQuizPlanNotFound, planID)
 	}
-	bankDB, err := s.bank()
+	bankDB, idx, err := s.bankAndIndex()
 	if err != nil {
 		return nil, err
 	}
@@ -4062,7 +4560,7 @@ func (s *QuizV2Service) GetPlanAnalytics(ctx context.Context, profileID, planID 
 	if err != nil {
 		return nil, err
 	}
-	metas, err := s.qv2PlanScopeMetas(ctx, bankDB, planDTO)
+	metas, err := s.qv2PlanScopeMetas(ctx, bankDB, planDTO, idx)
 	if err != nil {
 		return nil, err
 	}

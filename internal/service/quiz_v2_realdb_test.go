@@ -3,14 +3,14 @@ package service
 // The end-to-end test against the real, shipped question bank.
 //
 // Every other test in this package builds a seven-row fixture so it can pin exact numbers. This
-// one does the opposite: it opens storage/database/quiz-bank.sqlite3 — the 35,784-question file
-// the deployment actually serves — and walks the whole feature over it. The fixture proves the
+// one does the opposite: it opens storage/database/quiz-bank.sqlite3 — the 149,758-question,
+// six-bank file the deployment actually serves — and walks the whole feature over it. The fixture proves the
 // code is self-consistent; this proves the code agrees with the data.
 //
 // 对真实上线题库的端到端测试。
 //
 // 本包其它测试都现建一个七行夹具，以便钉住确切数字。这一个相反：它打开
-// storage/database/quiz-bank.sqlite3——部署真正在服务的 35,784 道题——并在上面走完整条链路。
+// storage/database/quiz-bank.sqlite3——部署真正在服务的 149,758 道题、六个库——并在上面走完整条链路。
 // 夹具证明代码自洽，这个证明代码与数据一致。
 
 import (
@@ -54,8 +54,8 @@ func TestQuizV2RealBankEndToEnd(t *testing.T) {
 		t.Fatal("the real bank should be readable")
 	}
 
-	// ── 1. Bootstrap: the three banks and their exact sizes ────────────────────────────────
-	// ── 1. Bootstrap：三个库与确切题数 ──────────────────────────────────────────────────────
+	// ── 1. Bootstrap: the six banks and their exact sizes ─────────────────────────────────
+	// ── 1. Bootstrap：六个库与确切题数 ──────────────────────────────────────────────────────
 
 	boot, err := svc.Bootstrap(ctx, profile)
 	if err != nil {
@@ -64,7 +64,10 @@ func TestQuizV2RealBankEndToEnd(t *testing.T) {
 	if !boot.Available {
 		t.Fatal("bootstrap says the bank is unavailable")
 	}
-	wantBanks := map[string]int{"kaoyan": 2550, "school": 24202, "assistant": 9032}
+	wantBanks := map[string]int{
+		"final": 80310, "kaoyan": 2550, "school": 24202,
+		"assistant": 9032, "practitioner": 26041, "attending": 7623,
+	}
 	gotBanks := map[string]int{}
 	total := 0
 	for _, b := range boot.Banks {
@@ -74,19 +77,25 @@ func TestQuizV2RealBankEndToEnd(t *testing.T) {
 			t.Errorf("bank %q has no display name", b.BankKey)
 		}
 	}
+	if len(boot.Banks) != len(wantBanks) {
+		t.Errorf("banks = %d, want %d (%v)", len(boot.Banks), len(wantBanks), gotBanks)
+	}
 	for key, want := range wantBanks {
 		if gotBanks[key] != want {
 			t.Errorf("bank %q = %d questions, want %d", key, gotBanks[key], want)
 		}
 	}
-	if total != 35784 {
-		t.Errorf("bank total = %d, want 35784", total)
+	if total != 149758 {
+		t.Errorf("bank total = %d, want 149758", total)
 	}
 
-	// ── 2. GetTree: 13 / 41 / 22 roots, non-empty children, conserved counts ───────────────
-	// ── 2. GetTree：13 / 41 / 22 个一级目录，子节点非空，计数守恒 ─────────────────────────
+	// ── 2. GetTree: 4 / 13 / 41 / 22 / 3 / 3 roots, non-empty children, conserved counts ──
+	// ── 2. GetTree：4 / 13 / 41 / 22 / 3 / 3 个一级目录，子节点非空，计数守恒 ────────────────
 
-	wantRoots := map[string]int{"kaoyan": 13, "school": 41, "assistant": 22}
+	wantRoots := map[string]int{
+		"final": 4, "kaoyan": 13, "school": 41,
+		"assistant": 22, "practitioner": 3, "attending": 3,
+	}
 	for key, want := range wantRoots {
 		tree, err := svc.GetTree(ctx, profile, key)
 		if err != nil {
@@ -111,6 +120,155 @@ func TestQuizV2RealBankEndToEnd(t *testing.T) {
 		}
 		if tree.Bank.QuestionCount != wantBanks[key] {
 			t.Errorf("tree %s bank count = %d, want %d", key, tree.Bank.QuestionCount, wantBanks[key])
+		}
+	}
+
+	// ── 2b. The three new banks carry a real level-1 → level-2 → level-3 tree ─────────────
+	// ── 2b. 三个新库带有真正的 Level-1 → Level-2 → Level-3 目录 ──────────────────────────
+	//
+	// The old three banks are two levels deep; the new three are three. No fixture can prove
+	// that the rollup and the range filter survive a third level, so this walks the real tree
+	// and checks the two invariants that make a three-level bank usable: every parent's count
+	// is the sum of its children, and a level-3 node is a leaf.
+	//
+	// 老三个库只有两层，新三个库有三层。夹具无法证明汇总与范围筛选在第三层仍然成立，
+	// 因此这里走真实目录，检查让三层题库可用的两条不变量：每个父节点的计数等于其子节点之和，
+	// 且 Level-3 节点是叶子。
+
+	type qv2RealTreeShape struct{ roots, level2, level3 int }
+	shapes := map[string]qv2RealTreeShape{
+		"final":        {4, 46, 1147},
+		"practitioner": {3, 52, 454},
+		"attending":    {3, 19, 96},
+	}
+	for key, want := range shapes {
+		tree, err := svc.GetTree(ctx, profile, key)
+		if err != nil {
+			t.Fatalf("tree %s: %v", key, err)
+		}
+		var l1, l2, l3, rootSum int
+		for _, root := range tree.Nodes {
+			l1++
+			rootSum += root.QuestionCount
+			paperSum := 0
+			for _, paper := range root.Children {
+				l2++
+				paperSum += paper.QuestionCount
+				if len(paper.Children) == 0 {
+					t.Errorf("%s: level-2 node %s (%q) has no chapters", key, paper.NodeID, paper.Title)
+					continue
+				}
+				chapterSum := 0
+				for _, chapter := range paper.Children {
+					l3++
+					chapterSum += chapter.QuestionCount
+					if chapter.Level != 3 {
+						t.Errorf("%s: %s is nested at depth 3 but says level %d", key, chapter.NodeID, chapter.Level)
+					}
+					if len(chapter.Children) != 0 {
+						t.Errorf("%s: level-3 node %s has %d children", key, chapter.NodeID, len(chapter.Children))
+					}
+				}
+				if chapterSum != paper.QuestionCount {
+					t.Errorf("%s: %s chapters sum to %d, the node says %d",
+						key, paper.NodeID, chapterSum, paper.QuestionCount)
+				}
+			}
+			if paperSum != root.QuestionCount {
+				t.Errorf("%s: %s papers sum to %d, the node says %d",
+					key, root.NodeID, paperSum, root.QuestionCount)
+			}
+		}
+		if l1 != want.roots || l2 != want.level2 || l3 != want.level3 {
+			t.Errorf("%s: tree shape = L1 %d / L2 %d / L3 %d, want %d / %d / %d",
+				key, l1, l2, l3, want.roots, want.level2, want.level3)
+		}
+		if rootSum != wantBanks[key] || tree.Bank.QuestionCount != wantBanks[key] {
+			t.Errorf("%s: level-1 counts sum to %d (bank says %d), want %d",
+				key, rootSum, tree.Bank.QuestionCount, wantBanks[key])
+		}
+	}
+
+	// ── 2c. A node id is a bank-scoped range at every level ────────────────────────────────
+	// ── 2c. 节点 id 在每一层都是带库的范围 ────────────────────────────────────────────────
+	//
+	// Each row pins one real node at one level: its exact size, and the fact that the estimate
+	// and the browsing page both agree with the tree. A level-1 or level-2 node has no column
+	// of its own in quiz_questions, so these numbers can only come out right if the node is
+	// expanded into the chapters under it. The query shape is the workbench's own openNode():
+	// a node with children goes in as subject_id, a leaf goes in as chapter_id plus its
+	// parent, because a bare chapter value is not a subject value.
+	//
+	// 每一行钉住某一层的一个真实节点：它的确切题数，以及预估与浏览页都与目录一致。
+	// Level-1/Level-2 节点在 quiz_questions 里没有自己的列，因此只有把它展开成其下的章节，
+	// 这些数字才可能对。查询形状就是工作台自己的 openNode()：有子节点的节点作为 subject_id，
+	// 叶子作为 chapter_id 并带上父级，因为裸的章节值并不是学科值。
+
+	realNodes := []struct {
+		name, bank, node, parent string
+		level, want              int
+	}{
+		{"final 大一期末", "final", "final:g:y1", "", 1, 5262},
+		{"final 医学细胞生物学", "final", "final:s:y1-cec62705", "", 2, 780},
+		{"final 绪论", "final", "final:c:y1-3fae5d-45000", "final:s:y1-3fae5da2", 3, 18},
+		{"practitioner 学科刷题", "practitioner", "practitioner:g:subject", "", 1, 13344},
+		{"practitioner 第1站", "practitioner", "practitioner:s:skill-88772f20", "", 2, 36},
+		{"practitioner 牙痛", "practitioner", "practitioner:c:skill-1db16f-4001", "practitioner:s:skill-1db16fcb", 3, 22},
+		{"attending 基础知识", "attending", "attending:g:basic", "", 1, 2590},
+		{"attending 行为规范", "attending", "attending:s:basic-cced8ec5", "", 2, 276},
+		{"attending 口腔微生物学", "attending", "attending:c:basic-623155-3001", "attending:s:basic-623155e2", 3, 96},
+	}
+	for _, n := range realNodes {
+		est, err := svc.EstimatePlanScope(ctx, dto.QuizPlanScope{Chapters: []string{n.node}}, nil, nil)
+		if err != nil {
+			t.Fatalf("estimate %s: %v", n.name, err)
+		}
+		if est != n.want {
+			t.Errorf("estimate %s (%s) = %d, want %d", n.name, n.node, est, n.want)
+		}
+		req := dto.QuizQueryReq{Bank: n.bank, Limit: 5}
+		if n.level == 3 {
+			req.SubjectID = n.parent
+			req.ChapterID = n.node
+		} else {
+			req.SubjectID = n.node
+		}
+		page, err := svc.QueryQuestions(ctx, profile, req)
+		if err != nil {
+			t.Fatalf("query %s: %v", n.name, err)
+		}
+		if page.Total != n.want {
+			t.Errorf("query %s (level %d) = %d questions, want %d", n.name, n.level, page.Total, n.want)
+		}
+		for _, q := range page.Questions {
+			if q.BankKey != n.bank {
+				t.Errorf("query %s returned %s from bank %q, want %q", n.name, q.QID, q.BankKey, n.bank)
+				break
+			}
+		}
+	}
+
+	// A chapter value that exists in two banks must stay in the bank its node names. 7001 is
+	// such a value: 191 questions in assistant, 71 in school. The node id resolves to one of
+	// them, while the bare value keeps the legacy union (262) for old clients.
+	//
+	// 在两个库里都存在的章节值必须留在它节点所指的那个库里。7001 就是这样的值：
+	// assistant 191 题、school 71 题。节点 id 收敛到其中之一，而裸值保留旧客户端的并集（262）。
+	for _, c := range []struct {
+		name  string
+		scope dto.QuizPlanScope
+		want  int
+	}{
+		{"assistant:c:7001", dto.QuizPlanScope{Chapters: []string{"assistant:c:7001"}}, 191},
+		{"school:c:7001", dto.QuizPlanScope{Chapters: []string{"school:c:7001"}}, 71},
+		{"bare 7001 (legacy union)", dto.QuizPlanScope{Chapters: []string{"7001"}}, 262},
+	} {
+		got, err := svc.EstimatePlanScope(ctx, c.scope, nil, nil)
+		if err != nil {
+			t.Fatalf("estimate %s: %v", c.name, err)
+		}
+		if got != c.want {
+			t.Errorf("estimate %s = %d, want %d", c.name, got, c.want)
 		}
 	}
 
@@ -140,8 +298,8 @@ func TestQuizV2RealBankEndToEnd(t *testing.T) {
 		}
 		modeTotals[mode] = page.Total
 	}
-	if sum := modeTotals[1] + modeTotals[2] + modeTotals[3] + modeTotals[4]; sum != 35784 {
-		t.Errorf("q_mode totals sum to %d, want 35784 (%v)", sum, modeTotals)
+	if sum := modeTotals[1] + modeTotals[2] + modeTotals[3] + modeTotals[4]; sum != 149758 {
+		t.Errorf("q_mode totals sum to %d, want 149758 (%v)", sum, modeTotals)
 	}
 	if modeTotals[QuizQModeMulti] == 0 || modeTotals[QuizQModeJudge] == 0 || modeTotals[QuizQModeSubjective] == 0 {
 		t.Fatalf("one of the non-single modes is empty: %v", modeTotals)
@@ -519,6 +677,64 @@ func TestQuizV2RealBankEndToEnd(t *testing.T) {
 	}
 	if len(history) != 2 {
 		t.Errorf("history rows = %d, want 2", len(history))
+	}
+
+	// ── 9b. 年份刷题: a whole year and one unit over the real three-level tree ────────────
+	// ── 9b. 年份刷题：整年与单单元，走真实三层目录 ──────────────────────────────────────
+	//
+	// The workbench sends the year node as subject_id with no chapter for 「整年」, and the
+	// unit node as chapter_id for 「分单元」. 2008 is the year pinned here because its 165
+	// questions fit under the 300-question paper cap, so "the whole year" is provable rather
+	// than clipped: all four of its units must appear in the paper.
+	//
+	// 工作台「整年」只发年份节点作为 subject_id、不带章节；「分单元」则带上单元节点作为 chapter_id。
+	// 这里钉 2008 年，因为它 165 道题在 300 题的卷面上限之内，「整年」因此是可证的而不是被截断的：
+	// 它的四个单元必须全部出现在卷面上。
+
+	yearPaper, err := svc.StartExam(ctx, profile, dto.QuizExamStartReq{
+		Title: "真实题库 · 2008 年份整卷", Mode: "year", Bank: "practitioner",
+		SubjectID: "practitioner:s:year-2008", Count: 300, DurationMin: 240,
+	})
+	if err != nil {
+		t.Fatalf("start whole-year exam: %v", err)
+	}
+	if yearPaper.TotalCount != 165 || len(yearPaper.Questions) != 165 {
+		t.Errorf("whole-year paper = %d/%d questions, want 165/165",
+			yearPaper.TotalCount, len(yearPaper.Questions))
+	}
+	units := map[string]int{}
+	for _, q := range yearPaper.Questions {
+		if q.BankKey != "practitioner" {
+			t.Errorf("whole-year paper contains %s from bank %q", q.QID, q.BankKey)
+			break
+		}
+		units[q.ChapterID]++
+	}
+	if len(units) != 4 {
+		t.Errorf("whole-year paper covers %d units (%v), want all 4", len(units), units)
+	}
+	for _, unit := range []string{"year-527dc6-15001", "year-527dc6-15002", "year-527dc6-15003", "year-527dc6-15004"} {
+		if units[unit] == 0 {
+			t.Errorf("whole-year paper is missing unit %s", unit)
+		}
+	}
+
+	unitPaper, err := svc.StartExam(ctx, profile, dto.QuizExamStartReq{
+		Title: "真实题库 · 2008 第四单元", Mode: "year", Bank: "practitioner",
+		SubjectID: "practitioner:s:year-2008", ChapterID: "practitioner:c:year-527dc6-15004",
+		Count: 300, DurationMin: 120,
+	})
+	if err != nil {
+		t.Fatalf("start unit exam: %v", err)
+	}
+	if unitPaper.TotalCount != 121 {
+		t.Errorf("unit paper = %d questions, want 121", unitPaper.TotalCount)
+	}
+	for _, q := range unitPaper.Questions {
+		if q.ChapterID != "year-527dc6-15004" {
+			t.Errorf("unit paper contains %s with chapterId=%q, want year-527dc6-15004", q.QID, q.ChapterID)
+			break
+		}
 	}
 
 	// ── 10. Private note and Markdown export ─────────────────────────────────────────────

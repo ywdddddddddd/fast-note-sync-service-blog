@@ -577,6 +577,7 @@ html.dark .qz-textarea{color-scheme:dark}
 .qz-tree-row.is-bank{font-weight:500}
 .qz-tree-row.is-l2{padding-left:1.55rem}
 .qz-tree-row.is-l3{padding-left:3.1rem;color:var(--muted-foreground)}
+.qz-tree-row.is-l4{padding-left:4.65rem;color:var(--muted-foreground)}
 .qz-tree-body[hidden]{display:none}
 .qz-tree-row input{flex:0 0 auto;width:1rem;height:1rem;accent-color:var(--graph-accent);cursor:pointer}
 .qz-tree-t{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -627,6 +628,27 @@ html.dark .qz-textarea{color-scheme:dark}
 .qz-node-m{flex:0 0 auto;display:flex;align-items:center;gap:.4rem;font-size:var(--qz-fs-1);
   color:var(--muted-foreground);font-variant-numeric:tabular-nums}
 .qz-node .qz-bar{flex:0 0 3.5rem;width:3.5rem}
+/* 3 层目录树的第二层：整行仍是 .qz-node 的观感，但行内多一个「整科开刷」次级按钮。
+   行本身拆成「主键 + 动作键」两个按钮，而不是按钮套按钮——嵌套按钮在解析与读屏里
+   都是坏结构。颜色全部走主题变量（--border / --foreground / --muted-foreground /
+   --primary），三条主题轨道自动跟随，因此这里不需要再写一条 html.dark 覆盖；
+   一旦有人要加，孪生的 html:not(.light) 必须同文件补上。 */
+.qz-acc-sub{margin:0}
+.qz-node.is-group{display:flex;align-items:center;gap:.4rem;padding-right:.5rem}
+.qz-node-h{
+  display:flex;align-items:center;gap:.6rem;flex:1 1 auto;min-width:0;
+  appearance:none;border:0;background:transparent;color:inherit;
+  font:inherit;font-size:inherit;text-align:left;padding:0;cursor:pointer;
+}
+.qz-node-h[aria-expanded="true"] .qz-caret{rotate:90deg;opacity:.9}
+.qz-node-act{
+  flex:0 0 auto;appearance:none;font:inherit;font-size:var(--qz-fs-1);cursor:pointer;
+  padding:.15rem .5rem;border-radius:999px;min-height:28px;
+  border:1px solid var(--border);background:transparent;color:var(--muted-foreground);
+  transition:border-color .16s ease,color .16s ease;
+}
+.qz-node-act:hover{color:var(--foreground);border-color:color-mix(in srgb,var(--primary) 38%,var(--border))}
+.qz-acc-sub:last-child .qz-node{border-bottom:0}
 .qz-filterbar{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;margin:0 0 .8rem}
 
 /* ── 沉浸顶栏：52px 一条 + 顶缘 2px 进度条 ────────────────────────────
@@ -695,6 +717,10 @@ html.dark .qz-textarea{color-scheme:dark}
   margin:0 0 1rem;overflow-wrap:anywhere;word-break:break-word;
 }
 .qz-qstem strong{font-weight:600}
+/* A3/A4 缺共用病例前缀时的轻量说明：一行淡色小字，不加图标、不做折叠。
+   字号走 --qz-fs-1（乘 --qz-scale，字号开关对它同样生效），颜色走 --muted-foreground，
+   三条主题轨道自动跟随，因此不需要再写一条 html.dark 覆盖。 */
+.qz-case-hint{margin:0 0 .55rem;font-size:var(--qz-fs-1);line-height:1.6;color:var(--muted-foreground)}
 /* 覆盖浏览器默认的刺眼荧光黄 #ffff00：解析、题干、搜题与 AI 抽屉统一走苍绿淡底；
    对错标记（（A对）/（B错））各自走局部语义色，浅色与双轨暗色共用同一套三轨变量。 */
 .fns-quiz mark,#qz-imm mark,.qz-float mark{
@@ -1006,7 +1032,7 @@ html.dark .qz-textarea{color-scheme:dark}
 .qz-toast.is-bad{background:var(--qz-bad);color:var(--primary-foreground)}
 
 /* ── 模拟考场 ───────────────────────────────────────────────────────── */
-.qz-exam-hero{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.7rem;margin:0 0 1rem}
+.qz-exam-hero{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.7rem;margin:0 0 1rem}
 .qz-exam-opt{
   appearance:none;text-align:left;font:inherit;color:inherit;cursor:pointer;
   border:1px solid var(--border);border-radius:1rem;background:var(--card);
@@ -1213,7 +1239,7 @@ html.dark .qz-textarea{color-scheme:dark}
   .qz-badge{max-width:100%;white-space:normal}
   /* 移动端所有可点目标 44px：手指不是指针，36px 的胶囊在真机上按不中。
      .qz-badge-btn 留在同行元信息行内保持紧凑药丸高度，不把「20 校考过」撑高掉行。 */
-  .qz-btn,.qz-pill,.qz-icon,.qz-mig-x,.qz-srs-act,.qz-decide-b,.qz-tip-link{min-height:44px}
+  .qz-btn,.qz-pill,.qz-icon,.qz-mig-x,.qz-srs-act,.qz-decide-b,.qz-tip-link,.qz-node-act{min-height:44px}
   .qz-icon{min-width:44px}
   .qz-input,.qz-select{min-height:44px}
   /* iOS 在聚焦字号小于 16px 的输入框时会自动放大整页，而放大后不会自己缩回去。
@@ -1265,7 +1291,7 @@ html.dark .qz-textarea{color-scheme:dark}
    那四行是「动效层本来设计过、但没接线」最硬的证据。 */
 @media (prefers-reduced-motion:reduce){
   .qz-tab::after,.qz-icon,.qz-btn,.qz-pill,.qz-decide-b,.qz-opt,.qz-bank,
-  .qz-node,.qz-caret,.qz-rel-card,.qz-srs-act,.qz-mig-x,.qz-badge-btn,
+  .qz-node,.qz-node-act,.qz-caret,.qz-rel-card,.qz-srs-act,.qz-mig-x,.qz-badge-btn,
   .qz-bar i,.qz-prog i,#qz-imm-prog i,.qz-drawer,.qz-sheetp,.qz-fold,
   .qz-input,.qz-select,.qz-textarea,.qz-tree-row,.qz-exam-opt,.qz-hist-row,
   .qz-veil,.qz-dialog,.qz-toast,.qz-menu,.qz-cta-b,.qz-imm-count,.qz-plan-row,

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -202,22 +203,32 @@ func qv2BuildTestBank(t *testing.T, path string) {
 		}
 	}
 	for _, q := range qv2TestQuestions() {
-		if _, err := db.Exec(`INSERT INTO quiz_questions
-			(qid, raw_id, bank_key, subject_id, subject_name, chapter_id, chapter_name, sort_order,
-			 q_mode, type_str, group_key, group_seq, stem, options_json, answer, explanation,
-			 restore_text, outline_text, difficulty, exam_year, school_name, dup_fingerprint,
-			 dup_school_count, dup_schools_json)
-			VALUES (?, ?, 'oral', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			q.QID, q.RawID, q.SubjectID, q.SubjectName, q.ChapterID, q.ChapterName, q.SortOrder,
-			q.QMode, q.TypeStr, q.GroupKey, q.GroupSeq, q.Stem, q.OptionsJSON, q.Answer,
-			q.Explanation, q.RestoreText, q.OutlineText, q.Difficulty, q.ExamYear, q.SchoolName,
-			"fp-"+q.QID, q.DupSchoolCount, q.DupSchoolsJSON); err != nil {
-			t.Fatalf("insert question %s: %v", q.QID, err)
-		}
-		if _, err := db.Exec(`INSERT INTO quiz_questions_fts (qid, stem, explanation, restore_text)
-			VALUES (?, ?, ?, ?)`, q.QID, q.Stem, q.Explanation, q.RestoreText); err != nil {
-			t.Fatalf("insert fts %s: %v", q.QID, err)
-		}
+		qv2InsertTestQuestion(t, db, "oral", q)
+	}
+}
+
+// qv2InsertTestQuestion inserts one fixture question and its search row into an open bank file.
+// The bank key is a parameter because the fixtures now hold more than one bank.
+//
+// qv2InsertTestQuestion 向一个已打开的题库文件插入一道夹具题及其搜索行。库键是参数，
+// 因为夹具现在不止一个库。
+func qv2InsertTestQuestion(t *testing.T, db *sql.DB, bankKey string, q qv2TestQuestion) {
+	t.Helper()
+	if _, err := db.Exec(`INSERT INTO quiz_questions
+		(qid, raw_id, bank_key, subject_id, subject_name, chapter_id, chapter_name, sort_order,
+		 q_mode, type_str, group_key, group_seq, stem, options_json, answer, explanation,
+		 restore_text, outline_text, difficulty, exam_year, school_name, dup_fingerprint,
+		 dup_school_count, dup_schools_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		q.QID, q.RawID, bankKey, q.SubjectID, q.SubjectName, q.ChapterID, q.ChapterName, q.SortOrder,
+		q.QMode, q.TypeStr, q.GroupKey, q.GroupSeq, q.Stem, q.OptionsJSON, q.Answer,
+		q.Explanation, q.RestoreText, q.OutlineText, q.Difficulty, q.ExamYear, q.SchoolName,
+		"fp-"+q.QID, q.DupSchoolCount, q.DupSchoolsJSON); err != nil {
+		t.Fatalf("insert question %s: %v", q.QID, err)
+	}
+	if _, err := db.Exec(`INSERT INTO quiz_questions_fts (qid, stem, explanation, restore_text)
+		VALUES (?, ?, ?, ?)`, q.QID, q.Stem, q.Explanation, q.RestoreText); err != nil {
+		t.Fatalf("insert fts %s: %v", q.QID, err)
 	}
 }
 
@@ -2153,5 +2164,490 @@ func TestAskDirectCompletionExtraBodyAndFailover(t *testing.T) {
 	}, "sys", "usr", 512)
 	if err != nil || text2 != "1. 非流式响应正常" || model2 != "m-json" {
 		t.Fatalf("non-streaming AskDirectCompletion = (%q, %q, %v)", text2, model2, err)
+	}
+}
+
+// ── Hot reload and the three-level tree ──────────────────────────────────────────────────
+
+// qv2TestNode is one directory node of a fixture bank.
+//
+// qv2TestNode 是夹具题库的一个目录节点。
+type qv2TestNode struct {
+	NodeID, ParentID, Title, Identity string
+	Level, SortOrder, QuestionCount   int
+}
+
+// qv2TestBank is one bank of a fixture file.
+//
+// qv2TestBank 是夹具文件中的一个库。
+type qv2TestBank struct {
+	Key, Name string
+	Nodes     []qv2TestNode
+	Questions []qv2TestQuestion
+}
+
+// qv2BuildBankFile writes a bank file holding every given bank. It is the multi-bank,
+// multi-level counterpart of qv2BuildTestBank: the hot-reload test needs a replacement file
+// with a second bank in it, and the tree test needs a real level-1 → level-2 → level-3
+// directory rather than the flat two-level fixture.
+//
+// The file is built without WAL on purpose: the tests rename it into place while the service
+// still holds the previous file open, and a stale -wal next to the target path would be
+// replayed into the new file.
+//
+// qv2BuildBankFile 写出一个包含全部给定库的题库文件。它是 qv2BuildTestBank 的多库、多层版本：
+// 热重载测试需要一份含第二个库的替换文件，树测试需要真正的 Level-1 → Level-2 → Level-3 目录，
+// 而不是扁平的两层夹具。
+//
+// 文件刻意不用 WAL：测试会在服务仍持有上一个文件时把它重命名就位，而目标路径旁残留的 -wal
+// 会被回放进新文件。
+func qv2BuildBankFile(t *testing.T, path string, banks []qv2TestBank) {
+	t.Helper()
+	db, err := sql.Open(gosqlite.DriverName, qv2DSN(path, "busy_timeout(5000)"))
+	if err != nil {
+		t.Fatalf("open bank: %v", err)
+	}
+	defer db.Close()
+	for _, stmt := range qv2TestBankSchema {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("create bank schema: %v", err)
+		}
+	}
+	if _, err := db.Exec(`CREATE VIRTUAL TABLE quiz_questions_fts USING fts5(qid, stem, explanation, restore_text)`); err != nil {
+		t.Fatalf("create fts: %v", err)
+	}
+	for i, b := range banks {
+		if _, err := db.Exec(`INSERT INTO quiz_banks
+			(bank_key, name, sort_order, question_count, subject_label, chapter_label)
+			VALUES (?, ?, ?, ?, '学科', '章节')`,
+			b.Key, b.Name, i+1, len(b.Questions)); err != nil {
+			t.Fatalf("insert bank %s: %v", b.Key, err)
+		}
+		for _, n := range b.Nodes {
+			if _, err := db.Exec(`INSERT INTO quiz_nodes
+				(node_id, bank_key, parent_id, level, title, sort_order, question_count, identity_id)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				n.NodeID, b.Key, n.ParentID, n.Level, n.Title, n.SortOrder, n.QuestionCount, n.Identity); err != nil {
+				t.Fatalf("insert node %s: %v", n.NodeID, err)
+			}
+		}
+		for _, q := range b.Questions {
+			qv2InsertTestQuestion(t, db, b.Key, q)
+		}
+	}
+}
+
+// qv2ChoiceQuestion builds one single-choice fixture question whose answer is A.
+//
+// qv2ChoiceQuestion 构造一道答案为 A 的单选夹具题。
+func qv2ChoiceQuestion(qid, subjectID, subjectName, chapterID, chapterName string, sortOrder int) qv2TestQuestion {
+	return qv2TestQuestion{
+		QID: qid, RawID: "raw-" + qid,
+		SubjectID: subjectID, SubjectName: subjectName,
+		ChapterID: chapterID, ChapterName: chapterName,
+		TypeStr: "单选题", SortOrder: sortOrder, QMode: QuizQModeSingle,
+		Stem:        "题目 " + qid,
+		OptionsJSON: `[{"key":"A","text":"对"},{"key":"B","text":"错"}]`,
+		Answer:      "A", Explanation: "解析 " + qid,
+	}
+}
+
+// qv2ThreeLevelBanks is the three-level fixture. "final" holds one year group (level 1), two
+// papers (level 2) and three chapters (level 3); "other" deliberately reuses the chapter id
+// "y1-1-01" so a cross-bank leak shows up as extra questions instead of passing silently.
+//
+// qv2ThreeLevelBanks 是三层夹具。「final」有一个年份组（Level 1）、两份卷（Level 2）与三个章节
+// （Level 3）；「other」故意复用 chapter_id「y1-1-01」，使跨库串题会表现为多出来的题，
+// 而不是静默通过。
+func qv2ThreeLevelBanks() []qv2TestBank {
+	return []qv2TestBank{
+		{
+			Key: "final", Name: "期末真题",
+			Nodes: []qv2TestNode{
+				{NodeID: "final:g:y1", Level: 1, Title: "2025 年真题", SortOrder: 1, QuestionCount: 5, Identity: "y1"},
+				{NodeID: "final:s:y1-1", ParentID: "final:g:y1", Level: 2, Title: "第一单元", SortOrder: 1, QuestionCount: 3, Identity: "y1-1"},
+				{NodeID: "final:s:y1-2", ParentID: "final:g:y1", Level: 2, Title: "第二单元", SortOrder: 2, QuestionCount: 2, Identity: "y1-2"},
+				{NodeID: "final:c:y1-1-01", ParentID: "final:s:y1-1", Level: 3, Title: "牙体牙髓病学", SortOrder: 1, QuestionCount: 2, Identity: "y1-1-01"},
+				{NodeID: "final:c:y1-1-02", ParentID: "final:s:y1-1", Level: 3, Title: "牙周病学", SortOrder: 2, QuestionCount: 1, Identity: "y1-1-02"},
+				{NodeID: "final:c:y1-2-01", ParentID: "final:s:y1-2", Level: 3, Title: "口腔颌面外科学", SortOrder: 1, QuestionCount: 2, Identity: "y1-2-01"},
+			},
+			Questions: []qv2TestQuestion{
+				qv2ChoiceQuestion("f1", "y1-1", "第一单元", "y1-1-01", "牙体牙髓病学", 1),
+				qv2ChoiceQuestion("f2", "y1-1", "第一单元", "y1-1-01", "牙体牙髓病学", 2),
+				qv2ChoiceQuestion("f3", "y1-1", "第一单元", "y1-1-02", "牙周病学", 3),
+				qv2ChoiceQuestion("f4", "y1-2", "第二单元", "y1-2-01", "口腔颌面外科学", 4),
+				qv2ChoiceQuestion("f5", "y1-2", "第二单元", "y1-2-01", "口腔颌面外科学", 5),
+			},
+		},
+		{
+			Key: "other", Name: "另一个库",
+			Nodes: []qv2TestNode{
+				{NodeID: "other:s:o1", Level: 1, Title: "撞号学科", SortOrder: 1, QuestionCount: 3, Identity: "o1"},
+				{NodeID: "other:c:y1-1-01", ParentID: "other:s:o1", Level: 2, Title: "同号章节", SortOrder: 1, QuestionCount: 3, Identity: "y1-1-01"},
+			},
+			Questions: []qv2TestQuestion{
+				qv2ChoiceQuestion("o1", "o1", "撞号学科", "y1-1-01", "同号章节", 1),
+				qv2ChoiceQuestion("o2", "o1", "撞号学科", "y1-1-01", "同号章节", 2),
+				qv2ChoiceQuestion("o3", "o1", "撞号学科", "y1-1-01", "同号章节", 3),
+			},
+		},
+	}
+}
+
+// qv2ReloadBanks is the replacement file for the hot-reload test: the same "oral" bank the
+// service already serves, plus a second bank it has never seen.
+//
+// qv2ReloadBanks 是热重载测试的替换文件：服务已在服务的同一个「oral」库，加上一个它从未见过的库。
+func qv2ReloadBanks() []qv2TestBank {
+	return []qv2TestBank{
+		{
+			Key: "oral", Name: "口腔题库",
+			Nodes: []qv2TestNode{
+				{NodeID: "n-s1", Level: 1, Title: "口腔修复学", SortOrder: 1, QuestionCount: 4, Identity: "S1"},
+				{NodeID: "n-c1", ParentID: "n-s1", Level: 2, Title: "第一章 牙体解剖", SortOrder: 1, QuestionCount: 2, Identity: "C1"},
+				{NodeID: "n-c2", ParentID: "n-s1", Level: 2, Title: "第二章 牙周", SortOrder: 2, QuestionCount: 2, Identity: "C2"},
+				{NodeID: "n-s2", Level: 1, Title: "口腔颌面外科学", SortOrder: 2, QuestionCount: 3, Identity: "S2"},
+			},
+			Questions: qv2TestQuestions(),
+		},
+		{
+			Key: "extra", Name: "新增题库",
+			Nodes: []qv2TestNode{
+				{NodeID: "extra:s:e1", Level: 1, Title: "新增学科", SortOrder: 1, QuestionCount: 2, Identity: "E1"},
+				{NodeID: "extra:c:e1-1", ParentID: "extra:s:e1", Level: 2, Title: "新增章节", SortOrder: 1, QuestionCount: 2, Identity: "E1-1"},
+			},
+			Questions: []qv2TestQuestion{
+				qv2ChoiceQuestion("x1", "E1", "新增学科", "E1-1", "新增章节", 1),
+				qv2ChoiceQuestion("x2", "E1", "新增学科", "E1-1", "新增章节", 2),
+			},
+		},
+	}
+}
+
+// qv2ForceBankCheck makes the next bank() call re-stat the file instead of trusting the
+// two-second cache, so a test observes a reload immediately rather than after a sleep.
+//
+// qv2ForceBankCheck 使下一次 bank() 调用重新 stat 文件而不是相信两秒缓存，测试因此能立刻看到
+// 一次重载，而不必 sleep。
+func qv2ForceBankCheck(s *QuizV2Service) {
+	s.bankMu.Lock()
+	s.bankCheckedAt = time.Time{}
+	s.bankMu.Unlock()
+}
+
+// qv2TreeNodesByID flattens a nested tree into node_id -> node.
+//
+// qv2TreeNodesByID 把嵌套的树摊平成 node_id → 节点。
+func qv2TreeNodesByID(nodes []dto.QuizNodeDTO) map[string]dto.QuizNodeDTO {
+	out := make(map[string]dto.QuizNodeDTO, len(nodes))
+	var walk func([]dto.QuizNodeDTO)
+	walk = func(in []dto.QuizNodeDTO) {
+		for _, n := range in {
+			out[n.NodeID] = n
+			walk(n.Children)
+		}
+	}
+	walk(nodes)
+	return out
+}
+
+// qv2ReplaceBankFile swaps a freshly built bank file into place the way a deployment does. On
+// Linux that is one rename; Windows refuses to rename over a file the running service still has
+// open, so the same bytes are copied into the live path instead. Either way the file the service
+// watches changes, which is what the reload has to notice.
+//
+// qv2ReplaceBankFile 像一次部署那样把刚构建好的题库文件换进就位。在 Linux 上是一次 rename；
+// Windows 拒绝重命名一个仍被运行中服务打开的文件，因此改为把同样的字节拷贝进现用路径。
+// 两种方式都改变了服务监视的那个文件，而热重载必须注意到这一点。
+func qv2ReplaceBankFile(t *testing.T, next, path string) {
+	t.Helper()
+	if err := os.Rename(next, path); err == nil {
+		return
+	}
+	raw, err := os.ReadFile(next)
+	if err != nil {
+		t.Fatalf("read the replacement bank: %v", err)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatalf("copy the replacement bank into place: %v", err)
+	}
+}
+
+// TestQuizV2BankHotReload is the "no restart" contract: a deployment replaces the bank file
+// while the service is running and the very next request must read the new banks — while a
+// corrupt replacement must leave the previous bank serving instead of taking the page down.
+//
+// TestQuizV2BankHotReload 是「不停服」契约：部署在服务运行中替换题库文件，下一个请求就必须读到
+// 新的库；而一次损坏的替换必须让上一个题库继续服务，而不是把页面弄挂。
+func TestQuizV2BankHotReload(t *testing.T) {
+	dir := t.TempDir()
+	bankPath := filepath.Join(dir, "quiz-bank.sqlite3")
+	userPath := filepath.Join(dir, "quiz-user.sqlite3")
+	qv2BuildTestBank(t, bankPath)
+
+	cfg := &config.BlogConfig{
+		QuizBankPath:   bankPath,
+		QuizUserDBPath: userPath,
+	}
+	svc := NewQuizV2Service(cfg, "test-sign-secret", zap.NewNop())
+	t.Cleanup(func() { _ = svc.Close() })
+	ctx := context.Background()
+
+	page, err := svc.QueryQuestions(ctx, "p1", dto.QuizQueryReq{})
+	if err != nil {
+		t.Fatalf("query before reload: %v", err)
+	}
+	if page.Total != 7 {
+		t.Fatalf("total before reload = %d, want 7", page.Total)
+	}
+
+	// A deployment writes the new bank next to the old one and renames it into place, which is
+	// the only replacement shape that never exposes a half-written file.
+	//
+	// 部署把新题库写在旧题库旁边再重命名就位，这是唯一不会暴露半写文件的替换方式。
+	next := filepath.Join(dir, "quiz-bank.next.sqlite3")
+	qv2BuildBankFile(t, next, qv2ReloadBanks())
+	qv2ReplaceBankFile(t, next, bankPath)
+	qv2ForceBankCheck(svc)
+
+	page, err = svc.QueryQuestions(ctx, "p1", dto.QuizQueryReq{Bank: "extra"})
+	if err != nil {
+		t.Fatalf("query the new bank: %v", err)
+	}
+	if page.Total != 2 {
+		t.Fatalf("new bank total = %d, want 2", page.Total)
+	}
+	page, err = svc.QueryQuestions(ctx, "p1", dto.QuizQueryReq{Bank: "oral"})
+	if err != nil {
+		t.Fatalf("query the old bank after reload: %v", err)
+	}
+	if page.Total != 7 {
+		t.Fatalf("old bank total after reload = %d, want 7", page.Total)
+	}
+	boot, err := svc.Bootstrap(ctx, "p1")
+	if err != nil {
+		t.Fatalf("bootstrap after reload: %v", err)
+	}
+	if len(boot.Banks) != 2 {
+		t.Fatalf("banks after reload = %d, want 2", len(boot.Banks))
+	}
+
+	// A corrupt file must be rejected and the bank that is already open must keep answering: a
+	// bad copy degrades to "still the previous bank", never to an outage. The config is pointed
+	// at it rather than overwriting the live file, because an in-place corrupt write would
+	// destroy the very handle this test asserts is still serving.
+	//
+	// 损坏的文件必须被拒绝，已经打开的题库必须继续作答：一次坏的拷贝退化成「还是上一个题库」，
+	// 绝不是一次故障。这里把配置指向它，而不是覆盖现用文件，因为一次原地的损坏写入会毁掉
+	// 本测试正要断言仍在服务的那个句柄。
+	broken := filepath.Join(dir, "quiz-bank.broken.sqlite3")
+	if err := os.WriteFile(broken, []byte("this is not a sqlite database"), 0o644); err != nil {
+		t.Fatalf("write broken bank: %v", err)
+	}
+	cfg.QuizBankPath = broken
+	qv2ForceBankCheck(svc)
+
+	if !svc.Available() {
+		t.Fatal("a broken replacement must not make the open bank unavailable")
+	}
+	page, err = svc.QueryQuestions(ctx, "p1", dto.QuizQueryReq{Bank: "extra"})
+	if err != nil {
+		t.Fatalf("query after a broken replacement: %v", err)
+	}
+	if page.Total != 2 {
+		t.Fatalf("total after a broken replacement = %d, want the previous bank's 2", page.Total)
+	}
+}
+
+// TestQuizV2ThreeLevelTreeScopeAndExam walks a real level-1 → level-2 → level-3 bank: the tree
+// must roll progress up through all three levels, and every entry point — plan estimate, random
+// drill, whole-subject browsing and whole-paper exam — must read the same exact chapter set,
+// with a second bank reusing one chapter id to prove nothing leaks across banks.
+//
+// TestQuizV2ThreeLevelTreeScopeAndExam 走一个真正的 Level-1 → Level-2 → Level-3 题库：树必须把进度
+// 向上汇总穿过三层，而每一个入口——计划预估、随机刷题、整科开刷与整卷模考——都必须读到同一组
+// 精确章节，并由第二个库复用一个章节 id 来证明没有任何东西跨库泄漏。
+func TestQuizV2ThreeLevelTreeScopeAndExam(t *testing.T) {
+	dir := t.TempDir()
+	bankPath := filepath.Join(dir, "quiz-bank.sqlite3")
+	userPath := filepath.Join(dir, "quiz-user.sqlite3")
+	qv2BuildBankFile(t, bankPath, qv2ThreeLevelBanks())
+
+	svc := NewQuizV2Service(&config.BlogConfig{
+		QuizBankPath:   bankPath,
+		QuizUserDBPath: userPath,
+	}, "test-sign-secret", zap.NewNop())
+	t.Cleanup(func() { _ = svc.Close() })
+	ctx := context.Background()
+	const profile = "p3"
+
+	tree, err := svc.GetTree(ctx, profile, "final")
+	if err != nil {
+		t.Fatalf("get tree: %v", err)
+	}
+	if len(tree.Nodes) != 1 || tree.Nodes[0].NodeID != "final:g:y1" {
+		t.Fatalf("roots = %+v, want the single year group", tree.Nodes)
+	}
+	if got := len(tree.Nodes[0].Children); got != 2 {
+		t.Fatalf("level-2 children = %d, want 2", got)
+	}
+	if got := len(tree.Nodes[0].Children[0].Children); got != 2 {
+		t.Fatalf("level-3 children of the first paper = %d, want 2", got)
+	}
+
+	// One right answer in y1-1-01 and one wrong answer in y1-2-01: every level above them must
+	// report exactly that, which is what "progress rolls up" means for a three-level tree.
+	//
+	// 在 y1-1-01 答对一道、在 y1-2-01 答错一道：它们上面的每一层都必须恰好报告这个数字，
+	// 这就是三层树的「进度向上汇总」。
+	if _, err := svc.SubmitAnswer(ctx, profile, dto.QuizAnswerReq{QID: "f1", Choice: "A"}); err != nil {
+		t.Fatalf("answer f1: %v", err)
+	}
+	if _, err := svc.SubmitAnswer(ctx, profile, dto.QuizAnswerReq{QID: "f4", Choice: "B"}); err != nil {
+		t.Fatalf("answer f4: %v", err)
+	}
+	tree, err = svc.GetTree(ctx, profile, "final")
+	if err != nil {
+		t.Fatalf("get tree after answering: %v", err)
+	}
+	nodes := qv2TreeNodesByID(tree.Nodes)
+	for _, want := range []struct {
+		id                   string
+		done, correct, wrong int
+	}{
+		{"final:c:y1-1-01", 1, 1, 0},
+		{"final:c:y1-1-02", 0, 0, 0},
+		{"final:c:y1-2-01", 1, 0, 1},
+		{"final:s:y1-1", 1, 1, 0},
+		{"final:s:y1-2", 1, 0, 1},
+		{"final:g:y1", 2, 1, 1},
+	} {
+		n, ok := nodes[want.id]
+		if !ok {
+			t.Fatalf("node %s missing from the tree", want.id)
+		}
+		if n.DoneCount != want.done || n.CorrectCount != want.correct || n.WrongCount != want.wrong {
+			t.Errorf("%s progress = done %d correct %d wrong %d, want %d/%d/%d",
+				want.id, n.DoneCount, n.CorrectCount, n.WrongCount, want.done, want.correct, want.wrong)
+		}
+	}
+	if tree.Bank.DoneCount != 2 || tree.Bank.CorrectCount != 1 || tree.Bank.WrongCount != 1 {
+		t.Errorf("bank progress = done %d correct %d wrong %d, want 2/1/1",
+			tree.Bank.DoneCount, tree.Bank.CorrectCount, tree.Bank.WrongCount)
+	}
+
+	// Every scope shape, including the two the old value-only match got wrong: a level-1 or
+	// level-2 node (which has no column of its own) and a chapter id that exists in two banks.
+	//
+	// 每一种范围形状，包括旧的值匹配弄错的两种：Level-1/Level-2 节点（它没有自己的列），
+	// 以及一个在两个库里都存在的章节 id。
+	for _, c := range []struct {
+		name  string
+		scope dto.QuizPlanScope
+		want  int
+	}{
+		{"level-1 year group", dto.QuizPlanScope{Subjects: []string{"final:g:y1"}}, 5},
+		{"level-2 paper", dto.QuizPlanScope{Chapters: []string{"final:s:y1-1"}}, 3},
+		{"level-3 chapter", dto.QuizPlanScope{Chapters: []string{"final:c:y1-2-01"}}, 2},
+		{"colliding chapter id stays in its bank", dto.QuizPlanScope{Chapters: []string{"final:c:y1-1-01"}}, 2},
+		{"the other bank's same id", dto.QuizPlanScope{Chapters: []string{"other:c:y1-1-01"}}, 3},
+		{"union of a node and a whole bank", dto.QuizPlanScope{Banks: []string{"other"}, Subjects: []string{"final:g:y1"}}, 8},
+	} {
+		got, err := svc.EstimatePlanScope(ctx, c.scope, nil, nil)
+		if err != nil {
+			t.Fatalf("estimate %s: %v", c.name, err)
+		}
+		if got != c.want {
+			t.Errorf("estimate %s = %d, want %d", c.name, got, c.want)
+		}
+	}
+
+	// A random drill over a level-1, level-2 and level-3 node: the pool must be the node's
+	// chapters and nothing else.
+	//
+	// 在 Level-1、Level-2、Level-3 节点上随机刷题：题池必须是该节点的章节，别的都不能进来。
+	for _, c := range []struct {
+		name  string
+		scope dto.QuizPlanScope
+		bank  string
+		want  int
+	}{
+		{"level-1", dto.QuizPlanScope{Subjects: []string{"final:g:y1"}}, "final", 5},
+		{"level-2", dto.QuizPlanScope{Subjects: []string{"final:s:y1-1"}}, "final", 3},
+		{"level-3", dto.QuizPlanScope{Chapters: []string{"final:c:y1-2-01"}}, "final", 2},
+		{"other bank's same chapter id", dto.QuizPlanScope{Chapters: []string{"other:c:y1-1-01"}}, "other", 3},
+	} {
+		resp, err := svc.RandomQuestions(ctx, profile, dto.QuizRandomConfig{Scope: c.scope, Count: 20})
+		if err != nil {
+			t.Fatalf("random %s: %v", c.name, err)
+		}
+		if resp.TotalInScope != c.want {
+			t.Errorf("random %s totalInScope = %d, want %d", c.name, resp.TotalInScope, c.want)
+		}
+		for _, q := range resp.Questions {
+			if q.BankKey != c.bank {
+				t.Errorf("random %s returned %s from bank %q, want %q", c.name, q.QID, q.BankKey, c.bank)
+				break
+			}
+		}
+	}
+
+	// 整科开刷: the workbench sends a level-2 node as the subject and nothing else.
+	//
+	// 整科开刷：工作台只发一个 Level-2 节点作为学科。
+	page, err := svc.QueryQuestions(ctx, profile, dto.QuizQueryReq{
+		Bank: "final", SubjectID: "final:s:y1-1", Limit: 50,
+	})
+	if err != nil {
+		t.Fatalf("query a whole paper: %v", err)
+	}
+	if page.Total != 3 {
+		t.Errorf("whole paper total = %d, want 3", page.Total)
+	}
+	page, err = svc.QueryQuestions(ctx, profile, dto.QuizQueryReq{
+		Bank: "final", SubjectID: "final:g:y1", Limit: 50,
+	})
+	if err != nil {
+		t.Fatalf("query a whole year group: %v", err)
+	}
+	if page.Total != 5 {
+		t.Errorf("whole year group total = %d, want 5", page.Total)
+	}
+	page, err = svc.QueryQuestions(ctx, profile, dto.QuizQueryReq{
+		Bank: "final", SubjectID: "final:s:y1-1", ChapterID: "final:c:y1-1-02", Limit: 50,
+	})
+	if err != nil {
+		t.Fatalf("query a chapter inside a paper: %v", err)
+	}
+	if page.Total != 1 {
+		t.Errorf("chapter inside a paper total = %d, want 1", page.Total)
+	}
+
+	// 整卷模考: a level-1 node with no chapter id assembles the whole paper.
+	//
+	// 整卷模考：一个不带章节 id 的 Level-1 节点组出整份卷子。
+	paper, err := svc.StartExam(ctx, profile, dto.QuizExamStartReq{
+		Title: "整卷", Mode: "exam", Bank: "final", SubjectID: "final:g:y1", Count: 100,
+	})
+	if err != nil {
+		t.Fatalf("start a whole-paper exam: %v", err)
+	}
+	if paper.TotalCount != 5 {
+		t.Errorf("whole-paper exam total = %d, want 5", paper.TotalCount)
+	}
+	for _, q := range paper.Questions {
+		if q.BankKey != "final" {
+			t.Errorf("whole-paper exam contains %s from bank %q", q.QID, q.BankKey)
+			break
+		}
+	}
+	paper, err = svc.StartExam(ctx, profile, dto.QuizExamStartReq{
+		Title: "单卷", Mode: "exam", Bank: "final", SubjectID: "final:s:y1-1", Count: 100,
+	})
+	if err != nil {
+		t.Fatalf("start a single-paper exam: %v", err)
+	}
+	if paper.TotalCount != 3 {
+		t.Errorf("single-paper exam total = %d, want 3", paper.TotalCount)
 	}
 }

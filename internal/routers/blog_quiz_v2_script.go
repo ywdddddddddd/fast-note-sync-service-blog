@@ -15,19 +15,20 @@ package routers
 // 脚本，两个页面的差别只剩 data-initial-tab 一个属性。
 //
 // 这一版的三条结构性改动，每一条都对应上一版一个真实缺陷：
-//   · 焦点主页。打开 /blog/quiz 先看到「今天还剩多少」，而不是六条页签。新学与到期复习
-//     是两个各自只发自己那一堆的按钮（?kind=new / ?kind=review），按钮上的数字来自
-//     服务端的 todayRemNew / todayRemReview，浏览器不再自己算「配额减已完成」。
-//   · 沉浸态。进任何队列就给 body 加 .qz-immersive，顶栏与页脚退场；外壳、顶缘进度条与
-//     底部决策栏只建一次，切题只换卡片内容容器——上一版每次切题都整页重建，进度条的
-//     transition 因此从来没有跑过一帧。
-//   · 原地反馈。答对答错先乐观上色、解析手风琴原地 0fr→1fr 展开、底部决策栏原地换成
-//     下一组键。整页重建会让读者正在读的那一行跳走，这是这类界面最伤人的一处。
+//
+//	· 焦点主页。打开 /blog/quiz 先看到「今天还剩多少」，而不是六条页签。新学与到期复习
+//	  是两个各自只发自己那一堆的按钮（?kind=new / ?kind=review），按钮上的数字来自
+//	  服务端的 todayRemNew / todayRemReview，浏览器不再自己算「配额减已完成」。
+//	· 沉浸态。进任何队列就给 body 加 .qz-immersive，顶栏与页脚退场；外壳、顶缘进度条与
+//	  底部决策栏只建一次，切题只换卡片内容容器——上一版每次切题都整页重建，进度条的
+//	  transition 因此从来没有跑过一帧。
+//	· 原地反馈。答对答错先乐观上色、解析手风琴原地 0fr→1fr 展开、底部决策栏原地换成
+//	  下一组键。整页重建会让读者正在读的那一行跳走，这是这类界面最伤人的一处。
 //
 // blogQuizV2AssetVer 是脚本 URL 上的版本令牌。手工递增而不是用进程启动时刻：
 // 这份脚本编译在二进制里，但它那一年的 immutable 缓存只在字节真的变化时才值得打破，
 // 一个每次重启都变的令牌会让读者在「根本没碰它」的部署后重新下载一遍。
-const blogQuizV2AssetVer = "q8"
+const blogQuizV2AssetVer = "q9"
 
 // blogQuizV2Script 是工作台的全部交互。
 //
@@ -497,6 +498,7 @@ const blogQuizV2Script = `
       applyFont(S.prefs.fontSize);
       S.recite = !!S.prefs.reciteDefault;
       if (S.boot.available === false) { paintUnavailable(); return; }
+      ensureBank();
       paintView();
       checkMigrate();
     }).catch(function (err) {
@@ -589,6 +591,22 @@ const blogQuizV2Script = `
   function planID(p) { return String(pick(p, ['planId', 'id'], '')); }
   function planName(p) { return String(pick(p, ['name', 'title'], '未命名计划')); }
 
+  /* 6 大题库的兜底顺序与显示名。服务端 S.boot.banks 永远优先；这张表只在首屏还没拿到
+     banks、或部署里银行列表缺失时兜底。顺序就是产品口径：期末、考研、院校、助理、执业、
+     主治，界面上的题库卡片、范围树与下拉框都按它排。 */
+  var BANK_FALLBACK = [
+    { id: 'final', name: '口腔专业期末考试题' },
+    { id: 'kaoyan', name: '考研考点分类题' },
+    { id: 'school', name: '历年考研院校真题' },
+    { id: 'assistant', name: '口腔执业助理考试题' },
+    { id: 'practitioner', name: '口腔执业医师考试题' },
+    { id: 'attending', name: '口腔医学综合主治考试题' }
+  ];
+  /* 三个老库的规模是已知的真实值，兜底时写死是为了让首屏不至于显示「0 题」——数字对不上
+     读者会以为题库没部署成功。final / practitioner / attending 的规模由服务端下发，
+     兜底时留空：宁可显示 0，也不编一个数字。 */
+  var BANK_FALLBACK_TOTAL = { kaoyan: 2550, school: 24202, assistant: 9032 };
+
   function bankLabel(id) {
     var banks = arr(S.boot && S.boot.banks);
     for (var i = 0; i < banks.length; i++) {
@@ -597,9 +615,9 @@ const blogQuizV2Script = `
         return String(pick(b, ['name', 'title'], id));
       }
     }
-    if (id === 'kaoyan') { return '考研考点'; }
-    if (id === 'school') { return '院校真题'; }
-    if (id === 'assistant') { return '口腔执业助理'; }
+    for (var j = 0; j < BANK_FALLBACK.length; j++) {
+      if (BANK_FALLBACK[j].id === String(id)) { return BANK_FALLBACK[j].name; }
+    }
     return String(id || '');
   }
 
@@ -1649,7 +1667,7 @@ const blogQuizV2Script = `
       var id = String(pick(banks[i] || {}, ['bankKey', 'id', 'bank', 'key'], ''));
       if (id) { ids.push(id); }
     }
-    if (!ids.length) { ids = ['kaoyan', 'school', 'assistant']; }
+    if (!ids.length) { ids = BANK_FALLBACK.map(function (b) { return b.id; }); }
     return Promise.all(ids.map(function (id) {
       return apiGet(API + '/tree?bank=' + encodeURIComponent(id)).then(function (r) {
         return { id: id, nodes: arr(r && r.nodes) };
@@ -1659,32 +1677,158 @@ const blogQuizV2Script = `
 
   function treeNodeId(n) { return String(pick(n, ['nodeId', 'nodeID', 'id'], '')); }
 
-  /* 初始折叠态：三大库默认全部收起，只自动展开已勾选了子学科或子章节的库。 */
+  /* 初始折叠态：6 大题库默认全部收起，任何一支只要下面有已勾选节点，就沿路径逐级展开——
+     否则读者打开对话框看不到自己上次选了什么。 */
   function initTreeOpen(trees, sel) {
     var open = { banks: {}, subjects: {} };
+    /* 返回「这一支里有没有显式勾选」，顺手把有勾选的分支标成展开。 */
+    function walk(node) {
+      var id = treeNodeId(node);
+      var hit = !!sel.subjects[id] || !!sel.chapters[id];
+      var kidHit = false;
+      arr(node.children).forEach(function (c) { if (walk(c)) { kidHit = true; } });
+      if (kidHit) { open.subjects[id] = true; }
+      return hit || kidHit;
+    }
     trees.forEach(function (t) {
-      var hasSub = false;
-      arr(t.nodes).forEach(function (n) {
-        var sid = treeNodeId(n);
-        if (sel.subjects[sid]) { hasSub = true; }
-        var hasChap = false;
-        arr(n.children).forEach(function (c) {
-          if (sel.chapters[treeNodeId(c)]) { hasChap = true; hasSub = true; }
-        });
-        if (hasChap) { open.subjects[sid] = true; }
-      });
-      open.banks[t.id] = hasSub;
+      var any = false;
+      arr(t.nodes).forEach(function (n) { if (walk(n)) { any = true; } });
+      open.banks[t.id] = any;
     });
     return open;
   }
 
-  /* 两级可折叠勾选器（计划编辑器与随机范围选择器共用）。
-     顶层三大库默认全部收起，点击箭头或库名展开/折叠；勾题库 = 仅放 scope.banks，
-     勾学科 = 仅放 scope.subjects，勾章节 = 仅放 scope.chapters，绝不越级夹带。 */
+  /* 非叶子节点记在 subjects，叶子记在 chapters：服务端只认这两个袋子，
+     「有没有 children」是唯一判据。 */
+  function selFlagBag(sel, node) {
+    return arr(node.children).length ? sel.subjects : sel.chapters;
+  }
+  function selFlag(sel, node) {
+    return !!selFlagBag(sel, node)[treeNodeId(node)];
+  }
+  function setSelFlag(sel, node, on) {
+    var id = treeNodeId(node);
+    var bag = selFlagBag(sel, node);
+    if (on) { bag[id] = true; } else { delete bag[id]; }
+  }
+  /* 让一整支进入选中态：只留一个显式条目，后代全部清空。 */
+  function markBranch(sel, node) {
+    setSelFlag(sel, node, true);
+    arr(node.children).forEach(function (c) { clearBranch(sel, c); });
+  }
+  function clearBranch(sel, node) {
+    setSelFlag(sel, node, false);
+    arr(node.children).forEach(function (c) { clearBranch(sel, c); });
+  }
+  /* 把一组兄弟里除 keep 以外的每一支都标上。 */
+  function splitSiblings(sel, siblings, keep) {
+    siblings.forEach(function (sib) {
+      if (sib !== keep) { markBranch(sel, sib); }
+    });
+  }
+  /* 后代里有没有显式勾选：半选态的唯一来源。 */
+  function hasCheckedDescendant(sel, node) {
+    var kids = arr(node.children);
+    for (var i = 0; i < kids.length; i++) {
+      if (selFlag(sel, kids[i]) || hasCheckedDescendant(sel, kids[i])) { return true; }
+    }
+    return false;
+  }
+
+  /* 任意层级的可折叠勾选器（计划编辑器与随机范围选择器共用）。
+     顶层 6 大题库默认全部收起，点击箭头或库名展开/折叠；勾题库 = 仅放 scope.banks，
+     非叶子节点 = 仅放 scope.subjects，叶子 = 仅放 scope.chapters，绝不越级夹带。 */
   function buildScopeTree(host, trees, sel, changed, openState) {
     var open = openState || initTreeOpen(trees, sel);
     clear(host);
+
+    function redraw() {
+      buildScopeTree(host, trees, sel, changed, open);
+      changed();
+    }
+
+    /* 勾选一个节点 = 「就要这一支」：先把祖先的整支勾选拆成兄弟，再把自己标上、清空后代。
+       不拆祖先的话，祖先仍覆盖本支，勾选在界面上等于没点。 */
+    function checkNode(bankId, path) {
+      delete sel.banks[bankId];
+      for (var i = 0; i < path.length - 1; i++) {
+        if (!selFlag(sel, path[i])) { continue; }
+        setSelFlag(sel, path[i], false);
+        splitSiblings(sel, arr(path[i].children), path[i + 1]);
+      }
+      markBranch(sel, path[path.length - 1]);
+    }
+
+    /* 取消一个「由祖先带来的」勾选：找到真正被勾的那一层（整库或某个祖先），把它拆成
+       「本分支以外的所有兄弟」，再沿路径逐层拆到本节点，最后不标它。直接删本节点的
+       标记是不够的——祖先还在，下一帧又勾回来。 */
+    function uncheckNode(bankId, roots, path) {
+      var last = path.length - 1;
+      var start = sel.banks[bankId] ? -1 : -2;
+      if (start === -2) {
+        for (var i = 0; i <= last; i++) {
+          if (selFlag(sel, path[i])) { start = i; break; }
+        }
+      }
+      if (start === -2) { return; }
+      if (start < 0) { delete sel.banks[bankId]; } else { setSelFlag(sel, path[start], false); }
+      for (var lv = start; lv < last; lv++) {
+        splitSiblings(sel, lv < 0 ? roots : arr(path[lv].children), path[lv + 1]);
+      }
+      setSelFlag(sel, path[last], false);
+    }
+
+    function appendNode(parent, bankId, roots, node, path, depth) {
+      var id = treeNodeId(node);
+      var title = String(pick(node, ['title', 'name'], '未命名'));
+      var kids = arr(node.children);
+      var row = el('label', 'qz-tree-row is-l' + Math.min(depth + 1, 4));
+      var cb = el('input');
+      cb.type = 'checkbox';
+      cb.setAttribute('aria-label', '勾选 ' + title);
+      var inherited = !!sel.banks[bankId];
+      for (var i = 0; i < path.length - 1; i++) {
+        if (selFlag(sel, path[i])) { inherited = true; break; }
+      }
+      cb.checked = selFlag(sel, node) || inherited;
+      cb.indeterminate = !cb.checked && hasCheckedDescendant(sel, node);
+      row.appendChild(cb);
+
+      var box = null;
+      if (kids.length) {
+        var caret = iconSpan('caret', 'qz-caret');
+        var subOpen = !!open.subjects[id];
+        caret.setAttribute('aria-expanded', subOpen ? 'true' : 'false');
+        caret.setAttribute('role', 'button');
+        caret.setAttribute('aria-label', '展开下级');
+        row.appendChild(caret);
+        box = el('div', 'qz-tree-body');
+        box.hidden = !subOpen;
+        kids.forEach(function (c) {
+          appendNode(box, bankId, roots, c, path.concat([c]), depth + 1);
+        });
+        on(caret, 'click', function (e) {
+          if (e && e.preventDefault) { e.preventDefault(); }
+          if (e && e.stopPropagation) { e.stopPropagation(); }
+          open.subjects[id] = !open.subjects[id];
+          caret.setAttribute('aria-expanded', open.subjects[id] ? 'true' : 'false');
+          box.hidden = !open.subjects[id];
+        });
+      }
+
+      row.appendChild(el('span', 'qz-tree-t', title));
+      row.appendChild(el('span', 'qz-tree-n', num(pick(node, ['questionCount', 'count'], 0), 0) + ' 题'));
+      parent.appendChild(row);
+      if (box) { parent.appendChild(box); }
+
+      on(cb, 'change', function () {
+        if (cb.checked) { checkNode(bankId, path); } else { uncheckNode(bankId, roots, path); }
+        redraw();
+      });
+    }
+
     trees.forEach(function (t) {
+      var roots = arr(t.nodes);
       var group = el('div', 'qz-tree-group');
       var bankOpen = !!open.banks[t.id];
       var bankRow = el('div', 'qz-tree-row is-bank');
@@ -1701,11 +1845,8 @@ const blogQuizV2Script = `
       bankCb.checked = !!sel.banks[t.id];
       var hasPartial = false;
       if (!sel.banks[t.id]) {
-        t.nodes.forEach(function (n) {
-          if (sel.subjects[treeNodeId(n)]) { hasPartial = true; }
-          arr(n.children).forEach(function (c) {
-            if (sel.chapters[treeNodeId(c)]) { hasPartial = true; }
-          });
+        roots.forEach(function (n) {
+          if (selFlag(sel, n) || hasCheckedDescendant(sel, n)) { hasPartial = true; }
         });
       }
       bankCb.indeterminate = hasPartial;
@@ -1716,7 +1857,7 @@ const blogQuizV2Script = `
 
       bankRow.appendChild(el('span', 'qz-tree-t', bankLabel(t.id)));
       var total = 0;
-      t.nodes.forEach(function (n) { total += num(pick(n, ['questionCount', 'count'], 0), 0); });
+      roots.forEach(function (n) { total += num(pick(n, ['questionCount', 'count'], 0), 0); });
       bankRow.appendChild(el('span', 'qz-tree-n', total ? total + ' 题' : ''));
       group.appendChild(bankRow);
 
@@ -1734,108 +1875,15 @@ const blogQuizV2Script = `
       on(bankRow, 'click', toggleBank);
       on(bankCaret, 'click', toggleBank);
 
-      function clearBank() { delete sel.banks[t.id]; }
-
       on(bankCb, 'change', function () {
         if (bankCb.checked) { sel.banks[t.id] = true; } else { delete sel.banks[t.id]; }
         /* 整库勾选覆盖下层，取消整库也连带清掉下层：两种情况下显式条目都只会让
            scope 变大且互相矛盾。 */
-        t.nodes.forEach(function (n) {
-          delete sel.subjects[treeNodeId(n)];
-          arr(n.children).forEach(function (c) { delete sel.chapters[treeNodeId(c)]; });
-        });
-        buildScopeTree(host, trees, sel, changed, open);
-        changed();
+        roots.forEach(function (n) { clearBranch(sel, n); });
+        redraw();
       });
 
-      t.nodes.forEach(function (n) {
-        var sid = treeNodeId(n);
-        var subOpen = !!open.subjects[sid];
-        var row = el('label', 'qz-tree-row is-l2');
-        var cb = el('input');
-        cb.type = 'checkbox';
-        cb.checked = !!sel.subjects[sid] || !!sel.banks[t.id];
-        row.appendChild(cb);
-
-        var kids = arr(n.children);
-        var caret = iconSpan('caret', 'qz-caret');
-        caret.setAttribute('aria-expanded', subOpen ? 'true' : 'false');
-        caret.setAttribute('role', 'button');
-        caret.setAttribute('aria-label', '展开章节');
-        on(caret, 'click', function (e) {
-          if (e && e.preventDefault) { e.preventDefault(); }
-          if (e && e.stopPropagation) { e.stopPropagation(); }
-          open.subjects[sid] = !open.subjects[sid];
-          caret.setAttribute('aria-expanded', open.subjects[sid] ? 'true' : 'false');
-          kidBox.hidden = !open.subjects[sid];
-        });
-        row.appendChild(caret);
-        row.appendChild(el('span', 'qz-tree-t', String(pick(n, ['title', 'name'], '未命名'))));
-        row.appendChild(el('span', 'qz-tree-n', num(pick(n, ['questionCount', 'count'], 0), 0) + ' 题'));
-        bankBody.appendChild(row);
-
-        var kidBox = el('div', 'qz-tree-body');
-        kidBox.hidden = !subOpen;
-
-        on(cb, 'change', function () {
-          if (!cb.checked && sel.banks[t.id]) {
-            /* 整库勾选时取消一个学科，等于「整库减去这个学科」：
-               先把整库展开成其余学科，否则 banks 仍为真，界面会立刻又勾回去。 */
-            clearBank();
-            t.nodes.forEach(function (other) {
-              var oid = treeNodeId(other);
-              if (oid !== sid) { sel.subjects[oid] = true; }
-            });
-          }
-          if (cb.checked) {
-            sel.subjects[sid] = true;
-            /* 学科覆盖其下全部章节，显式章节条目必须清掉；库也不再是整库。 */
-            clearBank();
-            kids.forEach(function (c) { delete sel.chapters[treeNodeId(c)]; });
-          } else {
-            delete sel.subjects[sid];
-            kids.forEach(function (c) { delete sel.chapters[treeNodeId(c)]; });
-          }
-          buildScopeTree(host, trees, sel, changed, open);
-          changed();
-        });
-
-        kids.forEach(function (c) {
-          var cid = treeNodeId(c);
-          var crow = el('label', 'qz-tree-row is-l3');
-          var ccb = el('input');
-          ccb.type = 'checkbox';
-          ccb.checked = !!sel.chapters[cid] || !!sel.subjects[sid] || !!sel.banks[t.id];
-          crow.appendChild(ccb);
-          crow.appendChild(el('span', 'qz-tree-t', String(pick(c, ['title', 'name'], '未命名'))));
-          crow.appendChild(el('span', 'qz-tree-n', num(pick(c, ['questionCount', 'count'], 0), 0) + ' 题'));
-          kidBox.appendChild(crow);
-          on(ccb, 'change', function () {
-            if (!ccb.checked && (sel.banks[t.id] || sel.subjects[sid])) {
-              /* 上层是整库或整学科时取消一个章节，必须先把上层展开成兄弟章节，
-                 否则上层标记仍在，这个章节下一帧又显示为勾选。 */
-              clearBank();
-              delete sel.subjects[sid];
-              kids.forEach(function (other) {
-                var oid = treeNodeId(other);
-                if (oid !== cid) { sel.chapters[oid] = true; }
-              });
-            }
-            if (ccb.checked) {
-              sel.chapters[cid] = true;
-              /* 只选了部分章节：学科与整库都不能再出现在 scope 里。 */
-              clearBank();
-              delete sel.subjects[sid];
-            } else {
-              delete sel.chapters[cid];
-            }
-            buildScopeTree(host, trees, sel, changed, open);
-            changed();
-          });
-        });
-
-        bankBody.appendChild(kidBox);
-      });
+      roots.forEach(function (n) { appendNode(bankBody, t.id, roots, n, [n], 1); });
 
       group.appendChild(bankBody);
       host.appendChild(group);
@@ -1866,13 +1914,25 @@ const blogQuizV2Script = `
       }
       return out;
     }
-    /* 服务端没给 banks 时的兜底。三个总量是题库的实际规模，写在这里是为了让首屏
-       不至于显示「0 题」——数字对不上时读者会以为题库没部署成功。 */
-    return [
-      { id: 'kaoyan', name: '考研考点', total: 2550, done: 0, correct: 0, wrong: 0 },
-      { id: 'school', name: '院校真题', total: 24202, done: 0, correct: 0, wrong: 0 },
-      { id: 'assistant', name: '口腔执业助理', total: 9032, done: 0, correct: 0, wrong: 0 }
-    ];
+    /* 服务端没给 banks 时的兜底：顺序与显示名取自 BANK_FALLBACK，总量取自
+       BANK_FALLBACK_TOTAL，缺的留 0。 */
+    return BANK_FALLBACK.map(function (b) {
+      return {
+        id: b.id, name: b.name,
+        total: num(BANK_FALLBACK_TOTAL[b.id], 0),
+        done: 0, correct: 0, wrong: 0
+      };
+    });
+  }
+
+  /* 服务端把首库从 kaoyan 换成 final 之后，S.bank 的初值可能已经不在库里：那样章节页会
+     对着一个空目录画「读取目录」，而且永远读不到东西。切库与首屏各调一次。 */
+  function ensureBank() {
+    var banks = bankMeta();
+    for (var i = 0; i < banks.length; i++) {
+      if (banks[i].id === S.bank) { return; }
+    }
+    if (banks.length) { S.bank = banks[0].id; }
   }
 
   function loadTree(bank, force) {
@@ -1884,6 +1944,7 @@ const blogQuizV2Script = `
   }
 
   function paintChapter(host) {
+    ensureBank();
     host.appendChild(subTop('章节刷题'));
     var head = el('p', 'qz-sub');
     head.textContent = '按学科与章节推进，或者按院校与年份做整卷。每个章节都记着上次停在第几题。';
@@ -1943,27 +2004,57 @@ const blogQuizV2Script = `
       var kw = S.filter.toLowerCase();
       var shown = 0;
       nodes.forEach(function (n) {
-        var title = String(pick(n, ['title', 'name'], ''));
-        var kids = arr(n.children).filter(function (c) {
-          if (!kw) { return true; }
-          return String(pick(c, ['title', 'name'], '')).toLowerCase().indexOf(kw) >= 0;
-        });
-        if (kw && title.toLowerCase().indexOf(kw) < 0 && !kids.length) { return; }
+        if (!nodeHit(n, kw)) { return; }
         shown++;
-        accHost.appendChild(accRow(n, kids, !!kw));
+        accHost.appendChild(accRow(n, kw));
       });
       if (!shown) {
         accHost.appendChild(emptyBox('没有匹配的章节', '换一个关键词，或者清空过滤框。'));
       }
     }
 
-    function accRow(node, kids, forceOpen) {
-      var nid = String(pick(node, ['nodeId', 'nodeID', 'id'], ''));
+    /* 过滤命中要递归到最下一层：3 层库的章节名在孙节点上，只看第一层会让
+       「按章节名过滤」永远返回空。 */
+    function nodeHit(node, kw) {
+      if (!kw) { return true; }
+      if (String(pick(node, ['title', 'name'], '')).toLowerCase().indexOf(kw) >= 0) { return true; }
+      var kids = arr(node.children);
+      for (var i = 0; i < kids.length; i++) { if (nodeHit(kids[i], kw)) { return true; } }
+      return false;
+    }
+
+    function nodeBar(node) {
+      var total = num(pick(node, ['questionCount', 'count'], 0), 0);
+      var done = num(pick(node, ['doneCount', 'done'], 0), 0);
+      var bar = el('div', 'qz-bar is-thin');
+      var fill = el('i');
+      fill.style.width = pct(done, total) + '%';
+      bar.appendChild(fill);
+      return bar;
+    }
+
+    /* withBadge 区分两处既有排版：一级行用 .qz-badge 药丸，二级行只用裸文字。
+       2 层库的渲染效果因此一字不变。 */
+    function nodeMeta(node, withBadge) {
       var total = num(pick(node, ['questionCount', 'count'], 0), 0);
       var done = num(pick(node, ['doneCount', 'done'], 0), 0);
       var correct = num(pick(node, ['correctCount', 'correct'], 0), 0);
       var wrong = num(pick(node, ['wrongCount', 'wrong'], 0), 0);
-      var open = forceOpen || !!S.open[nid] || !kids.length;
+      var meta = el('span', 'qz-node-m');
+      meta.appendChild(document.createTextNode(done + '/' + total));
+      if (done) {
+        meta.appendChild(withBadge
+          ? el('span', 'qz-badge is-ok', pct(correct, done) + '%')
+          : el('span', null, pct(correct, done) + '%'));
+      }
+      if (wrong) { meta.appendChild(el('span', 'qz-badge is-bad', '错 ' + wrong)); }
+      return meta;
+    }
+
+    function accRow(node, kw) {
+      var nid = treeNodeId(node);
+      var kids = arr(node.children).filter(function (c) { return nodeHit(c, kw); });
+      var open = !!kw || !!S.open[nid];
 
       var wrap = el('div', 'qz-acc');
       var h = el('button', 'qz-acc-h');
@@ -1971,50 +2062,77 @@ const blogQuizV2Script = `
       h.setAttribute('aria-expanded', open && kids.length ? 'true' : 'false');
       h.appendChild(iconSpan('caret', 'qz-caret'));
       h.appendChild(el('span', 'qz-node-t', String(pick(node, ['title', 'name'], '未命名'))));
-      var meta = el('span', 'qz-node-m');
-      meta.appendChild(document.createTextNode(done + '/' + total));
-      if (done) { meta.appendChild(el('span', 'qz-badge is-ok', pct(correct, done) + '%')); }
-      if (wrong) { meta.appendChild(el('span', 'qz-badge is-bad', '错 ' + wrong)); }
-      h.appendChild(meta);
-      var bar = el('div', 'qz-bar is-thin');
-      var fill = el('i');
-      fill.style.width = pct(done, total) + '%';
-      bar.appendChild(fill);
-      h.appendChild(bar);
+      h.appendChild(nodeMeta(node, true));
+      h.appendChild(nodeBar(node));
       wrap.appendChild(h);
 
       var box = el('div', 'qz-acc-b');
       box.hidden = !open || !kids.length;
-      kids.forEach(function (c) { box.appendChild(nodeRow(c, node)); });
+      kids.forEach(function (c) { box.appendChild(nodeRow(c, node, kw)); });
       wrap.appendChild(box);
 
       on(h, 'click', function () {
         if (!kids.length) { openNode(node, S.bank); return; }
-        S.open[nid] = !S.open[nid];
-        box.hidden = !S.open[nid];
-        h.setAttribute('aria-expanded', S.open[nid] ? 'true' : 'false');
+        open = !open;
+        S.open[nid] = open;
+        box.hidden = !open;
+        h.setAttribute('aria-expanded', open ? 'true' : 'false');
       });
       return wrap;
     }
 
-    function nodeRow(node, parent) {
+    /* 目录的第二层。没有 children 就是 2 层库的章节/年份，保持原来的叶子行；
+       有 children 就是 3 层库的学科/年份：点行折叠第三层，右侧「整科开刷」直接进整科。 */
+    function nodeRow(node, parent, kw) {
+      var all = arr(node.children);
+      if (!all.length) { return leafRow(node, parent); }
+      var kids = all.filter(function (c) { return nodeHit(c, kw); });
+      var nid = treeNodeId(node);
+      var open = !!kw || !!S.open[nid];
+
+      var group = el('div', 'qz-acc-sub');
+      var row = el('div', 'qz-node is-group');
+      var h = el('button', 'qz-node-h');
+      h.type = 'button';
+      h.setAttribute('aria-expanded', open ? 'true' : 'false');
+      h.appendChild(iconSpan('caret', 'qz-caret'));
+      h.appendChild(el('span', 'qz-node-t', String(pick(node, ['title', 'name'], '未命名'))));
+      h.appendChild(nodeBar(node));
+      h.appendChild(nodeMeta(node, false));
+      row.appendChild(h);
+
+      /* 整科开刷：阻止冒泡，否则点它会先被行自己的折叠处理吃掉。 */
+      var act = el('button', 'qz-node-act', '整科开刷');
+      act.type = 'button';
+      act.setAttribute('aria-label', '整科开刷 ' + String(pick(node, ['title', 'name'], '未命名')));
+      on(act, 'click', function (e) {
+        if (e && e.preventDefault) { e.preventDefault(); }
+        if (e && e.stopPropagation) { e.stopPropagation(); }
+        openNode(node, S.bank, parent);
+      });
+      row.appendChild(act);
+      group.appendChild(row);
+
+      var box = el('div', 'qz-acc-b');
+      box.hidden = !open;
+      kids.forEach(function (c) { box.appendChild(leafRow(c, node)); });
+      group.appendChild(box);
+
+      on(h, 'click', function () {
+        open = !open;
+        S.open[nid] = open;
+        box.hidden = !open;
+        h.setAttribute('aria-expanded', open ? 'true' : 'false');
+      });
+      return group;
+    }
+
+    function leafRow(node, parent) {
       var row = el('button', 'qz-node');
       row.type = 'button';
       row.appendChild(el('span', 'qz-node-t', String(pick(node, ['title', 'name'], '未命名'))));
-      var total = num(pick(node, ['questionCount', 'count'], 0), 0);
-      var done = num(pick(node, ['doneCount', 'done'], 0), 0);
-      var correct = num(pick(node, ['correctCount', 'correct'], 0), 0);
-      var wrong = num(pick(node, ['wrongCount', 'wrong'], 0), 0);
-      var bar = el('div', 'qz-bar is-thin');
-      var fill = el('i');
-      fill.style.width = pct(done, total) + '%';
-      bar.appendChild(fill);
-      row.appendChild(bar);
-      var meta = el('span', 'qz-node-m');
-      meta.appendChild(document.createTextNode(done + '/' + total));
-      if (done) { meta.appendChild(el('span', null, pct(correct, done) + '%')); }
-      if (wrong) { meta.appendChild(el('span', 'qz-badge is-bad', '错 ' + wrong)); }
-      row.appendChild(meta);
+      row.appendChild(nodeBar(node));
+      row.appendChild(nodeMeta(node, false));
       on(row, 'click', function () { openNode(node, S.bank, parent); });
       return row;
     }
@@ -2022,19 +2140,25 @@ const blogQuizV2Script = `
     renderAccordion();
   }
 
-  /* 打开一个目录节点。一级节点走 subject_id，二级节点同时带 subject_id 与 chapter_id：
-     服务端只有拿到父级才知道这是哪个院校的哪一年，否则「2015 年」会在 41 所学校之间撞车。 */
+  /* 打开一个目录节点。有下级 = 这是一整科（或一整类），只发 subject_id；叶子才发
+     chapter_id，并带上父级 subject_id——服务端只有拿到父级才知道这是哪个院校的哪一年，
+     否则「2015 年」会在 41 所学校之间撞车。 */
   function openNode(node, bank, parent) {
     var id = String(pick(node, ['nodeId', 'nodeID', 'id'], ''));
-    var level = num(pick(node, ['level'], parent ? 2 : 1), parent ? 2 : 1);
     var params = { mode: 'chapter', bank: bank, limit: 50, offset: 0 };
-    if (level >= 2) {
-      params.chapter_id = id;
-      var pid = String(pick(node, ['parentId', 'parentID'],
-        parent ? pick(parent, ['nodeId', 'nodeID', 'id'], '') : ''));
-      if (pid) { params.subject_id = pid; }
-    } else {
+    if (arr(node.children).length) {
+      /* 整科：有 children 的节点本身就是整科范围，再带 chapter_id 会把它缩成某一章。 */
       params.subject_id = id;
+    } else {
+      var level = num(pick(node, ['level'], parent ? 2 : 1), parent ? 2 : 1);
+      if (level >= 2) {
+        params.chapter_id = id;
+        var pid = String(pick(node, ['parentId', 'parentID'],
+          parent ? pick(parent, ['nodeId', 'nodeID', 'id'], '') : ''));
+        if (pid) { params.subject_id = pid; }
+      } else {
+        params.subject_id = id;
+      }
     }
     openSession({
       title: String(pick(node, ['title', 'name'], '章节')),
@@ -2784,6 +2908,14 @@ const blogQuizV2Script = `
 
     if (q.groupType === 'a3a4' && q.group) { card.appendChild(caseBlock(q)); }
     if (q.groupType === 'b1' && q.groupOptions.length) { card.appendChild(poolBlock(q)); }
+
+    /* 新 3 库的 A3/A4 在源导出里没有共用病例前缀（group 为空）。不提示的话，读者会以为
+       页面漏渲染了病例；这里只补一行淡色说明，不加图标、不做折叠。老库的单个降级题是
+       A2型题，不含 A3/A4 字样，因此不会被这条提示误伤。 */
+    if (!q.group && /A3|A4/.test(q.typeStr)) {
+      card.appendChild(el('div', 'qz-case-hint',
+        '此 A3/A4 题原导出未含共用病例前缀，部分病例线索可查看解析'));
+    }
 
     var stem = el('div', 'qz-qstem');
     stem.innerHTML = rich(q.stem);
@@ -3759,6 +3891,7 @@ const blogQuizV2Script = `
 
     var hero = el('div', 'qz-exam-hero');
     hero.appendChild(examOption('院校真题整卷', '41 校 × 637 套年份卷，按年份整套做（客观题）', openSchoolExam));
+    hero.appendChild(examOption('执医历年真题', '1999~2026 年执业医师真题，按年份全套或分单元开考', openPractitionerExam));
     hero.appendChild(examOption('自定义模考', '选库、题型、题量与时长，随时开考', openCustomExam));
     host.appendChild(hero);
 
@@ -3870,6 +4003,107 @@ const blogQuizV2Script = `
         qModes: OBJECTIVE_MODES,
         count: 0,
         durationMin: 120
+      });
+    });
+  }
+
+  /* 执医历年真题：practitioner 库的「年份刷题」是一棵 3 层树（年份到单元），
+     年份下拉框读它的直接子节点，单元药丸读孙节点。整年只发 subject_id（chapterId 留空），
+     分单元再带 chapter_id；时长 240 / 120 分钟。 */
+  function openPractitionerExam() {
+    var body = el('div');
+
+    var yearField = el('div', 'qz-field');
+    yearField.appendChild(el('span', 'qz-label', '年份'));
+    var yearSel = el('select', 'qz-select');
+    yearField.appendChild(yearSel);
+    body.appendChild(yearField);
+
+    var unitField = el('div', 'qz-field');
+    unitField.appendChild(el('span', 'qz-label', '单元'));
+    var unitBox = el('div', 'qz-scroll-x qz-wrap-x');
+    unitField.appendChild(unitBox);
+    body.appendChild(unitField);
+
+    var info = el('p', 'qz-est', '');
+    body.appendChild(info);
+    body.appendChild(el('p', 'qz-sub',
+      '模考只判客观题（单选 / 多选 / 判断）；主观题请到「章节刷题」里自评。'));
+
+    var picked = { year: null, chapterId: '', unitLabel: '', durationMin: 240 };
+
+    var foot = footRow();
+    var cancel = el('button', 'qz-btn', '取消');
+    var go = el('button', 'qz-btn is-primary', '开始考试');
+    foot.appendChild(cancel);
+    foot.appendChild(go);
+
+    var d = dialog('执医历年真题', body, foot);
+    on(cancel, 'click', function () { d.close(); });
+
+    function nodeCount(n) { return num(pick(n, ['questionCount', 'count'], 0), 0); }
+
+    loadTree('practitioner').then(function (nodes) {
+      var yearRoot = null;
+      for (var i = 0; i < nodes.length; i++) {
+        if (String(pick(nodes[i], ['title', 'name'], '')) === '年份刷题') { yearRoot = nodes[i]; break; }
+      }
+      if (!yearRoot) { info.textContent = '这个部署还没有执业医师历年真题。'; return; }
+      var years = arr(yearRoot.children);
+      if (!years.length) { info.textContent = '年份目录还是空的。'; return; }
+      years.forEach(function (y, i) {
+        var opt = el('option');
+        opt.value = String(i);
+        opt.textContent = String(pick(y, ['title', 'name'], '年份')) + '（' + nodeCount(y) + ' 题）';
+        yearSel.appendChild(opt);
+      });
+      on(yearSel, 'change', function () { pickYear(years[num(yearSel.value, 0)]); });
+      pickYear(years[0]);
+    }).catch(function (err) {
+      info.textContent = '目录没能加载：' + (err.message || '网络异常');
+    });
+
+    function pickYear(node) {
+      picked.year = node;
+      picked.chapterId = '';
+      picked.unitLabel = '';
+      picked.durationMin = 240;
+      clear(unitBox);
+      /* 第一个药丸是整年：chapterId 留空，服务端按 subject_id 下发整卷四单元。 */
+      var units = [{ label: '全套 4 单元（整年）', node: null, minutes: 240 }];
+      arr(node && node.children).forEach(function (u) {
+        units.push({ label: String(pick(u, ['title', 'name'], '单元')), node: u, minutes: 120 });
+      });
+      units.forEach(function (u, i) {
+        var b = el('button', 'qz-pill' + (i === 0 ? ' is-on' : ''), u.label);
+        b.type = 'button';
+        on(b, 'click', function () {
+          qsa('.qz-pill', unitBox).forEach(function (x) { x.className = 'qz-pill'; });
+          b.className = 'qz-pill is-on';
+          picked.chapterId = u.node ? String(pick(u.node, ['nodeId', 'nodeID', 'id'], '')) : '';
+          picked.unitLabel = u.node ? u.label : '';
+          picked.durationMin = u.minutes;
+          info.textContent = '共 ' + (u.node ? nodeCount(u.node) : nodeCount(node)) + ' 题';
+        });
+        unitBox.appendChild(b);
+      });
+      info.textContent = '共 ' + nodeCount(node) + ' 题';
+    }
+
+    on(go, 'click', function () {
+      if (!picked.year) { toast('先选一个年份', true); return; }
+      var title = '执医历年真题 · ' + String(pick(picked.year, ['title', 'name'], ''));
+      if (picked.unitLabel) { title += ' · ' + picked.unitLabel; }
+      d.close();
+      startExam({
+        title: title,
+        mode: 'practitioner',
+        bank: 'practitioner',
+        subjectId: String(pick(picked.year, ['nodeId', 'nodeID', 'id'], '')),
+        chapterId: picked.chapterId,
+        qModes: OBJECTIVE_MODES,
+        count: 0,
+        durationMin: picked.durationMin
       });
     });
   }

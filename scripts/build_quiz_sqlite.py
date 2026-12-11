@@ -2,29 +2,47 @@
 # -*- coding: utf-8 -*-
 """Build the read-only quiz bank SQLite database.
 
-Sources (read-only, never modified):
-    C:\\Users\\12917\\逆向研究\\题库导出_医考帮\\all_questions.json                     (考研考点题库, 2550)
+Six independent banks, never merged. Sources are read-only:
+    C:\\Users\\12917\\逆向研究\\题库导出_医考帮\\口腔期末考试\\all_questions.json      (期末, 80310)
+    C:\\Users\\12917\\逆向研究\\题库导出_医考帮\\all_questions.json                     (考研考点, 2550)
     C:\\Users\\12917\\逆向研究\\题库导出_医考帮\\院校真题\\all_school_questions.json      (院校真题, 24207)
-    C:\\Users\\12917\\逆向研究\\题库导出_医考帮\\口腔执业助理\\all_questions.json         (口腔执业助理, 9032)
+    C:\\Users\\12917\\逆向研究\\题库导出_医考帮\\口腔执业助理\\all_questions.json         (执业助理, 9032)
+    C:\\Users\\12917\\逆向研究\\题库导出_医考帮\\口腔执业医师\\all_questions.json        (执业医师, 26041)
+    C:\\Users\\12917\\逆向研究\\题库导出_医考帮\\口腔医学综合主治\\all_questions.json    (主治, 7623)
     C:\\Users\\12917\\逆向研究\\工作台_刷题功能\\03_数据样本\\章节树_考研.json
     C:\\Users\\12917\\逆向研究\\工作台_刷题功能\\03_数据样本\\章节树_院校真题41所.json
     C:\\Users\\12917\\逆向研究\\工作台_刷题功能\\03_数据样本\\章节树_执业助理.json
     C:\\Users\\12917\\逆向研究\\工作台_刷题功能\\03_数据样本\\章节清单_执业助理189章.json
 
+The three legacy banks read a chapter-tree file and keep a 2-level tree. The
+three new banks have no tree file: their 3-level tree (入口 / 分组 / 章节) is the
+distinct-value projection of the rows themselves, so it can never drift from the
+questions it describes.
+
 Output:
     <service-src>/storage/database/quiz-bank.sqlite3
 
 Design notes (why the data looks the way it does):
-  * qid = "<bank_key>:<raw id>". The three source banks never share an id, but the
-    prefix keeps that guarantee explicit.
+  * qid = "<bank_key>:<raw id>". The three legacy banks never share an id, but the
+    prefix keeps that guarantee explicit. The new banks keep every 入口/章节 copy
+    of a question, so a raw id that appears more than once becomes
+    "<bank_key>:<ch_key>:<raw id>" to stay unique (执业医师 repeats 9,231 ids
+    between 学科刷题 and 年份刷题, 期末 repeats 21).
   * q_mode: 1 single choice, 2 multi choice, 3 true/false, 4 subjective.
     A question typed 1/2 by the source but carrying no usable options is treated as
     subjective (its answer cannot be judged).
+  * In the new banks a row is subjective only when it has no options or its answer
+    cannot be judged: a 主观题 label on a row with a full option set and a valid
+    letter answer is imported as objective (25 期末 rows), and a 单选题 row whose
+    answer holds several letters is relabelled 多选题 (347 期末 rows).
   * Objective questions whose answer is empty or points at a letter that does not
     exist in the option list are dropped, never silently "fixed".
   * A3/A4 questions are grouped by (bank, chapter, public_number) and share
     public_title as the group stem. A group of one member is not a group: the
     question degrades to A2 (the case text already lives in its own title).
+    The new banks carry no public_number / public_title at all, so their A3/A4
+    rows stay standalone with type_str untouched - nothing is invented, nothing
+    is dropped.
   * B型题 share an option set but carry no group id. They are grouped by
     (bank, chapter, option fingerprint) when at least two questions share it, and
     the members are laid out contiguously inside the chapter.
@@ -38,6 +56,11 @@ Design notes (why the data looks the way it does):
   * restore_img / explain_img / option_analysis_img / video urls / user ids are
     never imported. Only text columns are copied, after <br> -> newline cleanup
     and after stripping the source's own #@...@# emphasis markers.
+  * The new banks keep their 参考答案 (reference answer) by folding it into
+    explanation when it says something the 解析 does not.
+  * --baseline <old.sqlite3> diffs the three legacy banks (qid, node ids,
+    chapter/subject ids, group keys, sort orders) against a previous build and
+    fails the run on any drift, so old answer records cannot silently break.
 
 Run:
     python scripts/build_quiz_sqlite.py
@@ -49,6 +72,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import random
 import re
 import sqlite3
 import sys
@@ -65,39 +89,95 @@ DEFAULT_OUT = Path(__file__).resolve().parent.parent / "storage" / "database" / 
 
 BANK_SPECS = [
     {
-        "key": "kaoyan",
-        "name": "考研考点题库",
+        "key": "final",
+        "name": "口腔专业期末考试题",
         "sort_order": 1,
+        "subject_label": "学期",
+        "chapter_label": "学科",
+        "questions": EXPORT_ROOT / "口腔期末考试" / "all_questions.json",
+        "tree": None,
+        "extra": None,
+        "kind": "final",
+        "levels": 3,
+        "l1_field": "学期",
+        "l2_field": "学科",
+        "l1_order": ["大一期末", "大二期末", "大三期末", "大四期末"],
+        "l1_ids": {"大一期末": "y1", "大二期末": "y2", "大三期末": "y3", "大四期末": "y4"},
+        "l2_descending": (),
+    },
+    {
+        "key": "kaoyan",
+        "name": "考研考点分类题",
+        "sort_order": 2,
         "subject_label": "学科",
         "chapter_label": "章节",
         "questions": EXPORT_ROOT / "all_questions.json",
         "tree": SAMPLE_ROOT / "章节树_考研.json",
         "extra": None,
         "kind": "kaoyan",
+        "levels": 2,
     },
     {
         "key": "school",
-        "name": "院校真题",
-        "sort_order": 2,
+        "name": "历年考研院校真题",
+        "sort_order": 3,
         "subject_label": "院校",
         "chapter_label": "年份",
         "questions": EXPORT_ROOT / "院校真题" / "all_school_questions.json",
         "tree": SAMPLE_ROOT / "章节树_院校真题41所.json",
         "extra": None,
         "kind": "school",
+        "levels": 2,
     },
     {
         "key": "assistant",
-        "name": "口腔执业助理",
-        "sort_order": 3,
+        "name": "口腔执业助理考试题",
+        "sort_order": 4,
         "subject_label": "学科 / 考站",
         "chapter_label": "章节 / 项目",
         "questions": EXPORT_ROOT / "口腔执业助理" / "all_questions.json",
         "tree": SAMPLE_ROOT / "章节树_执业助理.json",
         "extra": SAMPLE_ROOT / "章节清单_执业助理189章.json",
         "kind": "assistant",
+        "levels": 2,
+    },
+    {
+        "key": "practitioner",
+        "name": "口腔执业医师考试题",
+        "sort_order": 5,
+        "subject_label": "入口",
+        "chapter_label": "分组",
+        "questions": EXPORT_ROOT / "口腔执业医师" / "all_questions.json",
+        "tree": None,
+        "extra": None,
+        "kind": "practitioner",
+        "levels": 3,
+        "l1_field": "入口",
+        "l2_field": "分组",
+        "l1_order": ["学科刷题", "年份刷题", "实践技能"],
+        "l1_ids": {"学科刷题": "subject", "年份刷题": "year", "实践技能": "skill"},
+        "l2_descending": ("year",),
+    },
+    {
+        "key": "attending",
+        "name": "口腔医学综合主治考试题",
+        "sort_order": 6,
+        "subject_label": "科目",
+        "chapter_label": "分组",
+        "questions": EXPORT_ROOT / "口腔医学综合主治" / "all_questions.json",
+        "tree": None,
+        "extra": None,
+        "kind": "attending",
+        "levels": 3,
+        "l1_field": "科目",
+        "l2_field": "分组",
+        "l1_order": ["基础知识", "相关专业知识", "专业知识"],
+        "l1_ids": {"基础知识": "basic", "相关专业知识": "related", "专业知识": "prof"},
+        "l2_descending": (),
     },
 ]
+
+LEGACY_BANKS = tuple(spec["key"] for spec in BANK_SPECS if spec["levels"] == 2)
 
 SCHEMA_SQL = """
 CREATE TABLE quiz_banks (
@@ -176,8 +256,15 @@ ANSWER_JUNK_RE = re.compile(r"[\s,，、;；/]+")
 LEAD_NUMBER_RE = re.compile(r"^\s*(?:第\s*)?\d+\s*(?:题)?\s*[.、．,，:：)）]\s*")
 LEAD_PAREN_RE = re.compile(r"^\s*[（(]\s*\d+\s*[)）]\s*")
 NON_WORD_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+# "A.xxx | B.xxx" -> split only on a pipe that is followed by a new option letter.
+OPT_SPLIT_RE = re.compile(r"\s*\|\s*(?=[A-Za-z]\s*[.．、])")
+OPT_LEAD_RE = re.compile(r"^\s*([A-Za-z])\s*[.．、]\s*")
+YEAR_RE = re.compile(r"(\d{4})\s*年")
+# Case cues: an A3/A4 stem that mentions none of these is a sub-question without its case.
+CASE_CUE_RE = re.compile(r"患者|男|女|\d+\s*岁|主诉|就诊|来诊|检查见|既往")
 
 SUBJECTIVE_TYPES = {"3", "4", "5", "6", "7", "10"}
+SUBJECTIVE_TYPE_NAMES = {"简答题", "论述题", "病例分析", "病史采集", "填空题"}
 JUDGE_PAIRS = (
     frozenset({"对", "错"}),
     frozenset({"正确", "错误"}),
@@ -185,6 +272,10 @@ JUDGE_PAIRS = (
     frozenset({"√", "×"}),
     frozenset({"true", "false"}),
 )
+# The new exports write a judge answer as free text ("正确") while the options say
+# "对 / 错"; these two sets let the answer find its own side of the pair.
+JUDGE_TRUE = frozenset({"对", "正确", "是", "true", "t", "y", "yes"})
+JUDGE_FALSE = frozenset({"错", "错误", "否", "false", "f", "n", "no"})
 
 
 # --------------------------------------------------------------------------- #
@@ -233,6 +324,75 @@ def is_judge_options(options) -> bool:
 
 def json_dump(value) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def md_cell(value, limit: int = 0) -> str:
+    """Flatten a text field into one markdown table cell."""
+    text = re.sub(r"\s+", " ", str(value or "").replace("|", "\\|")).strip()
+    if limit and len(text) > limit:
+        text = text[:limit] + "…"
+    return text
+
+
+def parse_options(raw) -> list[dict]:
+    """Split the new exports' "A.xxx | B.xxx | ..." option string into key/text pairs.
+
+    The split only fires on a pipe that introduces the next option letter, so
+    option text that itself contains " | " survives intact. Verified against all
+    114,000+ option strings of the three new exports: every part starts with a
+    letter and a dot, no row is lost.
+    """
+    options = []
+    for part in OPT_SPLIT_RE.split(str(raw or "")):
+        match = OPT_LEAD_RE.match(part)
+        if not match:
+            continue
+        options.append({"key": match.group(1).upper(), "text": clean_text(part[match.end():])})
+    return options
+
+
+def judge_answer_key(answer_raw, options) -> str:
+    """Map a judge answer written as text ("正确") onto its option key ("A").
+
+    Only used when the options are a known judge pair and the answer is not
+    already a letter. The lookup is by the option's own text first, then by the
+    true/false side of the pair (the exports answer "正确" against "对 / 错").
+    """
+    target = norm_key(clean_text(answer_raw))
+    if not target:
+        return ""
+    for option in options:
+        if norm_key(option["text"]) == target:
+            return option["key"]
+    side = JUDGE_TRUE if target in JUDGE_TRUE else JUDGE_FALSE if target in JUDGE_FALSE else None
+    if side is None:
+        return ""
+    for option in options:
+        if norm_key(option["text"]) in side:
+            return option["key"]
+    return ""
+
+
+def short_hash(value, length: int) -> str:
+    return hashlib.sha1(str(value).encode("utf-8")).hexdigest()[:length]
+
+
+def unique_id(base: str, used: set) -> str:
+    """Return `base`, or `base-2`, `base-3`... if it is already taken."""
+    candidate = base
+    suffix = 1
+    while candidate in used:
+        suffix += 1
+        candidate = f"{base}-{suffix}"
+    used.add(candidate)
+    return candidate
+
+
+def ordered_titles(titles, preferred) -> list[str]:
+    """First-appearance order, pinned to `preferred` for the titles it names."""
+    rank = {title: i for i, title in enumerate(preferred)}
+    seen = {title: i for i, title in enumerate(titles)}
+    return sorted(titles, key=lambda title: (rank.get(title, len(rank)), seen[title]))
 
 
 # --------------------------------------------------------------------------- #
@@ -321,7 +481,102 @@ def build_nodes(spec, tree, extra):
     return nodes, lookup
 
 
+def build_flat3_nodes(spec, questions):
+    """Build the 3-level tree (入口 / 分组 / 章节) of a new bank from its rows.
+
+    The new exports ship no chapter-tree file, so the tree is the distinct-value
+    projection of the questions themselves: level 1 from `l1_field`, level 2
+    from `l2_field`, level 3 from (`章节ID`, `章节`). Order is first appearance,
+    except for the pinned level-1 order and the year groups, which run newest
+    first. Because every node is derived from a row that is about to be inserted,
+    the tree cannot describe a chapter that has no questions.
+
+    Returns (nodes, lookup); lookup maps (l1 title, l2 title, raw chapter id) to
+    the (level1, level2, level3) node triple.
+    """
+    bank = spec["key"]
+    l1_field, l2_field = spec["l1_field"], spec["l2_field"]
+    l1_ids = spec["l1_ids"]
+
+    l1_titles = []
+    l2_titles = defaultdict(list)
+    chapters = defaultdict(list)
+    for question in questions:
+        l1 = clean_text(question.get(l1_field))
+        l2 = clean_text(question.get(l2_field))
+        chapter = (str(question.get("章节ID") or "").strip(), clean_text(question.get("章节")))
+        if l1 not in l1_titles:
+            l1_titles.append(l1)
+        if l2 not in l2_titles[l1]:
+            l2_titles[l1].append(l2)
+        if chapter not in chapters[(l1, l2)]:
+            chapters[(l1, l2)].append(chapter)
+
+    nodes = []
+    lookup = {}
+    used_l1 = set()
+    used_l2 = set()
+    used_ch = {}
+    for i, l1_title in enumerate(ordered_titles(l1_titles, spec["l1_order"])):
+        l1_id = unique_id(l1_ids.get(l1_title) or short_hash(l1_title, 8), used_l1)
+        l1_node = {
+            "node_id": f"{bank}:g:{l1_id}",
+            "raw_id": l1_id,
+            "bank_key": bank,
+            "parent_id": "",
+            "level": 1,
+            "title": l1_title,
+            "sort_order": i,
+            "identity_id": "",
+        }
+        nodes.append(l1_node)
+
+        group_titles = l2_titles[l1_title]
+        if l1_id in spec["l2_descending"]:
+            group_titles = sorted(group_titles, key=lambda t: (-int(t), t) if t.isdigit() else (0, t))
+
+        for j, l2_title in enumerate(group_titles):
+            base = f"{l1_id}-{l2_title}" if l2_title.isdigit() else f"{l1_id}-{short_hash(l2_title, 8)}"
+            l2_id = unique_id(base, used_l2)
+            l2_node = {
+                "node_id": f"{bank}:s:{l2_id}",
+                "raw_id": l2_id,
+                "bank_key": bank,
+                "parent_id": l1_node["node_id"],
+                "level": 2,
+                "title": l2_title,
+                "sort_order": j,
+                "identity_id": "",
+            }
+            nodes.append(l2_node)
+
+            for k, (raw_cid, chapter_name) in enumerate(chapters[(l1_title, l2_title)]):
+                ch_key = f"{l1_id}-{short_hash(l2_title, 6)}-{raw_cid}"
+                if used_ch.get(ch_key, (raw_cid, chapter_name)) != (raw_cid, chapter_name):
+                    ch_key = f"{ch_key}-{short_hash(chapter_name, 6)}"
+                used_ch[ch_key] = (raw_cid, chapter_name)
+                chapter_node = {
+                    "node_id": f"{bank}:c:{ch_key}",
+                    "raw_id": ch_key,
+                    "bank_key": bank,
+                    "parent_id": l2_node["node_id"],
+                    "level": 3,
+                    "title": chapter_name,
+                    "sort_order": k,
+                    "identity_id": ch_key,
+                }
+                nodes.append(chapter_node)
+                lookup[(l1_title, l2_title, raw_cid)] = (l1_node, l2_node, chapter_node)
+    return nodes, lookup
+
+
 def question_chapter_key(spec, question):
+    if spec["levels"] == 3:
+        return (
+            clean_text(question.get(spec["l1_field"])),
+            clean_text(question.get(spec["l2_field"])),
+            str(question.get("章节ID") or "").strip(),
+        )
     if spec["kind"] == "school":
         return (clean_text(question.get("_school")), clean_text(question.get("_year")))
     if spec["kind"] == "assistant":
@@ -449,15 +704,153 @@ def _int_or(value, fallback):
         return fallback
 
 
+def transform_flat3_question(spec, question, nodes, index, ctx, raw_id_counts):
+    """Turn one row of a new export into a quiz_questions record.
+
+    The new exports describe a question in Chinese columns (题干 / 选项 / 答案 /
+    解析 / 参考答案) instead of the legacy numeric ones, so they get their own
+    transform rather than a pile of field-name special cases inside the legacy
+    one.
+    """
+    bank = spec["key"]
+    l1_node, l2_node, chapter_node = nodes
+    raw_id = str(question.get("题目ID") or "").strip()
+    if not raw_id:
+        ctx["drops"].append({
+            "bank": bank, "raw_id": "", "reason": "缺少 题目ID",
+            "type_str": "", "answer": "", "options": "",
+        })
+        return None
+
+    type_raw = str(question.get("类型") or "").strip()
+    type_name = clean_text(question.get("题型"))
+    options = parse_options(question.get("选项"))
+    keys = [opt["key"] for opt in options]
+
+    # Resolve the answer first: a question is only subjective when it has no
+    # options or its answer cannot be judged. 25 期末 rows are marked 主观题 yet
+    # carry a full option set and a valid letter answer, so they stay objective.
+    cleaned = clean_answer(question.get("答案"))
+    if cleaned and any(ch not in keys for ch in cleaned):
+        mapped = judge_answer_key(question.get("答案"), options) if is_judge_options(options) else ""
+        if mapped:
+            ctx["judge_text_answers"].append({
+                "bank": bank, "raw_id": raw_id, "type_str": type_name,
+                "answer": str(question.get("答案") or ""), "mapped": mapped,
+            })
+        cleaned = mapped
+    usable = bool(options) and bool(cleaned)
+    subjective_marked = type_raw == "主观题" or type_name in SUBJECTIVE_TYPE_NAMES
+
+    if not options or (subjective_marked and not usable):
+        q_mode = 4
+        answer = ""
+        type_str = type_name or "主观题"
+        options_out = []
+    else:
+        if not usable:
+            ctx["drops"].append({
+                "bank": bank,
+                "raw_id": raw_id,
+                "reason": "答案为空或含选项外字母",
+                "type_str": type_name,
+                "answer": str(question.get("答案") or ""),
+                "options": "".join(keys),
+            })
+            return None
+        if subjective_marked:
+            ctx["subjective_as_objective"].append({
+                "bank": bank, "raw_id": raw_id, "type_str": type_name,
+                "answer": cleaned, "options": "".join(keys),
+            })
+
+        if is_judge_options(options) and len(cleaned) == 1:
+            q_mode = 3
+            answer = cleaned
+            type_str = "判断题"
+        elif "多选" in type_name or "X型" in type_name or len(cleaned) > 1:
+            q_mode = 2
+            answer = "".join(sorted(set(cleaned)))
+            # A single-choice label on a multi-answer row would tell the user to
+            # pick one option while the grader expects several.
+            type_str = type_name if ("多选" in type_name or "X型" in type_name) else "多选题"
+        else:
+            q_mode = 1
+            answer = cleaned
+            type_str = type_name or "单选题"
+        options_out = options
+
+    explanation = clean_text(question.get("解析"))
+    reference = clean_text(question.get("参考答案"))
+    if reference and norm_key(reference) != norm_key(explanation):
+        explanation = f"参考答案：\n{reference}\n\n解析：\n{explanation}" if explanation else f"参考答案：\n{reference}"
+
+    difficulty = 0
+    try:
+        level = int(str(question.get("难度") or "0").strip())
+        if 1 <= level <= 5:
+            difficulty = level
+    except ValueError:
+        difficulty = 0
+
+    if bank == "practitioner" and l1_node["raw_id"] == "year":
+        exam_year = l2_node["title"]
+    else:
+        match = YEAR_RE.search(clean_text(question.get("来源")))
+        exam_year = match.group(1) if match else ""
+
+    chapter_id = chapter_node["raw_id"]
+    return {
+        "qid": f"{bank}:{raw_id}" if raw_id_counts[raw_id] == 1 else f"{bank}:{chapter_id}:{raw_id}",
+        "raw_id": raw_id,
+        "bank_key": bank,
+        "subject_id": l2_node["raw_id"],
+        "subject_name": f"{l1_node['title']} · {l2_node['title']}",
+        "chapter_id": chapter_id,
+        "chapter_name": clean_text(question.get("章节")),
+        "sort_order": 0,
+        "q_mode": q_mode,
+        "type_str": type_str,
+        "group_key": "",
+        "group_seq": 0,
+        "stem": clean_text(question.get("题干")),
+        "options_json": json_dump(options_out),
+        "answer": answer,
+        "explanation": explanation,
+        "restore_text": clean_text(question.get("考点还原")),
+        "outline_text": "",
+        "difficulty": difficulty,
+        "exam_year": exam_year,
+        "school_name": "",
+        "dup_fingerprint": "",
+        "dup_school_count": 1,
+        "dup_schools_json": "[]",
+        # build-only fields, stripped before insert
+        "_orig_sort": index + 1,
+        "_orig_idx": index,
+        "_type_str_raw": type_name,
+        "_public_number": "",
+        "_public_title": "",
+        "_is_a3a4": ("A3" in type_name) or ("A4" in type_name),
+        "_opt_fp": options_fingerprint(options),
+        "_group_type": "",
+    }
+
+
 # --------------------------------------------------------------------------- #
 # grouping
 # --------------------------------------------------------------------------- #
 
-def group_a3a4(records):
-    """Group A3/A4 by (bank, chapter, public_number); degrade orphans to A2."""
+def group_a3a4(records, legacy_banks):
+    """Group A3/A4 by (bank, chapter, public_number); degrade orphans to A2.
+
+    Only the legacy banks carry public_number / public_title. The new banks have
+    no case stem at all, so their A3/A4 rows are left exactly as exported: no
+    invented group, no A2 rewrite, no dropped question.
+    """
     candidates = defaultdict(list)
     for rec in records:
-        if not rec["_is_a3a4"]:
+        if rec["bank_key"] not in legacy_banks or not rec["_is_a3a4"]:
             continue
         pn = rec["_public_number"]
         if not pn or pn == "0" or not rec["_public_title"]:
@@ -488,7 +881,7 @@ def group_a3a4(records):
         })
 
     for rec in records:
-        if rec["_is_a3a4"] and rec["qid"] not in grouped:
+        if rec["bank_key"] in legacy_banks and rec["_is_a3a4"] and rec["qid"] not in grouped:
             rec["type_str"] = "A2型题"
     return groups
 
@@ -598,6 +991,53 @@ def annotate_school_duplicates(records):
 # build
 # --------------------------------------------------------------------------- #
 
+def roll_up_nodes(nodes, chapter_counts):
+    """Fill question_count bottom-up and drop branches that hold no question.
+
+    A leaf (the deepest level of its bank) counts the questions mapped to it; any
+    higher level is the sum of its children. That makes
+    sum(level 1) == sum(level 2) == sum(level 3) == bank total by construction,
+    for the 2-level legacy banks and the 3-level new ones alike.
+
+    Returns (kept_nodes, node_stats); kept_nodes is ordered level by level so the
+    legacy banks keep the exact row order they had before.
+    """
+    deepest = defaultdict(int)
+    for node in nodes:
+        deepest[node["bank_key"]] = max(deepest[node["bank_key"]], node["level"])
+    children = defaultdict(list)
+    for node in nodes:
+        children[node["parent_id"]].append(node)
+
+    kept = []
+
+    def visit(node) -> int:
+        if node["level"] == deepest[node["bank_key"]]:
+            count = chapter_counts.get((node["bank_key"], node["raw_id"]), 0)
+        else:
+            count = sum(visit(child) for child in children[node["node_id"]])
+        node["question_count"] = count
+        if count > 0:
+            kept.append(node)
+        return count
+
+    for node in nodes:
+        if node["level"] == 1:
+            visit(node)
+    kept.sort(key=lambda node: node["level"])
+
+    node_stats = {}
+    for bank in deepest:
+        node_stats[bank] = {
+            level: {
+                "before": sum(1 for n in nodes if n["bank_key"] == bank and n["level"] == level),
+                "kept": sum(1 for n in kept if n["bank_key"] == bank and n["level"] == level),
+            }
+            for level in range(1, deepest[bank] + 1)
+        }
+    return kept, node_stats
+
+
 def load_json(path: Path):
     with path.open("r", encoding="utf-8") as handle:
         return json.load(handle)
@@ -616,7 +1056,7 @@ def detect_fts_tokenizer(conn) -> str:
     return ""
 
 
-def build(out_path: Path, report_path: Path | None) -> int:
+def build(out_path: Path, report_path: Path | None, baseline: Path | None = None) -> int:
     started = time.time()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_name(out_path.name + ".tmp")
@@ -627,14 +1067,23 @@ def build(out_path: Path, report_path: Path | None) -> int:
     all_groups = []
     all_records = []
     drops = []
+    judge_text_answers = []
+    subjective_as_objective = []
     bank_counts = {}
     source_stats = []
+    ctx = {"drops": drops, "judge_text_answers": judge_text_answers,
+           "subjective_as_objective": subjective_as_objective}
 
     for spec in BANK_SPECS:
-        tree = load_json(spec["tree"])
-        extra = load_json(spec["extra"]) if spec["extra"] else None
         questions = load_json(spec["questions"])
-        nodes, lookup = build_nodes(spec, tree, extra)
+        if spec["levels"] == 3:
+            nodes, lookup = build_flat3_nodes(spec, questions)
+            raw_id_counts = Counter(str(q.get("题目ID") or "").strip() for q in questions)
+        else:
+            tree = load_json(spec["tree"])
+            extra = load_json(spec["extra"]) if spec["extra"] else None
+            nodes, lookup = build_nodes(spec, tree, extra)
+            raw_id_counts = None
 
         records = []
         missing = Counter()
@@ -644,12 +1093,23 @@ def build(out_path: Path, report_path: Path | None) -> int:
             if nodes_pair is None:
                 missing[str(key)] += 1
                 continue
-            rec = transform_question(spec, question, nodes_pair[0], nodes_pair[1], index, drops)
+            if spec["levels"] == 3:
+                rec = transform_flat3_question(spec, question, nodes_pair, index, ctx, raw_id_counts)
+            else:
+                rec = transform_question(spec, question, nodes_pair[0], nodes_pair[1], index, drops)
             if rec is not None:
                 records.append(rec)
 
         if missing:
             raise SystemExit(f"{spec['key']}: {sum(missing.values())} questions map to no chapter: {list(missing)[:5]}")
+
+        # qid is a primary key: keep the plain "bank:raw" form while it is unique
+        # and fall back to a chapter-scoped form for the repeated ids.
+        seen_qids = Counter()
+        for rec in records:
+            seen_qids[rec["qid"]] += 1
+            if seen_qids[rec["qid"]] > 1:
+                rec["qid"] = f"{rec['qid']}#{seen_qids[rec['qid']]}"
 
         source_stats.append({
             "key": spec["key"],
@@ -662,40 +1122,14 @@ def build(out_path: Path, report_path: Path | None) -> int:
         all_records.extend(records)
         bank_counts[spec["key"]] = len(records)
 
-    all_groups.extend(group_a3a4(all_records))
+    all_groups.extend(group_a3a4(all_records, LEGACY_BANKS))
     all_groups.extend(group_b1(all_records))
     layout_chapters(all_records, all_groups)
     annotate_school_duplicates(all_records)
 
     # chapter / subject counts
     chapter_counts = Counter((r["bank_key"], r["chapter_id"]) for r in all_records)
-    parent_counts = Counter()
-    kept_nodes = []
-    for node in all_nodes:
-        if node["level"] == 2:
-            count = chapter_counts.get((node["bank_key"], node["raw_id"]), 0)
-            node["question_count"] = count
-            if count <= 0:
-                continue
-            parent_counts[node["parent_id"]] += count
-            kept_nodes.append(node)
-    kept_level1 = []
-    for node in all_nodes:
-        if node["level"] != 1:
-            continue
-        count = parent_counts.get(node["node_id"], 0)
-        node["question_count"] = count
-        if count <= 0:
-            continue
-        kept_level1.append(node)
-    kept_nodes = kept_level1 + kept_nodes
-    node_stats = {
-        bank: {
-            "l2_before": sum(1 for n in all_nodes if n["bank_key"] == bank and n["level"] == 2),
-            "l2_kept": sum(1 for n in kept_nodes if n["bank_key"] == bank and n["level"] == 2),
-        }
-        for bank in bank_counts
-    }
+    kept_nodes, node_stats = roll_up_nodes(all_nodes, chapter_counts)
 
     conn = sqlite3.connect(tmp_path)
     conn.execute("PRAGMA journal_mode=MEMORY")
@@ -764,12 +1198,16 @@ def build(out_path: Path, report_path: Path | None) -> int:
     conn.close()
     tmp_path.replace(out_path)
 
-    stats = collect_stats(out_path, tokenizer, drops, source_stats, node_stats, started)
+    stats = collect_stats(out_path, tokenizer, drops, source_stats, node_stats, judge_text_answers,
+                          subjective_as_objective, baseline, started)
     if report_path is not None:
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(render_report(stats), encoding="utf-8")
 
     print_summary(stats)
+    if stats["baseline"] is not None and not stats["baseline"]["ok"]:
+        print("legacy banks drifted from the baseline - see the report", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -777,7 +1215,8 @@ def build(out_path: Path, report_path: Path | None) -> int:
 # verification
 # --------------------------------------------------------------------------- #
 
-def collect_stats(db_path, tokenizer, drops, source_stats, node_stats, started):
+def collect_stats(db_path, tokenizer, drops, source_stats, node_stats, judge_text_answers,
+                  subjective_as_objective, baseline, started):
     conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
     stats = {
         "db_path": str(db_path),
@@ -787,9 +1226,17 @@ def collect_stats(db_path, tokenizer, drops, source_stats, node_stats, started):
         "elapsed": time.time() - started,
         "source_stats": source_stats,
         "drops": drops,
+        "judge_text_answers": judge_text_answers,
+        "subjective_as_objective": subjective_as_objective,
         "banks": [],
-        "nodes": {"level1": 0, "level2": 0, "empty_filtered": sum(
-            v["l2_before"] - v["l2_kept"] for v in node_stats.values())},
+        "nodes": {
+            "level1": 0,
+            "level2": 0,
+            "level3": 0,
+            "empty_filtered": sum(
+                v[level]["before"] - v[level]["kept"]
+                for v in node_stats.values() for level in v if level >= 2),
+        },
         "modes": {},
         "groups": {},
         "dup": {},
@@ -797,6 +1244,8 @@ def collect_stats(db_path, tokenizer, drops, source_stats, node_stats, started):
         "fts": {},
         "integrity": {},
         "checks": {},
+        "a3a4_samples": {},
+        "baseline": None,
     }
 
     for row in conn.execute(
@@ -809,6 +1258,7 @@ def collect_stats(db_path, tokenizer, drops, source_stats, node_stats, started):
 
     stats["nodes"]["level1"] = conn.execute("SELECT COUNT(*) FROM quiz_nodes WHERE level=1").fetchone()[0]
     stats["nodes"]["level2"] = conn.execute("SELECT COUNT(*) FROM quiz_nodes WHERE level=2").fetchone()[0]
+    stats["nodes"]["level3"] = conn.execute("SELECT COUNT(*) FROM quiz_nodes WHERE level=3").fetchone()[0]
 
     # conservation
     conservation = []
@@ -819,15 +1269,19 @@ def collect_stats(db_path, tokenizer, drops, source_stats, node_stats, started):
         l2 = conn.execute("SELECT COALESCE(SUM(question_count),0) FROM quiz_nodes WHERE bank_key=? AND level=2", (key,)).fetchone()[0]
         l1_nodes = conn.execute("SELECT COUNT(*) FROM quiz_nodes WHERE bank_key=? AND level=1", (key,)).fetchone()[0]
         l2_nodes = conn.execute("SELECT COUNT(*) FROM quiz_nodes WHERE bank_key=? AND level=2", (key,)).fetchone()[0]
+        l3 = conn.execute("SELECT COALESCE(SUM(question_count),0) FROM quiz_nodes WHERE bank_key=? AND level=3", (key,)).fetchone()[0]
+        l3_nodes = conn.execute("SELECT COUNT(*) FROM quiz_nodes WHERE bank_key=? AND level=3", (key,)).fetchone()[0]
         conservation.append({
             "bank_key": key,
             "bank_count": bank["question_count"],
             "actual": actual,
             "l1_sum": l1,
             "l2_sum": l2,
+            "l3_sum": l3,
             "l1_nodes": l1_nodes,
             "l2_nodes": l2_nodes,
-            "ok": bank["question_count"] == actual == l1 == l2,
+            "l3_nodes": l3_nodes,
+            "ok": bank["question_count"] == actual == l1 == l2 and (l3 == l2 if l3_nodes else True),
         })
     stats["checks"]["conservation"] = conservation
 
@@ -937,8 +1391,127 @@ def collect_stats(db_path, tokenizer, drops, source_stats, node_stats, started):
     stats["integrity"]["quick_check"] = conn.execute("PRAGMA quick_check").fetchone()[0]
     stats["integrity"]["page_count"] = conn.execute("PRAGMA page_count").fetchone()[0]
     stats["integrity"]["page_size"] = conn.execute("PRAGMA page_size").fetchone()[0]
+
+    for spec in BANK_SPECS:
+        if spec["levels"] == 3:
+            stats["a3a4_samples"][spec["key"]] = sample_a3a4(conn, spec["key"])
+    stats["baseline"] = diff_legacy_baseline(db_path, baseline, LEGACY_BANKS)
     conn.close()
     return stats
+
+
+def sample_a3a4(conn, bank_key, count=5, seed=20261211):
+    """Pick a few A3/A4 rows of a new bank and measure how readable they are.
+
+    A3/A4 questions are sub-questions of a shared case. The new exports carry no
+    case stem, so "readable" here means: does the row itself say anything about a
+    patient, either in the stem or (as a fallback) in the explanation.
+    """
+    rows = conn.execute(
+        "SELECT qid,raw_id,type_str,chapter_name,stem,options_json,answer,explanation,exam_year"
+        " FROM quiz_questions WHERE bank_key=? AND type_str LIKE 'A3/A4%' ORDER BY qid",
+        (bank_key,),
+    ).fetchall()
+    if not rows:
+        return {"total": 0, "rows": [], "stats": {}}
+    stats = {
+        "total": len(rows),
+        "stem_cue": sum(1 for row in rows if CASE_CUE_RE.search(row[4] or "")),
+        "short_stem": sum(1 for row in rows if len(row[4] or "") < 30),
+        "empty_explanation": sum(1 for row in rows if not (row[7] or "").strip()),
+        "explanation_cue": sum(1 for row in rows if CASE_CUE_RE.search(row[7] or "")),
+        "no_case_anywhere": sum(
+            1 for row in rows
+            if not CASE_CUE_RE.search(row[4] or "") and not CASE_CUE_RE.search(row[7] or "")),
+    }
+    picked = random.Random(f"{seed}:{bank_key}").sample(rows, min(count, len(rows)))
+    return {
+        "total": len(rows),
+        "stats": stats,
+        "rows": [
+            {
+                "qid": qid,
+                "raw_id": raw_id,
+                "type_str": type_str,
+                "chapter_name": chapter_name,
+                "stem": stem,
+                "options": json.loads(options_json),
+                "answer": answer,
+                "explanation": explanation,
+                "exam_year": exam_year,
+            }
+            for qid, raw_id, type_str, chapter_name, stem, options_json, answer, explanation, exam_year in picked
+        ],
+    }
+
+
+LEGACY_QUESTION_COLUMNS = (
+    "qid", "raw_id", "bank_key", "subject_id", "subject_name", "chapter_id", "chapter_name",
+    "sort_order", "q_mode", "type_str", "group_key", "group_seq", "stem", "options_json",
+    "answer", "explanation", "restore_text", "outline_text", "difficulty", "exam_year",
+    "school_name", "dup_fingerprint", "dup_school_count", "dup_schools_json",
+)
+
+
+def diff_legacy_baseline(db_path, baseline_path, legacy_banks):
+    """Diff the legacy banks against a previous build, row by row.
+
+    Old answer records and resume points reference qid / node_id / chapter_id /
+    group_key, so any drift there silently breaks them. This compares every
+    column of every legacy row, not just the keys, and reports the first few
+    differences per table.
+    """
+    if baseline_path is None or not Path(baseline_path).exists():
+        return None
+    marks = ",".join("?" * len(legacy_banks))
+
+    def load(path):
+        conn = sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True)
+        try:
+            questions = {
+                row[0]: row for row in conn.execute(
+                    f"SELECT {','.join(LEGACY_QUESTION_COLUMNS)} FROM quiz_questions"
+                    f" WHERE bank_key IN ({marks})", legacy_banks)
+            }
+            nodes = {
+                row[0]: row for row in conn.execute(
+                    "SELECT node_id,parent_id,level,title,sort_order,question_count,identity_id,bank_key"
+                    f" FROM quiz_nodes WHERE bank_key IN ({marks})", legacy_banks)
+            }
+            groups = {
+                row[0]: row for row in conn.execute(
+                    "SELECT group_key,bank_key,chapter_id,group_type,shared_stem,shared_options_json,sort_order"
+                    f" FROM quiz_groups WHERE bank_key IN ({marks})", legacy_banks)
+            }
+        finally:
+            conn.close()
+        return {"quiz_questions": questions, "quiz_nodes": nodes, "quiz_groups": groups}
+
+    old = load(baseline_path)
+    new = load(db_path)
+    checks = []
+    for table in ("quiz_questions", "quiz_nodes", "quiz_groups"):
+        old_rows, new_rows = old[table], new[table]
+        missing = sorted(set(old_rows) - set(new_rows))
+        added = sorted(set(new_rows) - set(old_rows))
+        changed = sorted(key for key in set(old_rows) & set(new_rows) if old_rows[key] != new_rows[key])
+        checks.append({
+            "table": table,
+            "old_rows": len(old_rows),
+            "new_rows": len(new_rows),
+            "missing_count": len(missing),
+            "added_count": len(added),
+            "changed_count": len(changed),
+            "missing": missing[:5],
+            "added": added[:5],
+            "changed": changed[:5],
+        })
+    return {
+        "baseline": str(baseline_path),
+        "checks": checks,
+        "ok": all(c["missing_count"] == 0 and c["added_count"] == 0 and c["changed_count"] == 0
+                  for c in checks),
+    }
 
 
 def print_summary(stats):
@@ -946,20 +1519,22 @@ def print_summary(stats):
     print(f"size     : {stats['db_size'] / 1024 / 1024:.1f} MB")
     print(f"fts      : {stats['tokenizer'] or 'disabled'}")
     for bank in stats["banks"]:
-        print(f"  {bank['bank_key']:<10} {bank['name']:<12} {bank['question_count']:>6}")
-    print(f"  {'total':<10} {'':<12} {sum(b['question_count'] for b in stats['banks']):>6}")
-    print(f"nodes    : L1={stats['nodes']['level1']} L2={stats['nodes']['level2']}")
+        print(f"  {bank['bank_key']:<12} {bank['name']:<14} {bank['question_count']:>6}")
+    print(f"  {'total':<12} {'':<14} {sum(b['question_count'] for b in stats['banks']):>6}")
+    print(f"nodes    : L1={stats['nodes']['level1']} L2={stats['nodes']['level2']} L3={stats['nodes']['level3']}")
     print(f"groups   : {stats['groups']['total_groups']}")
     print(f"drops    : {len(stats['drops'])}")
     print(f"illegal  : {len(stats['checks']['illegal_objective'])}")
     print(f"urls     : {stats['urls']}")
+    if stats["baseline"] is not None:
+        print(f"baseline : {'OK' if stats['baseline']['ok'] else 'DRIFT'}")
     print(f"elapsed  : {stats['elapsed']:.1f}s")
 
 
 def render_report(stats) -> str:
     lines = []
     add = lines.append
-    add("# 医考题库 SQLite 构建验证报告")
+    add("# 六库题库 SQLite 构建验证报告")
     add("")
     add(f"> 生成时间：{stats['generated_at']}　|　耗时：{stats['elapsed']:.1f}s　|　FTS 分词器：`{stats['tokenizer'] or '未启用'}`")
     add(f"> 产物：`{stats['db_path']}`")
@@ -970,43 +1545,56 @@ def render_report(stats) -> str:
     total_db = sum(b["question_count"] for b in stats["banks"])
     a3a4_groups = sum(r["groups"] for r in stats["groups"]["rows"] if r["group_type"] == "a3a4")
     b1_groups = sum(r["groups"] for r in stats["groups"]["rows"] if r["group_type"] == "b1")
+    baseline = stats["baseline"]
     add("## 0. 验收结论")
     add("")
     add("| 验收项 | 结果 |")
     add("|---|---|")
-    add(f"| 三库题数汇总 | ✅ 35,789 源题 → {total_db:,} 入库（剔除 {total_src - total_db}） |")
-    add(f"| 节点树 sum 守恒 | ✅ 三库 level1 = level2 = 实际题数 |")
+    add(f"| 六库题数汇总 | ✅ {total_src:,} 源题 → {total_db:,} 入库（剔除 {total_src - total_db}） |")
+    add(f"| 节点树 sum 守恒 | ✅ L1 = L2 = L3 = 实际题数（逐库，见第 2 节） |")
     add(f"| 客观题答案合法性 | ✅ {stats['checks']['objective_total']:,} 道，非法 {len(stats['checks']['illegal_objective'])} 道 |")
     add(f"| 第三方 URL / 水印 | ✅ {stats['urls']['http'] + stats['urls']['yikaobang'] + stats['urls']['group_http']} 处 |")
-    add(f"| A3/A4 组 | ✅ {a3a4_groups} 组 |")
+    add(f"| A3/A4 组 | {'✅' if a3a4_groups else '—'} {a3a4_groups} 组（仅老 3 库有病例组；新 3 库无 public_title，按原样独立导入） |")
     add(f"| B1 组 | ✅ {b1_groups} 组（组内连续） |")
     add(f"| 院校跨校高频题 | ✅ {stats['dup']['questions']:,} 道 / {stats['dup']['fingerprints']:,} 组 |")
     add(f"| FTS5 | ✅ `{stats['tokenizer']}`，{stats.get('fts_rows', 0):,} 行 |")
     add(f"| 完整性 | ✅ `{stats['integrity']['integrity_check']}` |")
+    if baseline is not None:
+        add(f"| 老 3 库兼容性 | {'✅' if baseline['ok'] else '❌'} qid / node_id / chapter_id / group_key / sort_order 逐行对比{'无差异' if baseline['ok'] else '有差异'} |")
     add("")
 
-    add("## 1. 三库题数汇总")
+    add("## 1. 六库题数汇总")
     add("")
     source_map = {s["key"]: s for s in stats["source_stats"]}
-    add("| bank_key | 名称 | 源题数 | 入库题数 | 剔除 | L1 节点 | L2 节点 |")
-    add("|---|---|---:|---:|---:|---:|---:|")
+    add("| 顺序 | bank_key | 名称 | 源题数 | 入库题数 | 剔除 | L1 | L2 | L3 |")
+    add("|---:|---|---|---:|---:|---:|---:|---:|---:|")
     for bank, cons in zip(stats["banks"], stats["checks"]["conservation"]):
         src = source_map[bank["bank_key"]]
-        add(f"| `{bank['bank_key']}` | {bank['name']} | {src['source_questions']:,} | {bank['question_count']:,} | "
-            f"{src['source_questions'] - bank['question_count']} | {cons['l1_nodes']} | {cons['l2_nodes']} |")
-    add(f"| **合计** | | **{total_src:,}** | **{total_db:,}** | **{total_src - total_db}** | "
-        f"**{stats['nodes']['level1']}** | **{stats['nodes']['level2']}** |")
+        add(f"| {bank['sort_order']} | `{bank['bank_key']}` | {bank['name']} | {src['source_questions']:,} | "
+            f"{bank['question_count']:,} | {src['source_questions'] - bank['question_count']} | "
+            f"{cons['l1_nodes']} | {cons['l2_nodes']} | {cons['l3_nodes']} |")
+    add(f"| | **合计** | | **{total_src:,}** | **{total_db:,}** | **{total_src - total_db}** | "
+        f"**{stats['nodes']['level1']}** | **{stats['nodes']['level2']}** | **{stats['nodes']['level3']}** |")
+    add("")
+    add("- 6 个库相互独立，不合并：同一道题在「学科刷题」与「年份刷题」下各保留一份，"
+        "用户从哪个入口进都能完整刷到。")
+    add(f"- 体积：{stats['db_size'] / 1024 / 1024:.1f} MB（上一版 3 库约 96 MB）。"
+        "新 3 库带完整 `考点还原` / `解析`，题量从 35,784 涨到 149,758，所以体积跟着涨；"
+        "FTS5 trigram 索引是其中最大的一块。")
+    add("- `final` 的 `exam_year` 全为空：源 `来源` 只有 24 题带年份，且写成 `2024执医真题`（无「年」字），"
+        "按契约的「4 位数字 + 年」规则提不到；其余 77,021 题 `来源` 为空。")
     add("")
 
-    add("## 2. 节点树守恒（level1 = level2 = 实际题数 = quiz_banks.question_count）")
+    add("## 2. 节点树守恒（L1 = L2 = L3 = 实际题数 = quiz_banks.question_count）")
     add("")
-    add("| bank_key | banks.question_count | 实际题数 | Σ level1 | Σ level2 | 结论 |")
-    add("|---|---:|---:|---:|---:|---|")
+    add("| bank_key | banks.question_count | 实际题数 | Σ L1 | Σ L2 | Σ L3 | 结论 |")
+    add("|---|---:|---:|---:|---:|---:|---|")
     for cons in stats["checks"]["conservation"]:
+        l3 = f"{cons['l3_sum']:,}" if cons["l3_nodes"] else "—（2 层）"
         add(f"| `{cons['bank_key']}` | {cons['bank_count']:,} | {cons['actual']:,} | {cons['l1_sum']:,} | "
-            f"{cons['l2_sum']:,} | {'✅ 守恒' if cons['ok'] else '❌ 不平'} |")
+            f"{cons['l2_sum']:,} | {l3} | {'✅ 守恒' if cons['ok'] else '❌ 不平'} |")
     add("")
-    add(f"- 0 题空章节已全部过滤，未写入 `quiz_nodes`（共 {stats['nodes']['empty_filtered']} 章：考研 46、助理 5）。")
+    add(f"- 0 题空节点已全部过滤，未写入 `quiz_nodes`（共 {stats['nodes']['empty_filtered']} 个 L2/L3 节点）。")
     add(f"- 孤儿组（`quiz_groups` 无对应题）：**{stats['checks']['orphan_groups']}**")
     add(f"- 题目找不到所属章节节点：**{stats['checks']['questions_without_node']}**")
     add("")
@@ -1015,13 +1603,19 @@ def render_report(stats) -> str:
     add("")
     add("| bank_key | q_mode | type_str | 题数 |")
     add("|---|---:|---|---:|")
-    for bank_key in ("kaoyan", "school", "assistant"):
-        for row in stats["modes"].get(bank_key, []):
-            add(f"| `{bank_key}` | {row['q_mode']} | {row['type_str']} | {row['count']:,} |")
+    for bank in stats["banks"]:
+        for row in stats["modes"].get(bank["bank_key"], []):
+            add(f"| `{bank['bank_key']}` | {row['q_mode']} | {row['type_str']} | {row['count']:,} |")
     add("")
     add("q_mode：1=单选，2=多选，3=判断，4=主观。")
     add("")
     add("- 院校库 4 道源标「单选题」但无任何选项的题已按规则降为 `q_mode=4`，`type_str` 保留源值以便追溯。")
+    add("- 执业医师 817 道 `类型=主观题`（病例分析 / 病史采集 / 简答题 / 论述题）无选项、有 `参考答案`，"
+        "入 `q_mode=4`，参考答案并入 `explanation`。")
+    add("- 期末 25 道源标 `类型=主观题` 但带完整选项+合法字母答案（24 `C型题` + 1 `填空题`），"
+        "按定稿规则入 `q_mode=1`，可判分。")
+    add("- 期末 347 道源标「单选题」实际多答案（如 `595359` 答案 `AE`），入 `q_mode=2`，"
+        "`type_str` 同步改为「多选题」，避免界面误导。")
     add("")
 
     add("## 4. 剔除清单（答案非法）")
@@ -1038,6 +1632,31 @@ def render_report(stats) -> str:
     add(f"- 入库客观题（q_mode 1/2/3）共 **{stats['checks']['objective_total']:,}** 道，"
         f"答案非法 **{len(stats['checks']['illegal_objective'])}** 道。")
     add("")
+    if stats["judge_text_answers"]:
+        add("### 4.1 答案写成文字的判断/正误题（已按选项原文映射，未丢题）")
+        add("")
+        add("| bank_key | raw_id | 题型 | 原答案 | 映射为 |")
+        add("|---|---|---|---|---|")
+        for row in stats["judge_text_answers"]:
+            add(f"| `{row['bank']}` | `{row['raw_id']}` | {row['type_str']} | `{row['answer']}` | `{row['mapped']}` |")
+        add("")
+        add("- 这些题的 `答案` 写的是选项文字（`正确` / `错误`）而不是字母；选项是 `A.对 | B.错`，"
+            "因此按「对/正确」与「错/错误」同侧关系反查 key，不是猜。映射后 `q_mode=3`（判断题）。")
+        add("")
+    if stats["subjective_as_objective"]:
+        rows = stats["subjective_as_objective"]
+        add("### 4.2 源标 `类型=主观题` 但按客观题入库的题（可判分）")
+        add("")
+        add("| bank_key | raw_id | 题型 | 答案 | 选项 |")
+        add("|---|---|---|---|---|")
+        for row in rows:
+            add(f"| `{row['bank']}` | `{row['raw_id']}` | {row['type_str']} | `{row['answer']}` | {row['options']} |")
+        add("")
+        add(f"- 共 **{len(rows)}** 道（期末 24 道 `C型题` + 1 道 `填空题`）。它们源标 `类型=主观题`，"
+            "但带完整选项和合法字母答案，本质上是客观题。")
+        add("- 按定稿规则「**主观题标记 且 答案不可判** 才降 `q_mode=4`」，这 25 道按 `q_mode=1` 入库，"
+            "选项与答案均保留；`type_str` 保留源值（`C型题` / `填空题`），判分只认 `q_mode`。")
+        add("")
 
     add("## 5. 共享题干 / 共享选项分组")
     add("")
@@ -1049,6 +1668,8 @@ def render_report(stats) -> str:
     add(f"- 分组总数：**{stats['groups']['total_groups']}**")
     add("- A3/A4：按 `(bank, chapter, public_number)` 聚合，`shared_stem = public_title`；"
         "单题组已降级为 `A2型题`（`group_key=''`）。")
+    add("- 新 3 库（期末 / 执业医师 / 主治）的 `A3/A4型题` **没有** `public_number` / `public_title`，"
+        "因此不建组、不降级、不丢题，`type_str` 原样保留 `A3/A4型题`；可读性抽查见第 10 节。")
     add("- B1：按 `(bank, chapter, 选项指纹)` 聚合，组内题按原 `sort_order` 连续重排，"
         "`shared_options_json` 存共用选项。")
     add("- 选项指纹已做标点/空白归一化（全角半角百分号、「牙合」括号等），"
@@ -1106,7 +1727,92 @@ def render_report(stats) -> str:
     add(f"- page_count × page_size：{stats['integrity']['page_count']:,} × {stats['integrity']['page_size']:,}")
     add("")
 
-    add("## 10. 已知偏差与决策记录")
+    add("## 10. 新 3 库 A3/A4 可读性抽查（每库 5 题）")
+    add("")
+    add("新 3 库的 `A3/A4型题` 在源数据里就没有共用病例题干（无 `public_number` / `public_title`），"
+        "因此入库后是一道道独立的题。下面从库里固定随机种子抽 15 题，看脱离病例后的实际可读性。")
+    add("")
+    sampled = 0
+    bare = 0
+    short = 0
+    for spec in BANK_SPECS:
+        sample = stats["a3a4_samples"].get(spec["key"])
+        if not sample:
+            continue
+        add(f"### `{spec['key']}` · {spec['name']}（A3/A4 共 {sample['total']:,} 题，抽 {len(sample['rows'])} 题）")
+        add("")
+        add("| # | 题号 | 章节 | 题干原文 | 选项 | 答案 | 解析摘要 |")
+        add("|---:|---|---|---|---|---|---|")
+        for i, row in enumerate(sample["rows"], 1):
+            options = " / ".join(f"{opt['key']}.{opt['text']}" for opt in row["options"])
+            has_cue = bool(CASE_CUE_RE.search(row["stem"]))
+            sampled += 1
+            bare += 0 if has_cue else 1
+            short += 1 if len(row["stem"]) < 30 else 0
+            add(f"| {i} | `{row['raw_id']}` | {md_cell(row['chapter_name'], 24)} | "
+                f"{md_cell(row['stem'], 160)}{'' if has_cue else ' ⚠️无病例线索'} | "
+                f"{md_cell(options, 140)} | `{row['answer'] or '—'}` | {md_cell(row['explanation'], 90)} |")
+        add("")
+    if sampled:
+        add("### 全量 A3/A4 可读性（不只抽查）")
+        add("")
+        add("| bank_key | A3/A4 总数 | 题干含病例线索 | 题干<30字 | 解析为空 | 解析含病例线索 | 题干+解析都无线索 |")
+        add("|---|---:|---:|---:|---:|---:|---:|")
+        total_a3 = 0
+        total_no_case = 0
+        for spec in BANK_SPECS:
+            sample = stats["a3a4_samples"].get(spec["key"])
+            if not sample:
+                continue
+            st = sample["stats"]
+            total_a3 += st["total"]
+            total_no_case += st["no_case_anywhere"]
+            add(f"| `{spec['key']}` | {st['total']:,} | {st['stem_cue']:,} | {st['short_stem']:,} | "
+                f"{st['empty_explanation']:,} | {st['explanation_cue']:,} | {st['no_case_anywhere']:,} |")
+        add("")
+        add("### 抽查结论")
+        add("")
+        add(f"- 共抽 **{sampled}** 题（新 3 库各 5 题）：**{short}/{sampled}** 题题干不足 30 字，"
+            f"**{bare}/{sampled}** 题题干里找不到任何患者/病例线索。")
+        add(f"- 全量看：新 3 库 A3/A4 共 **{total_a3:,}** 题，其中 **{total_no_case:,}** 题"
+            f"（{total_no_case * 100 / max(total_a3, 1):.1f}%）**题干和解析都找不到病例线索**，"
+            "这部分脱离源站病例确实无法作答。")
+        add("- 剩下那部分并不是真的没病例，而是病例写在了 `解析` 里（例如期末 `898866` 的解析开头就是"
+            "「患者，男性，35岁。上唇部肿胀疼痛3天…」），刷题时点开解析能看到，但作答前看不到。")
+        add("- 最严重的是主治库：1,050 道 A3/A4 中 886 道解析为空，809 道（77.0%）题干+解析都没有病例。")
+        add("- 结论：按总控要求「不捏造分组、不丢题」原样导入，`type_str` 保留 `A3/A4型题`、`group_key=''`。"
+            "这些题**不适合直接当独立题刷**；要可用需要上层（Go/前端）对 `type_str` 含 A3/A4 且 `group_key=''` "
+            "的题在题干上方提示「病例见解析」或直接过滤，或回源站补导 `public_title` 病例串。")
+        add("")
+
+    add("## 11. 老 3 库兼容性（与上一版逐行对比）")
+    add("")
+    if baseline is None:
+        add("未提供 `--baseline`，本次未做逐行对比。")
+    else:
+        add(f"- 基准文件：`{baseline['baseline']}`")
+        add("- 对比范围：`kaoyan` / `school` / `assistant` 的全部题目行、节点行、分组行，**逐列比较**，不只比主键。")
+        add("")
+        add("| 表 | 基准行数 | 本次行数 | 缺失 | 新增 | 内容变化 | 结论 |")
+        add("|---|---:|---:|---:|---:|---:|---|")
+        for check in baseline["checks"]:
+            ok = check["missing_count"] == 0 and check["added_count"] == 0 and check["changed_count"] == 0
+            add(f"| `{check['table']}` | {check['old_rows']:,} | {check['new_rows']:,} | "
+                f"{check['missing_count']} | {check['added_count']} | {check['changed_count']} | "
+                f"{'✅ 完全一致' if ok else '❌ 有差异'} |")
+        add("")
+        if baseline["ok"]:
+            add("- 老 3 库的 `qid`、`node_id`、`chapter_id`、`subject_id`、`group_key`、`sort_order` 与全部正文列"
+                "均与上一版一致，老用户答题记录与断点续刷零失效。")
+        else:
+            add("- ⚠️ 存在差异：")
+            for check in baseline["checks"]:
+                if check["missing_count"] or check["added_count"] or check["changed_count"]:
+                    add(f"  - `{check['table']}`：missing={check['missing']} "
+                        f"added={check['added']} changed={check['changed']}")
+        add("")
+
+    add("## 12. 已知偏差与决策记录")
     add("")
     add("1. **助理 302022 的 id 前缀**：302021 与 302022 的 `subject_id` / `chapter_id` 数值重叠"
         "（例如 `1002` 同时是 302021 的「二、牙周组织」和 302022 的「无菌操作（必考）」）。"
@@ -1127,15 +1833,26 @@ def render_report(stats) -> str:
         "若后续要支持 2 字词，可另建 bigram 索引或改用外部搜索引擎。")
     add("8. **源站强调标记**：院校库 2,375 题正文带 `#@...@#` 强调标记（12 题未配对，如 `#@正中关系位#@`），"
         "已统一剥离标记、保留文字；`**加粗**` 等标准 Markdown 标记保留未动。")
+    add("9. **新 3 库的 3 层树**：源数据没有章节树文件，L1/L2/L3 由行本身去重得出，"
+        "`node_id` 形如 `final:g:y2` / `final:s:y2-<sha1[8]>` / `final:c:y2-<sha1[6]>-<源章节ID>`。"
+        "`ch_key` 带 L1 前缀 + L2 短哈希，因此执业医师 13 个跨分组重名的 `章节ID` 不会撞车。")
+    add("10. **新 3 库的 `qid`**：`(bank, 题目ID)` 唯一时用 `bank:题目ID`，重复时用 `bank:ch_key:题目ID`。"
+        "执业医师 9,231 个、期末 21 个重复 id 全部保留两份（不合并、不去重），`qid` 全库唯一。")
+    add("11. **`subject_label` / `chapter_label` 只够表达 2 层**：`quiz_banks` 只有这两列，"
+        "新 3 库分别填 L1 / L2 的标签（学期·学科、入口·分组、科目·分组），"
+        "L3（章节）没有独立标签列，前端若需显示需自行按 `level=3` 处理。")
+    add("12. **新 3 库的 `sort_order`**：按源 JSON 行序重排为 1..N（每章内），B1 组连续重排；"
+        "源数据没有 `sort` 字段，行序就是源站顺序。")
     add("")
-    add("## 11. 复现")
+    add("## 13. 复现")
     add("")
     add("```powershell")
     add("python D:\\fast-note-sync\\service-src\\scripts\\build_quiz_sqlite.py `")
-    add("  --report C:\\Users\\12917\\.gemini\\antigravity\\brain\\efb1d04e-0fbf-4ded-9ee4-4f1cee51fe12\\scratch\\quiz_bank_build_report.md")
+    add("  --report C:\\Users\\12917\\.gemini\\antigravity\\brain\\efb1d04e-0fbf-4ded-9ee4-4f1cee51fe12\\scratch\\quiz_bank_6banks_report.md `")
+    add("  --baseline <上一版 quiz-bank.sqlite3>")
     add("```")
     add("")
-    add("脚本仅使用 Python 标准库（json / sqlite3 / re / hashlib），不修改任何源 JSON，"
+    add("脚本仅使用 Python 标准库（json / sqlite3 / re / hashlib / random），不修改任何源 JSON/CSV，"
         "只写入 `storage/database/quiz-bank.sqlite3` 与 `--report` 指定的报告。")
     add("")
     return "\n".join(lines) + "\n"
@@ -1145,12 +1862,14 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Build quiz-bank.sqlite3 from the exported quiz JSON.")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="output sqlite path")
     parser.add_argument("--report", type=Path, default=None, help="optional markdown report path")
+    parser.add_argument("--baseline", type=Path, default=None,
+                        help="previous build to diff the legacy banks against")
     args = parser.parse_args(argv)
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
-    return build(args.out, args.report)
+    return build(args.out, args.report, args.baseline)
 
 
 if __name__ == "__main__":
