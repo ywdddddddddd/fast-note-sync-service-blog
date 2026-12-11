@@ -553,8 +553,18 @@ func (h quizAPI) estimatePlan(c *gin.Context) {
 	quizJSON(c, http.StatusOK, gin.H{"count": count})
 }
 
-// planQueue returns today's interleaved queue for one plan.
-// planQueue 返回某个计划今日穿插好的队列。
+// planQueue returns today's queue for one plan.
+//
+// The optional ?kind= parameter narrows it to one pile: "new" for a session that must not show a
+// single review, "review" for the due pile alone, "all" (the default) for the historical mix of
+// both. A flashcard-style home screen has two buttons, and each one must hand out exactly its own
+// pile or the number printed on it stops meaning anything.
+//
+// planQueue 返回某个计划今日的队列。
+//
+// 可选的 ?kind= 参数把它收窄到一堆："new" 用于一次不允许出现任何复习的新学，"review" 只给到期堆，
+// "all"（默认）保持历史的混合。背单词式主页有两个按钮，每个都必须只发出自己那一堆，
+// 否则它上面印的数字就不再有任何意义。
 func (h quizAPI) planQueue(c *gin.Context) {
 	svc, ok := h.service(c)
 	if !ok {
@@ -564,7 +574,7 @@ func (h quizAPI) planQueue(c *gin.Context) {
 	if !ok {
 		return
 	}
-	out, err := svc.GetPlanQueue(c.Request.Context(), profileID, c.Param("id"))
+	out, err := svc.GetPlanQueueByKind(c.Request.Context(), profileID, c.Param("id"), c.Query("kind"))
 	if err != nil {
 		h.internal(c, "plans/queue", err)
 		return
@@ -728,14 +738,14 @@ func (h quizAPI) exportMarkdown(c *gin.Context) {
 // quizAttachment builds the Content-Disposition value for one download.
 //
 // The name travels twice because two generations of clients read it differently: the plain
-// filename= parameter is what an old client uses, and filename*=UTF-8'' is what every browser
+// filename= parameter is what an old client uses, and filename*=UTF-8” is what every browser
 // made this decade uses. The plain one is stripped to printable ASCII rather than hard-coded, so
 // the two never disagree about what was downloaded.
 //
 // quizAttachment 构造一次下载的 Content-Disposition 值。
 //
 // 名字写两遍，因为两代客户端读它的方式不同：旧的客户端用 filename= 那个参数，
-// 而这十年内的每个浏览器用 filename*=UTF-8''。前者被剥成可打印 ASCII 而不是写死，
+// 而这十年内的每个浏览器用 filename*=UTF-8”。前者被剥成可打印 ASCII 而不是写死，
 // 使两者永远不会对「下载了什么」给出不同说法。
 func quizAttachment(name string) string {
 	escaped := strings.ReplaceAll(url.QueryEscape(name), "+", "%20")

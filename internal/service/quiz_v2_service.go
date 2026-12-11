@@ -2451,9 +2451,19 @@ func (s *QuizV2Service) qv2PlanStats(ctx context.Context, profileID string, row 
 		return out, err
 	}
 	out.TotalInScope = len(scopeQIDs)
+	// unlearned is how many questions in scope still have no memory card, which is exactly the
+	// pile the "new" queue draws from. Counting it here is free: the snapshot is already in hand,
+	// and it is what caps today's remaining-new badge.
+	//
+	// unlearned 是范围里仍未建立记忆卡片的题数，正是 "new" 队列抽取的那一堆。在这里数它是免费的：
+	// 快照已经在手，而它正是今日剩余新学角标的封顶值。
+	unlearned := 0
 	for _, qid := range scopeQIDs {
 		if st, ok := snap.states[qid]; ok && st.Attempts > 0 {
 			out.LearnedCount++
+		}
+		if _, ok := snap.cards[qid]; !ok {
+			unlearned++
 		}
 		if _, ok := snap.due[qid]; ok {
 			out.DueCount++
@@ -2468,6 +2478,13 @@ func (s *QuizV2Service) qv2PlanStats(ctx context.Context, profileID string, row 
 	out.TodayReviewDone = reviewDone
 	out.TodayCorrect = correctDone
 	out.TodayWrong = wrongDone
+	// The two badges are capped by reality, not only by the quota: a plan that asks for 200 new
+	// questions a day must not promise 200 when only 12 are left inside its scope.
+	//
+	// 两个角标由现实封顶，而不只由配额封顶：一个每天 200 道新题的计划，在范围里只剩 12 道时
+	// 不该承诺 200。
+	out.TodayRemNew = qv2ClampInt(row.DailyNew-newDone, 0, unlearned)
+	out.TodayRemReview = qv2ClampInt(row.DailyReview-reviewDone, 0, out.DueCount)
 	return out, nil
 }
 
@@ -2743,10 +2760,61 @@ func qv2GroupAdjacent(order []string, groupOf map[string]string) []string {
 	return out
 }
 
-// GetPlanQueue builds today's queue for one plan.
+// Queue kinds accepted by GetPlanQueueByKind. "all" is the historical behaviour: due reviews and
+// new questions woven together.
 //
-// GetPlanQueue 为一个计划构建今日队列。
+// GetPlanQueueByKind 接受的队列种类。"all" 是历史行为：到期复习与新题穿插在一起。
+const (
+	qv2QueueKindNew    = "new"
+	qv2QueueKindReview = "review"
+	qv2QueueKindAll    = "all"
+)
+
+// qv2QueueKind folds anything a client may send into one of the three kinds. An empty or unknown
+// value means "all": a plan queue that suddenly returned nothing would look like a broken plan
+// rather than a typo in a query parameter.
+//
+// qv2QueueKind 把客户端可能发来的任何值收敛成三种之一。空值或未知值都表示 "all"：
+// 一个突然什么都不返回的计划队列，看起来像是计划坏了，而不是查询参数打错了。
+func qv2QueueKind(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case qv2QueueKindNew:
+		return qv2QueueKindNew
+	case qv2QueueKindReview:
+		return qv2QueueKindReview
+	}
+	return qv2QueueKindAll
+}
+
+// GetPlanQueue builds today's queue for one plan, interleaving due reviews with new questions.
+// It is the original entry point and stays for every existing caller.
+//
+// GetPlanQueue 为一个计划构建今日队列，把到期复习与新题穿插起来。它是原有的入口，为所有既有
+// 调用方保留。
 func (s *QuizV2Service) GetPlanQueue(ctx context.Context, profileID, planID string) (*dto.QuizPlanQueueResp, error) {
+	return s.GetPlanQueueByKind(ctx, profileID, planID, qv2QueueKindAll)
+}
+
+// GetPlanQueueByKind builds today's queue for one plan and one kind:
+//
+//	"new"    — only questions that have no memory card yet, in chapter order;
+//	"review" — only the cards due now, the most overdue first;
+//	"all"    — both, interleaved the way a vocabulary app does.
+//
+// A flashcard-style home screen has two buttons, "start learning (N)" and "review (M)", and each
+// must hand out exactly its own pile: mixing a due review into a new-learning session is what
+// makes a reader stop trusting the number on the button.
+//
+// GetPlanQueueByKind 为一个计划、一种队列构建今日队列：
+//
+//	"new"    —— 只取尚未建立记忆卡片的题，按章序；
+//	"review" —— 只取此刻到期的卡片，逾期最久的在前；
+//	"all"    —— 两者按背单词软件的方式穿插。
+//
+// 背单词式主页有两个按钮「开始新学 (N)」与「到期复习 (M)」，各自必须只发出自己那一堆：
+// 把一道到期复习混进新学里，正是让读者不再相信按钮上数字的原因。
+func (s *QuizV2Service) GetPlanQueueByKind(ctx context.Context, profileID, planID, kind string) (*dto.QuizPlanQueueResp, error) {
+	kind = qv2QueueKind(kind)
 	profileID = strings.TrimSpace(profileID)
 	row, err := s.qv2LoadPlanRow(ctx, profileID, planID)
 	if err != nil {
@@ -2781,29 +2849,45 @@ func (s *QuizV2Service) GetPlanQueue(ctx context.Context, profileID, planID stri
 		remNew = 0
 	}
 
+	// Only the pile this kind asked for is built: "new" must not spend its quota on reviews, and
+	// "review" must not hand out a question the reader has never seen.
+	//
+	// 只构造这一种队列所要的那一堆："new" 不能把配额花在复习上，"review" 也不能发出读者从未见过的题。
 	due := make([]string, 0, len(snap.due))
-	for _, qid := range scopeQIDs {
-		if _, ok := snap.due[qid]; ok {
-			due = append(due, qid)
+	if kind != qv2QueueKindNew {
+		for _, qid := range scopeQIDs {
+			if _, ok := snap.due[qid]; ok {
+				due = append(due, qid)
+			}
 		}
-	}
-	sort.SliceStable(due, func(i, j int) bool { return snap.due[due[i]] < snap.due[due[j]] })
-	if len(due) > remReview {
-		due = due[:remReview]
+		sort.SliceStable(due, func(i, j int) bool { return snap.due[due[i]] < snap.due[due[j]] })
+		if len(due) > remReview {
+			due = due[:remReview]
+		}
 	}
 
 	fresh := make([]string, 0, remNew)
-	for _, qid := range scopeQIDs {
-		if _, ok := snap.cards[qid]; ok {
-			continue
-		}
-		fresh = append(fresh, qid)
-		if len(fresh) >= remNew {
-			break
+	if kind != qv2QueueKindReview {
+		for _, qid := range scopeQIDs {
+			if _, ok := snap.cards[qid]; ok {
+				continue
+			}
+			fresh = append(fresh, qid)
+			if len(fresh) >= remNew {
+				break
+			}
 		}
 	}
 
-	order := qv2Interleave(due, fresh)
+	var order []string
+	switch kind {
+	case qv2QueueKindNew:
+		order = fresh
+	case qv2QueueKindReview:
+		order = due
+	default:
+		order = qv2Interleave(due, fresh)
+	}
 	if len(order) > 0 {
 		rows, err := qv2LoadQuestionsByQIDs(ctx, bankDB, order)
 		if err != nil {

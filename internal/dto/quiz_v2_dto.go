@@ -194,8 +194,16 @@ type QuizPlanDTO struct {
 	TodayReviewDone int           `json:"todayReviewDone"`
 	TodayCorrect    int           `json:"todayCorrect"`
 	TodayWrong      int           `json:"todayWrong"`
-	CreatedAt       int64         `json:"createdAt"`
-	UpdatedAt       int64         `json:"updatedAt"`
+	// TodayRemNew and TodayRemReview are the two numbers a flashcard-style home screen puts on
+	// its two buttons. Both are already capped by what the scope can still offer, so the browser
+	// never has to reason about "quota minus done" versus "how many questions are left".
+	//
+	// TodayRemNew 与 TodayRemReview 是背单词式主页两个按钮上的数字。两者都已被范围里真正还能
+	// 提供的题数封顶，因此浏览器不必自己去权衡「配额减已完成」与「还剩多少题」。
+	TodayRemNew    int   `json:"todayRemNew"`
+	TodayRemReview int   `json:"todayRemReview"`
+	CreatedAt      int64 `json:"createdAt"`
+	UpdatedAt      int64 `json:"updatedAt"`
 }
 
 // QuizPlanUpsertReq creates or updates a plan. SetActive makes it the profile's active plan

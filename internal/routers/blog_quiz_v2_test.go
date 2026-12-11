@@ -1,14 +1,17 @@
 package routers
 
 import (
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	gosqlite "github.com/glebarez/sqlite"
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
 	"github.com/haierkeys/fast-note-sync-service/internal/service"
@@ -51,6 +54,17 @@ const quizTestPassphrase = "study-pass"
 // 挂法与 registerBlogRoutes 一致——页面挂在分组上、接口挂在 engine 上——因为这条分界本身就是契约的一部分：
 // 接口不得位于访问记录器之后。
 func newQuizTestEngine(t *testing.T, passphrases []string) (*gin.Engine, *service.QuizV2Service) {
+	r, svc, _ := newQuizTestServer(t, passphrases, "")
+	return r, svc
+}
+
+// newQuizTestServer is the one setup path. newQuizTestEngine is the common case — no bank at all —
+// while the queue-kind test needs a real bank and the user database path, so that it can move a
+// card's due date the way only the passage of time otherwise would.
+//
+// newQuizTestServer 是唯一的搭建路径。newQuizTestEngine 是常见情形——完全没有题库——
+// 而队列分流测试需要一个真实题库与用户库路径，以便像时间流逝那样拨动一张卡片的到期时间。
+func newQuizTestServer(t *testing.T, passphrases []string, bankPath string) (*gin.Engine, *service.QuizV2Service, string) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
@@ -74,8 +88,12 @@ func newQuizTestEngine(t *testing.T, passphrases []string) (*gin.Engine, *servic
 	//
 	// 两个数据库都放在测试自己的目录里：题库刻意缺席（门禁必须在没有题库时也能工作），
 	// 而用户库绝不能被写进仓库。
-	cfg.QuizBankPath = filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
-	cfg.QuizUserDBPath = filepath.Join(t.TempDir(), "quiz-user.sqlite3")
+	if bankPath == "" {
+		bankPath = filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	}
+	cfg.QuizBankPath = bankPath
+	userPath := filepath.Join(t.TempDir(), "quiz-user.sqlite3")
+	cfg.QuizUserDBPath = userPath
 
 	svc := service.NewQuizV2Service(cfg, "quiz-test-secret", zap.NewNop())
 	t.Cleanup(func() { _ = svc.Close() })
@@ -86,7 +104,7 @@ func newQuizTestEngine(t *testing.T, passphrases []string) (*gin.Engine, *servic
 	registerBlogShelfRoutes(blog, container)
 	registerBlogQuizV2PageRoutes(blog, container)
 	registerBlogQuizV2APIRoutes(r, container)
-	return r, svc
+	return r, svc, userPath
 }
 
 // quizDo performs one request and returns the recorder.
@@ -655,5 +673,264 @@ func TestQuizV2MobileLayoutCannotOverflow(t *testing.T) {
 	}
 	if !strings.Contains(blogQuizV2Script, "qz-scroll-x qz-wrap-x") {
 		t.Error("the school-exam year row must carry qz-wrap-x")
+	}
+}
+
+// ── Plan queue kinds over HTTP ──────────────────────────────────────────────────────────────
+
+// quizTestBankSchema is the part of the real bank schema the queue endpoint reads. The service
+// suite pins the whole schema; this one only has to be real enough to build a plan queue and to
+// keep a shared-stem group adjacent.
+//
+// quizTestBankSchema 是队列端点读取的那部分真实题库表结构。完整表结构由 service 包的测试钉住；
+// 这里只需要真实到足以构建一个计划队列、并让一个共用题干题组保持相邻。
+var quizTestBankSchema = []string{
+	`CREATE TABLE quiz_questions (
+		qid              TEXT PRIMARY KEY,
+		raw_id           TEXT,
+		bank_key         TEXT,
+		subject_id       TEXT,
+		subject_name     TEXT,
+		chapter_id       TEXT,
+		chapter_name     TEXT,
+		sort_order       INTEGER,
+		q_mode           INTEGER,
+		type_str         TEXT,
+		group_key        TEXT,
+		group_seq        INTEGER,
+		stem             TEXT,
+		options_json     TEXT,
+		answer           TEXT,
+		explanation      TEXT,
+		restore_text     TEXT,
+		outline_text     TEXT,
+		difficulty       INTEGER,
+		exam_year        TEXT,
+		school_name      TEXT,
+		dup_fingerprint  TEXT,
+		dup_school_count INTEGER,
+		dup_schools_json TEXT)`,
+	`CREATE TABLE quiz_groups (
+		group_key           TEXT PRIMARY KEY,
+		bank_key            TEXT,
+		chapter_id          TEXT,
+		group_type          TEXT,
+		shared_stem         TEXT,
+		shared_options_json TEXT,
+		sort_order          INTEGER)`,
+}
+
+// quizTestQuestion is one row of the seeded bank.
+//
+// quizTestQuestion 是种子题库的一行。
+type quizTestQuestion struct {
+	qid, chapterID, groupKey, stem, answer string
+	sortOrder, groupSeq                    int
+}
+
+// quizTestDSN builds the same file: URI the service uses, so a test connection and the service
+// connection open the very same file the very same way.
+//
+// quizTestDSN 构造与服务相同的 file: URI，使测试连接与服务连接以同样的方式打开同一个文件。
+func quizTestDSN(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	return "file:///" + strings.TrimPrefix(filepath.ToSlash(abs), "/") + "?_pragma=busy_timeout(5000)"
+}
+
+// quizTestSeedBank writes four questions, two of them a shared-stem group, into a fresh file.
+//
+// quizTestSeedBank 把四道题写进一个新文件，其中两道构成一个共用题干题组。
+func quizTestSeedBank(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open(gosqlite.DriverName, quizTestDSN(path))
+	if err != nil {
+		t.Fatalf("open test bank: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	for _, stmt := range quizTestBankSchema {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("install test bank schema: %v", err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO quiz_groups
+		(group_key, bank_key, chapter_id, group_type, shared_stem, shared_options_json, sort_order)
+		VALUES ('g1', 'oral', 'C1', 'A3A4', '共用题干', '[]', 1)`); err != nil {
+		t.Fatalf("insert test group: %v", err)
+	}
+	rows := []quizTestQuestion{
+		{qid: "bq1", chapterID: "C1", groupKey: "g1", groupSeq: 1, sortOrder: 1, stem: "第一题", answer: "A"},
+		{qid: "bq2", chapterID: "C1", groupKey: "g1", groupSeq: 2, sortOrder: 2, stem: "第二题", answer: "B"},
+		{qid: "bq3", chapterID: "C2", sortOrder: 3, stem: "第三题", answer: "C"},
+		{qid: "bq4", chapterID: "C2", sortOrder: 4, stem: "第四题", answer: "D"},
+	}
+	for _, r := range rows {
+		if _, err := db.Exec(`INSERT INTO quiz_questions
+			(qid, raw_id, bank_key, subject_id, subject_name, chapter_id, chapter_name, sort_order,
+			 q_mode, type_str, group_key, group_seq, stem, options_json, answer, explanation,
+			 restore_text, outline_text, difficulty, exam_year, school_name, dup_fingerprint,
+			 dup_school_count, dup_schools_json)
+			VALUES (?, ?, 'oral', 'S1', '口腔修复学', ?, '第一章', ?, 1, '单选题', ?, ?, ?, '[]', ?,
+			        '', '', '', 2, '', '', ?, 0, '[]')`,
+			r.qid, r.qid, r.chapterID, r.sortOrder, r.groupKey, r.groupSeq, r.stem, r.answer,
+			"fp-"+r.qid); err != nil {
+			t.Fatalf("insert test question %s: %v", r.qid, err)
+		}
+	}
+}
+
+// TestQuizV2PlanQueueKindOverHTTP pins the query parameter a flashcard-style home screen uses:
+// ?kind=new and ?kind=review must each answer normally and hand out only their own pile, and the
+// plan body must carry the two remaining badges those buttons print.
+//
+// TestQuizV2PlanQueueKindOverHTTP 钉住背单词式主页使用的查询参数：?kind=new 与 ?kind=review
+// 都必须正常作答且只发出自己那一堆，计划体里必须带着那两个按钮印的剩余角标。
+func TestQuizV2PlanQueueKindOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+	r, _, userPath := newQuizTestServer(t, []string{quizTestPassphrase}, bankPath)
+
+	rec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth",
+		`{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("auth = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	cookie := quizSessionCookie(t, rec)
+
+	// The whole-bank daily plan the home screen's "start without a plan" button creates. No pseudo
+	// plan id is invented: an empty scope is the whole bank, and the row is real.
+	//
+	// 主页「没有计划也能开始」按钮创建的全库每日计划。不发明伪计划 id：空范围就是整个题库，
+	// 而这一行是真实数据。
+	rec = quizDo(r, http.MethodPost, "/api/blog/quiz/plans",
+		`{"name":"全库每日计划","scope":{"banks":[],"subjects":[],"chapters":[]},`+
+			`"dailyNew":2,"dailyReview":2,"setActive":true}`, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create plan = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var plan dto.QuizPlanDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &plan); err != nil {
+		t.Fatalf("decode plan: %v", err)
+	}
+	if plan.PlanID == "" || plan.TotalInScope != 4 {
+		t.Fatalf("plan = %+v, want a real id and 4 questions in scope", plan)
+	}
+	if plan.TodayRemNew != 2 || plan.TodayRemReview != 0 {
+		t.Fatalf("plan badges = new %d review %d, want 2/0", plan.TodayRemNew, plan.TodayRemReview)
+	}
+
+	queuePath := "/api/blog/quiz/plans/" + plan.PlanID + "/queue"
+	rec = quizDo(r, http.MethodGet, queuePath+"?kind=new", "", cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("queue kind=new = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var newQueue dto.QuizPlanQueueResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &newQueue); err != nil {
+		t.Fatalf("decode new queue: %v", err)
+	}
+	if newQueue.ReviewCount != 0 || newQueue.NewCount != 2 || len(newQueue.Questions) != 2 {
+		t.Fatalf("kind=new queue = %d questions, %d new, %d reviews, want 2/2/0",
+			len(newQueue.Questions), newQueue.NewCount, newQueue.ReviewCount)
+	}
+	for _, q := range newQueue.Questions {
+		if q.SRS != nil {
+			t.Fatalf("kind=new handed out %s, which already has a card", q.QID)
+		}
+	}
+
+	// Nothing is due yet, so the review pile is empty rather than an error.
+	//
+	// 此刻没有到期卡片，因此复习堆是空的，而不是一个错误。
+	rec = quizDo(r, http.MethodGet, queuePath+"?kind=review", "", cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("queue kind=review = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var reviewQueue dto.QuizPlanQueueResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &reviewQueue); err != nil {
+		t.Fatalf("decode review queue: %v", err)
+	}
+	if reviewQueue.NewCount != 0 || reviewQueue.ReviewCount != 0 || len(reviewQueue.Questions) != 0 {
+		t.Fatalf("kind=review queue = %d questions, want none before any answer",
+			len(reviewQueue.Questions))
+	}
+
+	// Learn one question through the API, then move its card into the past: no endpoint can
+	// schedule a card as already due, and the passage of time is the only other way.
+	//
+	// 通过接口学一道题，再把卡片拨到过去：没有任何端点能把卡片排成已到期，时间流逝是唯一的
+	// 另一种办法。
+	rec = quizDo(r, http.MethodPost, "/api/blog/quiz/answer",
+		`{"qid":"bq1","choice":"A","planId":"`+plan.PlanID+`"}`, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("answer = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	userDB, err := sql.Open(gosqlite.DriverName, quizTestDSN(userPath))
+	if err != nil {
+		t.Fatalf("open user db: %v", err)
+	}
+	t.Cleanup(func() { _ = userDB.Close() })
+	if _, err := userDB.Exec(`UPDATE quiz_srs_cards SET due_at = ?`, time.Now().Unix()-60); err != nil {
+		t.Fatalf("force due: %v", err)
+	}
+
+	rec = quizDo(r, http.MethodGet, queuePath+"?kind=review", "", cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("queue kind=review after answer = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	reviewQueue = dto.QuizPlanQueueResp{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &reviewQueue); err != nil {
+		t.Fatalf("decode review queue again: %v", err)
+	}
+	if reviewQueue.NewCount != 0 || reviewQueue.ReviewCount != 1 || len(reviewQueue.Questions) != 1 {
+		t.Fatalf("kind=review queue = %d questions, %d new, %d reviews, want 1/0/1",
+			len(reviewQueue.Questions), reviewQueue.NewCount, reviewQueue.ReviewCount)
+	}
+	due := reviewQueue.Questions[0]
+	if due.QID != "bq1" {
+		t.Fatalf("kind=review handed out %q, want bq1", due.QID)
+	}
+	if due.SRS == nil || due.SRS.DueAt > time.Now().Unix() {
+		t.Fatalf("kind=review handed out a card that is not due: %+v", due.SRS)
+	}
+	if reviewQueue.Plan.TodayRemReview != 1 || reviewQueue.Plan.TodayRemNew != 1 {
+		t.Fatalf("badges after one answer = new %d review %d, want 1/1",
+			reviewQueue.Plan.TodayRemNew, reviewQueue.Plan.TodayRemReview)
+	}
+
+	rec = quizDo(r, http.MethodGet, queuePath+"?kind=new", "", cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("queue kind=new after answer = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	newQueue = dto.QuizPlanQueueResp{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &newQueue); err != nil {
+		t.Fatalf("decode new queue again: %v", err)
+	}
+	if newQueue.ReviewCount != 0 || newQueue.NewCount != 1 || len(newQueue.Questions) != 1 {
+		t.Fatalf("kind=new queue = %d questions, %d new, %d reviews, want 1/1/0",
+			len(newQueue.Questions), newQueue.NewCount, newQueue.ReviewCount)
+	}
+	if newQueue.Questions[0].QID == "bq1" {
+		t.Fatal("kind=new handed out bq1, which the reader has already learned")
+	}
+
+	// No kind at all keeps the historical mixed queue, so an old client is unaffected.
+	//
+	// 完全不传 kind 时保持历史的混合队列，旧客户端因此不受影响。
+	rec = quizDo(r, http.MethodGet, queuePath, "", cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("queue without kind = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var mixed dto.QuizPlanQueueResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &mixed); err != nil {
+		t.Fatalf("decode mixed queue: %v", err)
+	}
+	if mixed.NewCount != 1 || mixed.ReviewCount != 1 || len(mixed.Questions) != 2 {
+		t.Fatalf("mixed queue = %d questions, %d new, %d reviews, want 2/1/1",
+			len(mixed.Questions), mixed.NewCount, mixed.ReviewCount)
 	}
 }

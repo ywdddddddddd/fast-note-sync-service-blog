@@ -2,8 +2,8 @@ package routers
 
 // 刷题工作台 v2 的两份样式：口令解锁页与工作台本体。
 //
-// 为什么单独一个文件：/blog/quiz 与 /blog/quiz/wrong-book 共用同一套组件（工作台、答题卡、
-// 解析区、AI 抽屉），而这两页的模板由另一条工作线负责。样式单独成文件，页面模板只负责
+// 为什么单独一个文件：/blog/quiz 与 /blog/quiz/wrong-book 共用同一套组件（焦点页、二级页、
+// 答题卡、解析区、AI 抽屉），而这两页的模板由另一条工作线负责。样式单独成文件，页面模板只负责
 // 把常量内联进 <style>，两边不必互相等。
 //
 // 三条硬约束，每一条都对应一次真实故障：
@@ -14,16 +14,11 @@ package routers
 //   · 每一条 html.dark 规则都必须有一条 html:not(.light) 的孪生规则。默认状态一个类都不加，
 //     只写 html.dark 的覆盖对从没点过主题键的读者永远不生效——而那是绝大多数人。
 //
-// 圆角与动效也统一：主卡片 1rem、按钮与药丸 999px、输入框 .625rem、解析块 .75rem、徽章 .35rem；
-// 主曲线 cubic-bezier(.22,1,.36,1)，颜色过渡 .16s ease，任何 :active 都不缩放
+// 排版：只有四级字号，全部乘 --qz-scale。图标：零 emoji，只有 16px 线性内联 SVG。
+// 动效：主曲线 cubic-bezier(.22,1,.36,1)，强调回弹 cubic-bezier(.34,1.4,.44,1)，
+// 入场位移只用 translate 属性（不用 transform），任何 :active 都不缩放
 // （按下缩小会让指针落到盒子之外，浏览器判定这不是一次点击）。
 
-// blogStudyGateCSS 是口令解锁页的样式，/blog/quiz 与 /blog/shelf 共用。
-//
-// 极简暖纸色：一张卡、一个输入框、一个按钮。这一页唯一的任务是让读者把口令输对，
-// 任何多余的东西都在拖慢它——所以没有导航、没有页脚装饰、没有插图。
-//
-// blogStudyGateCSS 是口令解锁页的样式，/blog/quiz 与 /blog/shelf 共用。
 // blogStudyGateCSS 是口令解锁页的样式，/blog/quiz 与 /blog/shelf 共用。
 //
 // 极简暖纸色：一张卡、一个输入框、一个按钮。这一页唯一的任务是让读者把口令输对，
@@ -33,7 +28,7 @@ package routers
 //
 //	<div class="fns-gate">
 //	  <form class="gate-card" method="post">
-//	    <div class="gate-lock">🔒</div>
+//	    <div class="gate-lock">…</div>
 //	    <h1 class="gate-title">…</h1>
 //	    <p class="gate-sub">…</p>
 //	    <div class="gate-form">
@@ -44,9 +39,6 @@ package routers
 //	    <p class="gate-foot">…</p>
 //	  </form>
 //	</div>
-//
-// 极简暖纸色：一张卡、一个输入框、一个按钮。这一页唯一的任务是让读者把口令输对，
-// 任何多余的东西都在拖慢它——所以没有导航、没有页脚装饰、没有插图。
 const blogStudyGateCSS = `
 .fns-gate{
   min-height:100dvh;display:flex;align-items:center;justify-content:center;
@@ -114,38 +106,52 @@ html.dark .gate-err{color:#e06c5b}
 // 作用域：全部规则挂在 .fns-quiz 根容器下或 qz- 前缀的类上。根容器同时带 fns-quiz 类，
 // 站内朗读脚本正是按这个类名整棵子树跳过（见 blog_audio_gen.go 的 blogAudioSkipSubtree），
 // 因此工作台里的题干、选项、按钮都不会被读进音频。
-//
-// blogQuizV2CSS 是刷题工作台本体的样式。
 const blogQuizV2CSS = `
+/* ── 四级字号阶梯：全文件唯一的比例尺 ──────────────────────────────────
+   1 级 12px · 眉标 / 徽章 / 提示
+   2 级 15.5px · 正文 / 选项 / 解析 / 笔记 / 按钮
+   3 级 18px · 题干 / 共用病例 / 卡片主标题
+   4 级 26px · 页面标题 / 焦点主页主标题 / 核心数字
+
+   四个值都乘 --qz-scale，而 --qz-scale 声明在 :root 上：自定义属性里的 var() 在
+   声明它的那个元素上求值，所以只有把 --qz-scale 放在 :root，下面四个 calc 才会
+   跟着 <html> 上的内联值一起变。上一版把缩放变量放在根容器上、又写了 93 条绝对
+   rem，字号开关唯一的效果是「按钮高亮搬了个家」——这是那个缺陷的结构性修法。 */
+:root{
+  --qz-scale:1;
+  --qz-fs-1:calc(.75rem * var(--qz-scale));
+  --qz-fs-2:calc(.96875rem * var(--qz-scale));
+  --qz-fs-3:calc(1.125rem * var(--qz-scale));
+  --qz-fs-4:calc(1.625rem * var(--qz-scale));
+  --qz-ease:cubic-bezier(.22,1,.36,1);
+  --qz-spring:cubic-bezier(.34,1.4,.44,1);
+  --qz-mono:var(--font-mono,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);
+}
+
 /* ── 根容器与局部语义色 ────────────────────────────────────────────────
    --qz-ok / --qz-bad / --qz-warn 是本页自己的语义色，不进全站令牌：对错红绿只在答题语境里
    有意义，提到 :root 会让它们出现在毫不相干的页面上。
    暗色轨道提亮一档：#3f7d4e 在 #1a1a1a 上几乎看不见。 */
 .fns-quiz{
-  --qz-fs:1rem;
   --qz-ok:#3f7d4e;
   --qz-bad:#c2503f;
-  --qz-warn:#9a7a2c;
+  --qz-warn:#96762c;
   --qz-ok-soft:color-mix(in srgb,var(--qz-ok) 12%,transparent);
   --qz-bad-soft:color-mix(in srgb,var(--qz-bad) 11%,transparent);
   --qz-warn-soft:color-mix(in srgb,var(--qz-warn) 15%,transparent);
   --qz-rule:color-mix(in srgb,var(--foreground) 10%,transparent);
-  --qz-ease:cubic-bezier(.22,1,.36,1);
   /* width:100% 不是装饰。父级 .shell 是 flex column，而本元素有 margin:0 auto：
      交叉轴上的 auto 外边距会取消 stretch，元素退化成 fit-content 宽度——
      手机上 max-content 是 638px，于是整个工作台比 390px 的视口宽出 263px。
      width:100% + box-sizing:border-box 把它钉回容器宽度，max-width 仍然管桌面。 */
   width:100%;min-width:0;max-width:1080px;margin:0 auto;padding:0 1rem 5.5rem;
-  color:var(--foreground);font-size:var(--qz-fs);line-height:1.75;
+  color:var(--foreground);font-size:var(--qz-fs-2);line-height:1.65;
   /* clip 而不是 hidden：hidden 会创建滚动容器，页面里所有 position:sticky
-     （顶栏、答题卡、共用病例）都会改成相对这个盒子吸顶，等于全部失效。
+     （沉浸顶栏、共用病例）都会改成相对这个盒子吸顶，等于全部失效。
      这一条与 html 上的 overflow-x:clip 是同一个理由。 */
   overflow-x:clip;
 }
 .fns-quiz *,.fns-quiz *::before,.fns-quiz *::after{box-sizing:border-box}
-.fns-quiz.qz-font-sm{--qz-fs:.9375rem}
-.fns-quiz.qz-font-md{--qz-fs:1rem}
-.fns-quiz.qz-font-lg{--qz-fs:1.125rem}
 html.dark .fns-quiz{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
 @media (prefers-color-scheme:dark){
   html:not(.light) .fns-quiz{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
@@ -156,99 +162,36 @@ html.dark .fns-quiz{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
 .qz-float{
   --qz-ok:#3f7d4e;
   --qz-bad:#c2503f;
-  --qz-warn:#9a7a2c;
+  --qz-warn:#96762c;
   --qz-ok-soft:color-mix(in srgb,var(--qz-ok) 12%,transparent);
   --qz-bad-soft:color-mix(in srgb,var(--qz-bad) 11%,transparent);
   --qz-warn-soft:color-mix(in srgb,var(--qz-warn) 15%,transparent);
   --qz-rule:color-mix(in srgb,var(--foreground) 10%,transparent);
+  color:var(--foreground);font-size:var(--qz-fs-2);line-height:1.65;
 }
 html.dark .qz-float{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
 @media (prefers-color-scheme:dark){
   html:not(.light) .qz-float{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
 }
 
-/* ── 顶部工作区导航 ────────────────────────────────────────────────────
-   吸顶位置是站点顶栏之下，不是 0：博客自己的 .topbar 也是 sticky top:0，
-   两条都写 0 的话工作区导航会滑到站点顶栏底下。 */
-.qz-top{
-  position:sticky;top:var(--topbar-h,74px);z-index:25;
-  display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;
-  min-width:0;
-  margin:0 -1rem .9rem;padding:.5rem 1rem;
-  background:color-mix(in srgb,var(--background) 92%,transparent);
-  backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
-  border-bottom:1px solid var(--border);
-}
-.qz-tabs{
-  display:flex;align-items:center;gap:.3rem;flex:1 1 18rem;min-width:0;
-  overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;
-  -webkit-overflow-scrolling:touch;scrollbar-width:none;-ms-overflow-style:none;
-  scroll-snap-type:x proximity;padding:.1rem 0;
-}
-.qz-tabs::-webkit-scrollbar{display:none}
-.qz-tab{
-  flex:0 0 auto;white-space:nowrap;scroll-snap-align:start;
-  appearance:none;border:1px solid transparent;background:transparent;color:inherit;
-  font:inherit;font-size:.84375rem;line-height:1.2;
-  min-height:36px;padding:0 .75rem;border-radius:999px;cursor:pointer;
-  display:inline-flex;align-items:center;gap:.3rem;
-  transition:background .16s ease,border-color .16s ease,color .16s ease;
-}
-.qz-tab:hover{background:color-mix(in srgb,var(--foreground) 6%,transparent)}
-.qz-tab.is-on{
-  background:color-mix(in srgb,var(--primary) 9%,transparent);
-  border-color:color-mix(in srgb,var(--primary) 30%,var(--border));font-weight:500;
-}
-.qz-tab-n{
-  font-size:.6875rem;font-variant-numeric:tabular-nums;line-height:1.5;
-  padding:0 .3rem;border-radius:.35rem;
-  background:color-mix(in srgb,var(--foreground) 9%,transparent);
-  color:var(--muted-foreground);
-}
-.qz-tab.is-on .qz-tab-n{background:color-mix(in srgb,var(--primary) 14%,transparent);color:inherit}
-.qz-tools{display:flex;align-items:center;gap:.3rem;flex:0 0 auto;flex-wrap:wrap;min-width:0;max-width:100%}
-.qz-tool{
-  appearance:none;border:1px solid var(--border);background:transparent;color:inherit;
-  font:inherit;font-size:.78125rem;line-height:1.2;
-  min-height:32px;min-width:32px;padding:0 .5rem;border-radius:999px;cursor:pointer;
-  display:inline-flex;align-items:center;justify-content:center;gap:.25rem;
-  transition:background .16s ease,border-color .16s ease,color .16s ease;
-}
-.qz-tool:hover{background:color-mix(in srgb,var(--foreground) 6%,transparent)}
-.qz-tool.is-on{
-  border-color:color-mix(in srgb,var(--graph-accent) 55%,transparent);
-  background:color-mix(in srgb,var(--graph-accent) 10%,transparent);
-  color:var(--graph-accent);
-}
-.qz-tool[disabled]{opacity:.45;cursor:default}
-
-/* #qz-view 是六个视图的宿主，没有类名，所以必须单独钉一次。
-   grid/flex 子项的自动最小尺寸（min-width:auto）等于 min-content，
-   内部一条 nowrap 的长标题就能把整页撑宽——手机上表现为右侧被裁掉。 */
-#qz-view{min-width:0;max-width:100%}
-
-/* ── 迁移横幅 ───────────────────────────────────────────────────────── */
-.qz-mig{
-  display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;
-  margin:0 0 .9rem;padding:.7rem .9rem;border-radius:.75rem;
-  border:1px solid color-mix(in srgb,var(--graph-accent) 30%,var(--border));
-  background:color-mix(in srgb,var(--graph-accent) 8%,transparent);
-  font-size:.8125rem;line-height:1.6;
-}
-/* hidden 必须显式压回 display:none。作者样式里的 display:flex 会盖掉浏览器默认的
-   [hidden]{display:none}，于是一个没有旧错题可迁移的读者，在每个页签顶部都会看到
-   一条 24px 高的空浅绿胶囊。:empty 兜住脚本清空内容但忘了设 hidden 的那条路径。 */
-.qz-mig[hidden],.qz-mig:empty{display:none!important}
-.qz-mig-t{flex:1 1 14rem;min-width:0}
-.qz-mig-x{
-  appearance:none;border:0;background:none;color:inherit;font:inherit;font-size:.8125rem;
-  padding:0 .35rem;min-height:32px;cursor:pointer;opacity:.7;border-radius:999px;
-}
-.qz-mig-x:hover{opacity:1}
+/* ── 沉浸刷题态 ────────────────────────────────────────────────────────
+   进任何队列就给 body 加 .qz-immersive，退出就移除。全站顶栏、页脚、移动抽屉、
+   胶囊一起退场：上一版把 6 个页签 + 5 个圆钮钉在题干上方，手机上两条横栏吃掉
+   24% 的视口，而真正要读的只有一道题。 */
+body.qz-immersive .topbar,
+body.qz-immersive .footer,
+body.qz-immersive .mnav,
+body.qz-immersive .dock{display:none!important}
+body.qz-immersive{background:var(--background)}
 
 /* ── 通用排版与容器 ─────────────────────────────────────────────────── */
-.qz-h{margin:0 0 .3rem;font-size:1.125rem;font-weight:600;letter-spacing:.01em}
-.qz-sub{margin:0 0 1rem;font-size:.8125rem;line-height:1.7;color:var(--muted-foreground)}
+.qz-h{margin:0 0 .3rem;font-size:var(--qz-fs-4);font-weight:700;letter-spacing:-.022em;line-height:1.25}
+.qz-h2{margin:0 0 .3rem;font-size:var(--qz-fs-3);font-weight:600;letter-spacing:-.01em;line-height:1.4}
+.qz-sub{margin:0 0 1rem;font-size:var(--qz-fs-2);line-height:1.65;color:var(--muted-foreground)}
+.qz-eyebrow{
+  display:block;margin:0 0 .35rem;font-size:var(--qz-fs-1);font-weight:600;
+  letter-spacing:.08em;line-height:1.5;color:var(--muted-foreground);
+}
 .qz-card{
   background:var(--card);border:1px solid var(--border);border-radius:1rem;
   box-shadow:var(--shadow-sm);padding:1.15rem 1.25rem;margin:0 0 1rem;
@@ -258,14 +201,191 @@ html.dark .qz-float{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
 .qz-row-tight{gap:.35rem}
 .qz-sp{margin-left:auto}
 .qz-mono{font-variant-numeric:tabular-nums}
+.qz-num{font-variant-numeric:tabular-nums}
 .qz-dim{color:var(--muted-foreground)}
 .qz-sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+
+/* ── 图标键：44×44 热区，16–18px 线性 SVG ─────────────────────────────
+   与主站顶栏同一规格：fill:none + stroke:currentColor + 圆头圆角。颜色一律继承，
+   浅色/深色/跟随系统三轨都不需要额外规则。 */
+.qz-icon{
+  appearance:none;border:1px solid transparent;background:transparent;color:inherit;
+  width:44px;height:44px;padding:0;border-radius:999px;cursor:pointer;
+  display:inline-flex;align-items:center;justify-content:center;
+  transition:background .16s ease,border-color .16s ease,color .16s ease;
+}
+.qz-icon:hover{background:color-mix(in srgb,var(--foreground) 6%,transparent)}
+.qz-icon svg{width:18px;height:18px;display:block}
+.qz-icon.is-on{color:var(--graph-accent);border-color:color-mix(in srgb,var(--graph-accent) 38%,transparent)}
+.qz-icon[disabled]{opacity:.4;cursor:default}
+
+/* ── 焦点主页：不背单词式的今日学习 ─────────────────────────────────── */
+.qz-home{display:flex;flex-direction:column;min-height:calc(100dvh - var(--topbar-h,74px) - 9rem)}
+.qz-home-top{display:flex;align-items:center;gap:.4rem;min-width:0;margin:0 0 .4rem}
+.qz-planpick{
+  appearance:none;border:1px solid transparent;background:transparent;color:inherit;
+  font:inherit;font-size:var(--qz-fs-2);font-weight:500;line-height:1.4;
+  min-height:44px;padding:0 .5rem 0 .25rem;border-radius:999px;cursor:pointer;
+  display:inline-flex;align-items:center;gap:.35rem;max-width:100%;min-width:0;
+  transition:background .16s ease,border-color .16s ease;
+}
+.qz-planpick:hover{background:color-mix(in srgb,var(--foreground) 6%,transparent)}
+.qz-planpick span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qz-planpick svg{width:14px;height:14px;flex:0 0 auto;opacity:.55}
+.qz-home-tools{display:flex;align-items:center;gap:.15rem;margin-left:auto}
+
+.qz-focus{margin:1.6rem 0 0}
+.qz-focus-title{
+  margin:.1rem 0 .35rem;font-size:var(--qz-fs-4);font-weight:700;
+  letter-spacing:-.022em;line-height:1.22;
+}
+.qz-focus-scope{display:flex;gap:.3rem;flex-wrap:wrap;margin:.4rem 0 1.1rem}
+.qz-prog{
+  position:relative;height:4px;border-radius:999px;overflow:hidden;margin:0 0 1rem;
+  background:color-mix(in srgb,var(--foreground) 10%,transparent);
+}
+.qz-prog i{
+  display:block;height:100%;width:0;border-radius:999px;background:var(--graph-accent);
+  transition:width .34s var(--qz-ease);
+}
+.qz-figures{
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.1rem;
+  border:1px solid var(--border);border-radius:.75rem;overflow:hidden;
+  background:color-mix(in srgb,var(--foreground) 3%,transparent);
+}
+.qz-figure{padding:.7rem .55rem;text-align:center;border-right:1px solid var(--border)}
+.qz-figure:last-child{border-right:0}
+.qz-figure-n{
+  display:block;font-size:var(--qz-fs-3);font-weight:700;line-height:1.3;
+  letter-spacing:-.01em;font-variant-numeric:tabular-nums;
+}
+.qz-figure-l{display:block;font-size:var(--qz-fs-1);color:var(--muted-foreground);line-height:1.5}
+.qz-figure-n.is-ok{color:var(--graph-accent)}
+.qz-figure-n.is-warn{color:var(--qz-warn)}
+
+/* 两大核心主按钮。左：开始新学（主色）；右：到期复习（苍绿）。
+   数字徽章是这两个按钮唯一的主角——读者扫一眼就知道今天还剩多少。 */
+.qz-cta{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.7rem;margin:1.3rem 0 0}
+.qz-cta-b{
+  appearance:none;font:inherit;color:inherit;cursor:pointer;text-align:left;
+  border:1px solid var(--border);border-radius:1rem;background:var(--card);
+  padding:1rem 1.05rem;min-height:104px;
+  display:flex;flex-direction:column;justify-content:space-between;gap:.5rem;
+  transition:translate .22s var(--qz-ease),border-color .16s ease,background .16s ease;
+}
+.qz-cta-b:hover{translate:0 -2px}
+.qz-cta-b[disabled]{cursor:default;opacity:.5;translate:none}
+.qz-cta-b.is-new{
+  background:var(--primary);color:var(--primary-foreground);
+  border-color:color-mix(in srgb,var(--primary) 60%,var(--border));
+}
+.qz-cta-b.is-review{
+  background:color-mix(in srgb,var(--graph-accent) 9%,var(--card));
+  border-color:color-mix(in srgb,var(--graph-accent) 36%,var(--border));
+  color:var(--graph-accent);
+}
+.qz-cta-n{
+  display:block;font-size:var(--qz-fs-4);font-weight:700;line-height:1.05;
+  letter-spacing:-.022em;font-variant-numeric:tabular-nums;
+}
+.qz-cta-l{display:block;font-size:var(--qz-fs-2);font-weight:500;line-height:1.4}
+.qz-cta-h{display:block;font-size:var(--qz-fs-1);letter-spacing:.08em;opacity:.66;line-height:1.4}
+.qz-done{
+  margin:1.3rem 0 0;padding:1.2rem 1.1rem;border-radius:1rem;text-align:center;
+  border:1px dashed color-mix(in srgb,var(--graph-accent) 34%,var(--border));
+  background:color-mix(in srgb,var(--graph-accent) 6%,transparent);
+}
+.qz-done b{display:block;font-size:var(--qz-fs-3);font-weight:600;letter-spacing:-.01em;margin:0 0 .2rem}
+.qz-done span{display:block;font-size:var(--qz-fs-2);color:var(--muted-foreground);line-height:1.6}
+.qz-done .qz-btn{margin-top:.8rem}
+
+/* 冷启动：没有任何计划时的温和引导卡 */
+.qz-guide{
+  margin:1.4rem 0 0;padding:1.6rem 1.2rem;border-radius:1rem;text-align:center;
+  border:1px solid var(--border);background:var(--card);box-shadow:var(--shadow-sm);
+}
+.qz-guide b{display:block;font-size:var(--qz-fs-3);font-weight:600;letter-spacing:-.01em;margin:0 0 .35rem}
+.qz-guide p{margin:0 0 1.1rem;font-size:var(--qz-fs-2);line-height:1.65;color:var(--muted-foreground)}
+.qz-guide .qz-btn{min-height:48px}
+.qz-guide-row{display:flex;align-items:center;justify-content:center;gap:.5rem;flex-wrap:wrap}
+
+/* 次级功能条：一行纯文字 + 悬浮下划线。没有边框、没有大胶囊。 */
+.qz-tabs{
+  display:flex;align-items:center;gap:.1rem;flex:1 1 auto;min-width:0;
+  overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;
+  -webkit-overflow-scrolling:touch;scrollbar-width:none;-ms-overflow-style:none;
+  scroll-snap-type:x proximity;padding:.1rem 0;margin:1.7rem 0 0;
+}
+.qz-tabs::-webkit-scrollbar{display:none}
+.qz-tab{
+  flex:0 0 auto;white-space:nowrap;scroll-snap-align:start;position:relative;
+  appearance:none;border:0;background:transparent;color:inherit;
+  font:inherit;font-size:var(--qz-fs-2);line-height:1.4;
+  min-height:44px;padding:0 .7rem;border-radius:0;cursor:pointer;
+  display:inline-flex;align-items:center;gap:.32rem;
+  transition:color .16s ease;
+}
+.qz-tab::after{
+  content:"";position:absolute;left:.7rem;right:.7rem;bottom:.5rem;height:1px;
+  background:currentColor;opacity:0;translate:0 3px;
+  transition:opacity .18s ease,translate .22s var(--qz-ease);
+}
+.qz-tab:hover::after{opacity:.4;translate:0 0}
+.qz-tab.is-on{font-weight:500}
+.qz-tab.is-on::after{opacity:.85;translate:0 0}
+.qz-tab-n{font-size:var(--qz-fs-1);font-variant-numeric:tabular-nums;opacity:.6}
+.qz-tools{display:flex;align-items:center;gap:.3rem;flex:0 0 auto;flex-wrap:wrap;min-width:0;max-width:100%}
+/* 焦点主页是纵向 flex，而 .qz-tabs 的 flex:1 1 auto 是为横向顶栏写的：
+   在列方向上它会变成「纵向撑满」，把一行次级入口浮到页面中间去。
+   这里把它钉回内容高度，并用 margin-top:auto 推到焦点区下方——
+   它本来就是这一屏的最后一行。 */
+.qz-home .qz-tabs{flex:0 0 auto;margin-top:auto;padding-top:1.5rem}
+
+/* #qz-view 是视图宿主，没有类名，所以必须单独钉一次。
+   grid/flex 子项的自动最小尺寸（min-width:auto）等于 min-content，
+   内部一条 nowrap 的长标题就能把整页撑宽——手机上表现为右侧被裁掉。 */
+#qz-view{min-width:0;max-width:100%}
+
+/* ── 二级页顶栏：返回 + 标题 + 工具 ─────────────────────────────────── */
+.qz-sub-top{display:flex;align-items:center;gap:.35rem;min-width:0;margin:0 0 .5rem}
+.qz-back{
+  appearance:none;border:1px solid transparent;background:transparent;color:inherit;
+  font:inherit;font-size:var(--qz-fs-2);line-height:1.4;
+  min-height:44px;padding:0 .6rem 0 .35rem;border-radius:999px;cursor:pointer;
+  display:inline-flex;align-items:center;gap:.3rem;white-space:nowrap;
+  transition:background .16s ease;
+}
+.qz-back:hover{background:color-mix(in srgb,var(--foreground) 6%,transparent)}
+.qz-back svg{width:16px;height:16px;flex:0 0 auto}
+.qz-sub-title{
+  font-size:var(--qz-fs-3);font-weight:600;letter-spacing:-.01em;line-height:1.4;
+  min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+
+/* ── 迁移横幅 ───────────────────────────────────────────────────────── */
+.qz-mig{
+  display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;
+  margin:0 0 .9rem;padding:.7rem .9rem;border-radius:.75rem;
+  border:1px solid color-mix(in srgb,var(--graph-accent) 30%,var(--border));
+  background:color-mix(in srgb,var(--graph-accent) 8%,transparent);
+  font-size:var(--qz-fs-2);line-height:1.6;
+}
+/* hidden 必须显式压回 display:none。作者样式里的 display:flex 会盖掉浏览器默认的
+   [hidden]{display:none}，于是一个没有旧错题可迁移的读者，在每个页签顶部都会看到
+   一条 24px 高的空浅绿胶囊。:empty 兜住脚本清空内容但忘了设 hidden 的那条路径。 */
+.qz-mig[hidden],.qz-mig:empty{display:none!important}
+.qz-mig-t{flex:1 1 14rem;min-width:0}
+.qz-mig-x{
+  appearance:none;border:0;background:none;color:inherit;font:inherit;font-size:var(--qz-fs-1);
+  padding:0 .35rem;min-height:32px;cursor:pointer;opacity:.7;border-radius:999px;
+}
+.qz-mig-x:hover{opacity:1}
 
 /* ── 按钮 / 药丸 / 输入 ─────────────────────────────────────────────── */
 .qz-btn{
   appearance:none;border:1px solid var(--border);background:transparent;color:inherit;
-  font:inherit;font-size:.875rem;line-height:1.3;
-  min-height:36px;padding:0 1rem;border-radius:999px;cursor:pointer;
+  font:inherit;font-size:var(--qz-fs-2);line-height:1.35;font-weight:500;
+  min-height:44px;padding:0 1rem;border-radius:999px;cursor:pointer;
   display:inline-flex;align-items:center;justify-content:center;gap:.35rem;
   transition:background .16s ease,border-color .16s ease,color .16s ease,translate .16s ease;
 }
@@ -273,7 +393,7 @@ html.dark .qz-float{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
 .qz-btn[disabled]{opacity:.45;cursor:default;translate:none}
 .qz-btn.is-primary{
   border-color:color-mix(in srgb,var(--primary) 45%,var(--border));
-  background:var(--primary);color:var(--primary-foreground);font-weight:500;
+  background:var(--primary);color:var(--primary-foreground);
 }
 .qz-btn.is-primary:hover{opacity:.92}
 .qz-btn.is-soft{
@@ -289,11 +409,11 @@ html.dark .qz-float{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
   background:var(--qz-bad-soft);color:var(--qz-bad);
 }
 .qz-btn.is-danger{border-color:color-mix(in srgb,var(--qz-bad) 45%,var(--border));color:var(--qz-bad)}
-.qz-btn.is-sm{font-size:.8125rem;min-height:32px;padding:0 .75rem}
+.qz-btn.is-sm{font-size:var(--qz-fs-1);min-height:36px;padding:0 .75rem}
 .qz-pill{
   appearance:none;border:1px solid var(--border);background:transparent;color:inherit;
-  font:inherit;font-size:.78125rem;line-height:1.2;
-  min-height:30px;padding:0 .65rem;border-radius:999px;cursor:pointer;white-space:nowrap;
+  font:inherit;font-size:var(--qz-fs-1);line-height:1.3;
+  min-height:34px;padding:0 .7rem;border-radius:999px;cursor:pointer;white-space:nowrap;
   display:inline-flex;align-items:center;gap:.25rem;
   transition:background .16s ease,border-color .16s ease,color .16s ease;
 }
@@ -314,9 +434,9 @@ html.dark .qz-float{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
    桌面端没有可见滚动条，被裁掉的 2017 看上去就是一个 bug。 */
 .qz-wrap-x{flex-wrap:wrap;overflow-x:visible;padding-right:0}
 .qz-input,.qz-select,.qz-textarea{
-  font:inherit;font-size:.875rem;line-height:1.6;color:inherit;
+  font:inherit;font-size:var(--qz-fs-2);line-height:1.6;color:inherit;
   border:1px solid var(--border);border-radius:.625rem;background:var(--background);
-  padding:.5rem .7rem;min-height:36px;width:100%;
+  padding:.5rem .7rem;min-height:40px;width:100%;
   transition:border-color .16s ease,background .16s ease;
 }
 .qz-textarea{min-height:5.5rem;resize:vertical}
@@ -335,15 +455,15 @@ html.dark .qz-float{--qz-ok:#7fbd8e;--qz-bad:#e06c5b;--qz-warn:#d8b15c}
 html.dark .qz-select{color-scheme:dark}
 @media (prefers-color-scheme:dark){html:not(.light) .qz-select{color-scheme:dark}}
 .qz-field{display:flex;flex-direction:column;gap:.3rem;margin:0 0 .75rem}
-.qz-label{font-size:.78125rem;color:var(--muted-foreground)}
-.qz-check{display:inline-flex;align-items:center;gap:.4rem;font-size:.84375rem;cursor:pointer;
-  min-height:32px;padding:0 .1rem}
+.qz-label{font-size:var(--qz-fs-1);color:var(--muted-foreground);letter-spacing:.02em}
+.qz-check{display:inline-flex;align-items:center;gap:.4rem;font-size:var(--qz-fs-2);cursor:pointer;
+  min-height:36px;padding:0 .1rem}
 .qz-check input{width:1rem;height:1rem;accent-color:var(--graph-accent);cursor:pointer}
 
 /* ── 徽章 / 进度条 ──────────────────────────────────────────────────── */
 .qz-badge{
   display:inline-flex;align-items:center;gap:.2rem;
-  font-size:.71875rem;line-height:1.6;padding:0 .38rem;border-radius:.35rem;
+  font-size:var(--qz-fs-1);line-height:1.6;padding:0 .38rem;border-radius:.35rem;
   border:1px solid var(--border);background:color-mix(in srgb,var(--foreground) 5%,transparent);
   color:var(--muted-foreground);white-space:nowrap;
 }
@@ -351,53 +471,42 @@ html.dark .qz-select{color-scheme:dark}
 .qz-badge.is-bad{color:var(--qz-bad);border-color:color-mix(in srgb,var(--qz-bad) 40%,transparent);background:var(--qz-bad-soft)}
 .qz-badge.is-warn{color:var(--qz-warn);border-color:color-mix(in srgb,var(--qz-warn) 40%,transparent);background:var(--qz-warn-soft)}
 .qz-badge.is-hot{color:var(--qz-bad);border-color:color-mix(in srgb,var(--qz-bad) 35%,transparent);background:transparent}
-.qz-badge-btn{cursor:pointer;appearance:none;font:inherit;font-size:.71875rem}
+.qz-badge-btn{cursor:pointer;appearance:none;font:inherit;font-size:var(--qz-fs-1)}
 .qz-badge-btn:hover{background:color-mix(in srgb,var(--qz-bad) 10%,transparent)}
 .qz-bar{position:relative;height:4px;border-radius:999px;overflow:hidden;
   background:color-mix(in srgb,var(--foreground) 10%,transparent)}
 .qz-bar i{display:block;height:100%;width:0;border-radius:999px;background:var(--graph-accent);
   transition:width .32s var(--qz-ease)}
 .qz-bar.is-thin{height:3px}
-.qz-bar-row{display:flex;align-items:center;gap:.6rem;font-size:.75rem;color:var(--muted-foreground)}
+.qz-bar-row{display:flex;align-items:center;gap:.6rem;font-size:var(--qz-fs-1);color:var(--muted-foreground)}
 .qz-bar-row .qz-bar{flex:1;min-width:3rem}
 
 /* ── 空态 / 加载 ────────────────────────────────────────────────────── */
-.qz-empty{padding:2.2rem 1rem;text-align:center;font-size:.84375rem;line-height:1.8;color:var(--muted-foreground)}
-.qz-empty b{display:block;margin:0 0 .25rem;font-size:.9375rem;font-weight:600;color:var(--foreground)}
-.qz-loading{padding:1.6rem 1rem;text-align:center;font-size:.8125rem;color:var(--muted-foreground)}
+.qz-empty{padding:2.2rem 1rem;text-align:center;font-size:var(--qz-fs-2);line-height:1.8;color:var(--muted-foreground)}
+.qz-empty b{display:block;margin:0 0 .25rem;font-size:var(--qz-fs-3);font-weight:600;color:var(--foreground)}
+.qz-loading{padding:1.6rem 1rem;text-align:center;font-size:var(--qz-fs-2);color:var(--muted-foreground)}
 .qz-dot{display:inline-block;width:.4rem;height:.4rem;margin:0 .1rem;border-radius:999px;
   background:currentColor;opacity:.4;animation:qz-pulse 1.1s var(--qz-ease) infinite}
 .qz-dot:nth-child(2){animation-delay:.15s}
 .qz-dot:nth-child(3){animation-delay:.3s}
 @keyframes qz-pulse{0%,100%{opacity:.25;translate:0 0}50%{opacity:.85;translate:0 -2px}}
 
-/* ── 计划复习 ───────────────────────────────────────────────────────── */
-.qz-hero{
-  position:relative;overflow:hidden;
-  background:linear-gradient(160deg,color-mix(in srgb,var(--graph-accent) 9%,transparent),transparent 62%),var(--card);
-}
-.qz-hero-name{margin:0 0 .2rem;font-size:1.25rem;font-weight:600;letter-spacing:.01em}
-.qz-hero-scope{display:flex;gap:.3rem;flex-wrap:wrap;margin:.35rem 0 .9rem}
-.qz-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.1rem;
-  border:1px solid var(--border);border-radius:.75rem;overflow:hidden;margin:0 0 .9rem;
-  background:color-mix(in srgb,var(--foreground) 3%,transparent)}
-.qz-stat{padding:.6rem .55rem;text-align:center;border-right:1px solid var(--border)}
-.qz-stat:last-child{border-right:0}
-.qz-stat-n{display:block;font-size:1.125rem;font-weight:600;font-variant-numeric:tabular-nums;line-height:1.3}
-.qz-stat-l{display:block;font-size:.71875rem;color:var(--muted-foreground);line-height:1.5}
-.qz-stat-n.is-ok{color:var(--qz-ok)}
-.qz-stat-n.is-warn{color:var(--qz-warn)}
-.qz-plan-strip{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;margin:0 0 .9rem}
-.qz-plan-tab{
+/* ── 计划切换面板 ───────────────────────────────────────────────────── */
+.qz-plan-list{display:flex;flex-direction:column;gap:.35rem;margin:0 0 .8rem}
+.qz-plan-row{
+  display:flex;align-items:center;gap:.5rem;width:100%;
   appearance:none;border:1px solid var(--border);background:transparent;color:inherit;
-  font:inherit;font-size:.8125rem;line-height:1.3;min-height:34px;padding:0 .75rem;
-  border-radius:999px;cursor:pointer;
+  font:inherit;font-size:var(--qz-fs-2);text-align:left;
+  padding:.55rem .7rem;min-height:48px;border-radius:.75rem;cursor:pointer;
   transition:background .16s ease,border-color .16s ease;
 }
-.qz-plan-tab:hover{background:color-mix(in srgb,var(--foreground) 6%,transparent)}
-.qz-plan-tab.is-on{border-color:color-mix(in srgb,var(--primary) 38%,var(--border));
-  background:color-mix(in srgb,var(--primary) 9%,transparent);font-weight:500}
-.qz-plan-tab small{opacity:.6;font-size:.71875rem;margin-left:.25rem}
+.qz-plan-row:hover{background:color-mix(in srgb,var(--foreground) 5%,transparent)}
+.qz-plan-row.is-on{
+  border-color:color-mix(in srgb,var(--primary) 38%,var(--border));
+  background:color-mix(in srgb,var(--primary) 8%,transparent);
+}
+.qz-plan-row-t{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qz-plan-row-m{flex:0 0 auto;font-size:var(--qz-fs-1);color:var(--muted-foreground);font-variant-numeric:tabular-nums}
 
 /* 两级勾选器：题库 → 学科/院校 → 章节/年份。缩进用 padding，不用嵌套盒子，
    这样整行都是可点热区，手机上不必对准一个小方块。 */
@@ -405,16 +514,16 @@ html.dark .qz-select{color-scheme:dark}
   max-height:19rem;overflow-y:auto;background:var(--background)}
 .qz-tree-group{border-bottom:1px solid var(--border)}
 .qz-tree-group:last-child{border-bottom:0}
-.qz-tree-row{display:flex;align-items:center;gap:.45rem;padding:.35rem .6rem;min-height:36px;
-  font-size:.84375rem;line-height:1.5;cursor:pointer;
+.qz-tree-row{display:flex;align-items:center;gap:.45rem;padding:.35rem .6rem;min-height:40px;
+  font-size:var(--qz-fs-2);line-height:1.5;cursor:pointer;
   transition:background .16s ease}
 .qz-tree-row:hover{background:color-mix(in srgb,var(--foreground) 4%,transparent)}
-.qz-tree-row.is-l2{padding-left:1.6rem;font-size:.8125rem}
-.qz-tree-row.is-l3{padding-left:2.9rem;font-size:.78125rem;color:var(--muted-foreground)}
+.qz-tree-row.is-l2{padding-left:1.6rem}
+.qz-tree-row.is-l3{padding-left:2.9rem;color:var(--muted-foreground)}
 .qz-tree-row input{flex:0 0 auto}
 .qz-tree-t{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.qz-tree-n{flex:0 0 auto;font-size:.71875rem;font-variant-numeric:tabular-nums;color:var(--muted-foreground)}
-.qz-est{margin:.6rem 0 0;font-size:.78125rem;color:var(--muted-foreground);min-height:1.2rem}
+.qz-tree-n{flex:0 0 auto;font-size:var(--qz-fs-1);font-variant-numeric:tabular-nums;color:var(--muted-foreground)}
+.qz-est{margin:.6rem 0 0;font-size:var(--qz-fs-1);color:var(--muted-foreground);min-height:1.2rem}
 .qz-est b{color:var(--foreground);font-variant-numeric:tabular-nums}
 
 /* ── 章节刷题 ───────────────────────────────────────────────────────── */
@@ -428,103 +537,128 @@ html.dark .qz-select{color-scheme:dark}
 .qz-bank:hover{translate:0 -1px;border-color:color-mix(in srgb,var(--primary) 30%,var(--border))}
 .qz-bank.is-on{border-color:color-mix(in srgb,var(--primary) 45%,var(--border));
   background:color-mix(in srgb,var(--primary) 5%,var(--card))}
-.qz-bank-t{display:block;font-size:.875rem;font-weight:600;margin:0 0 .1rem}
-.qz-bank-n{display:block;font-size:.75rem;color:var(--muted-foreground);font-variant-numeric:tabular-nums;margin:0 0 .5rem}
+.qz-bank-t{display:block;font-size:var(--qz-fs-2);font-weight:600;margin:0 0 .1rem}
+.qz-bank-n{display:block;font-size:var(--qz-fs-1);color:var(--muted-foreground);font-variant-numeric:tabular-nums;margin:0 0 .5rem}
 .qz-acc{margin:0}
 .qz-acc-h{
   display:flex;align-items:center;gap:.5rem;width:100%;
   appearance:none;border:0;border-bottom:1px solid var(--border);background:transparent;color:inherit;
-  font:inherit;font-size:.875rem;font-weight:500;text-align:left;
+  font:inherit;font-size:var(--qz-fs-2);font-weight:500;text-align:left;
   padding:.6rem .2rem;min-height:44px;cursor:pointer;
 }
 .qz-acc-h:hover{background:color-mix(in srgb,var(--foreground) 4%,transparent)}
-.qz-acc-h .qz-caret{flex:0 0 auto;font-size:.7rem;opacity:.55;transition:rotate .2s var(--qz-ease)}
-.qz-acc-h[aria-expanded="true"] .qz-caret{rotate:90deg}
+.qz-caret{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;
+  width:16px;height:16px;opacity:.55;transition:rotate .22s var(--qz-ease),opacity .16s ease}
+.qz-caret svg{width:14px;height:14px;display:block}
+/* 目录树的展开箭头与手风琴、共用病例共用同一个旋转规则：
+   aria-expanded 是唯一的状态源，脚本不必再改一次 textContent。 */
+.qz-caret[aria-expanded="true"]{rotate:90deg;opacity:.9}
+.qz-acc-h[aria-expanded="true"] .qz-caret,
+.qz-case-h[aria-expanded="true"] .qz-caret{rotate:90deg;opacity:.9}
 .qz-acc-b{padding:.1rem 0 .5rem}
 .qz-node{
   display:flex;align-items:center;gap:.6rem;width:100%;
   appearance:none;border:0;border-bottom:1px dashed var(--qz-rule);background:transparent;color:inherit;
-  font:inherit;font-size:.84375rem;text-align:left;padding:.5rem .2rem .5rem .9rem;
+  font:inherit;font-size:var(--qz-fs-2);text-align:left;padding:.5rem .2rem .5rem .9rem;
   min-height:44px;cursor:pointer;
   transition:background .16s ease;
 }
 .qz-node:last-child{border-bottom:0}
 .qz-node:hover{background:color-mix(in srgb,var(--foreground) 4%,transparent)}
 .qz-node-t{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.qz-node-m{flex:0 0 auto;display:flex;align-items:center;gap:.4rem;font-size:.71875rem;
+.qz-node-m{flex:0 0 auto;display:flex;align-items:center;gap:.4rem;font-size:var(--qz-fs-1);
   color:var(--muted-foreground);font-variant-numeric:tabular-nums}
 .qz-node .qz-bar{flex:0 0 3.5rem;width:3.5rem}
 .qz-filterbar{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;margin:0 0 .8rem}
 
-/* ── 答题工作台：双栏 ───────────────────────────────────────────────── */
-.qz-wb{display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:1.15rem;align-items:start}
-.qz-wb.is-noside{grid-template-columns:minmax(0,1fr)}
-.qz-wb-main{min-width:0}
-.qz-wb-head{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin:0 0 .7rem}
-.qz-wb-title{font-size:.9375rem;font-weight:600;min-width:0;overflow:hidden;
-  text-overflow:ellipsis;white-space:nowrap;flex:1 1 10rem}
-.qz-wb-count{font-size:.78125rem;color:var(--muted-foreground);font-variant-numeric:tabular-nums}
-.qz-wb-side{
-  position:sticky;top:calc(var(--topbar-h,74px) + 4rem);align-self:start;
-  max-height:calc(100dvh - var(--topbar-h,74px) - 5rem);overflow-y:auto;
-  background:var(--card);border:1px solid var(--border);border-radius:1rem;
-  box-shadow:var(--shadow-sm);padding:.85rem .8rem;
+/* ── 沉浸顶栏：52px 一条 + 顶缘 2px 进度条 ────────────────────────────
+   进度条是持久节点：#qz-imm-prog 只建一次，切题时只改 <i> 的 width，
+   transition 因此真的会跑。上一版每次切题都新建 <i> 再立刻写 width，
+   新元素没有「上一帧」，那条 CSS 是死代码。 */
+#qz-imm{
+  position:fixed;inset:0;z-index:60;display:flex;flex-direction:column;
+  background:var(--background);color:var(--foreground);
+  font-size:var(--qz-fs-2);line-height:1.65;
 }
-.qz-wb.is-noside .qz-wb-side{display:none}
-.qz-sheet-h{display:flex;align-items:center;gap:.4rem;margin:0 0 .5rem;
-  font-size:.8125rem;font-weight:600}
-.qz-sheet-h .qz-tool{margin-left:auto}
-.qz-sheet{display:grid;grid-template-columns:repeat(auto-fill,minmax(2rem,1fr));gap:.25rem}
-.qz-sheet-b{
-  position:relative;
-  appearance:none;border:1px solid var(--border);background:transparent;color:inherit;
-  font:inherit;font-size:.71875rem;font-variant-numeric:tabular-nums;
-  min-height:2rem;border-radius:.35rem;cursor:pointer;
-  display:flex;align-items:center;justify-content:center;
+#qz-imm *,#qz-imm *::before,#qz-imm *::after{box-sizing:border-box}
+.qz-imm-top{
+  position:relative;flex:0 0 auto;height:52px;
+  display:flex;align-items:center;gap:.35rem;padding:0 .5rem;
+  border-bottom:1px solid var(--border);
+  background:color-mix(in srgb,var(--background) 92%,transparent);
+  backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+}
+#qz-imm-prog{position:absolute;left:0;right:0;top:0;height:2px;background:color-mix(in srgb,var(--foreground) 8%,transparent)}
+#qz-imm-prog i{display:block;height:100%;width:0;background:var(--graph-accent);
+  transition:width .34s var(--qz-ease)}
+.qz-imm-title{
+  flex:1 1 auto;min-width:0;font-size:var(--qz-fs-2);font-weight:500;line-height:1.4;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.qz-imm-count{
+  flex:0 0 auto;appearance:none;border:1px solid var(--border);background:transparent;color:inherit;
+  font:inherit;font-size:var(--qz-fs-1);font-variant-numeric:tabular-nums;line-height:1.2;
+  min-height:32px;padding:0 .55rem;border-radius:999px;cursor:pointer;
+  display:inline-flex;align-items:center;gap:.3rem;
   transition:background .16s ease,border-color .16s ease;
 }
-.qz-sheet-b:hover{border-color:color-mix(in srgb,var(--primary) 40%,var(--border))}
-.qz-sheet-b[data-s="ok"]{background:var(--qz-ok-soft);border-color:color-mix(in srgb,var(--qz-ok) 45%,transparent);color:var(--qz-ok)}
-.qz-sheet-b[data-s="bad"]{background:var(--qz-bad-soft);border-color:color-mix(in srgb,var(--qz-bad) 45%,transparent);color:var(--qz-bad)}
-.qz-sheet-b[data-s="warn"]{background:var(--qz-warn-soft);border-color:color-mix(in srgb,var(--qz-warn) 45%,transparent);color:var(--qz-warn)}
-.qz-sheet-b[data-cur="1"]{border-color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary);font-weight:600}
-.qz-sheet-b[data-mark="1"]::after{content:"";position:absolute;top:.18rem;right:.18rem;width:.26rem;height:.26rem;border-radius:999px;background:var(--qz-warn)}
-.qz-legend{display:flex;flex-wrap:wrap;gap:.45rem;margin:.6rem 0 0;font-size:.6875rem;
-  color:var(--muted-foreground)}
-.qz-legend span{display:inline-flex;align-items:center;gap:.22rem}
-.qz-legend i{width:.6rem;height:.6rem;border-radius:.2rem;border:1px solid var(--border);display:inline-block}
-.qz-legend i[data-s="ok"]{background:var(--qz-ok-soft);border-color:color-mix(in srgb,var(--qz-ok) 45%,transparent)}
-.qz-legend i[data-s="bad"]{background:var(--qz-bad-soft);border-color:color-mix(in srgb,var(--qz-bad) 45%,transparent)}
-.qz-legend i[data-s="warn"]{background:var(--qz-warn-soft);border-color:color-mix(in srgb,var(--qz-warn) 45%,transparent)}
-.qz-legend i[data-s="cur"]{background:transparent;border-color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary)}
+.qz-imm-count:hover{background:color-mix(in srgb,var(--foreground) 6%,transparent)}
+.qz-imm-count svg{width:14px;height:14px;opacity:.6}
+.qz-imm-clock{
+  flex:0 0 auto;font-family:var(--qz-mono);font-size:var(--qz-fs-1);font-weight:600;
+  font-variant-numeric:tabular-nums;letter-spacing:.02em;
+  padding:0 .5rem;border-radius:999px;min-height:30px;display:inline-flex;align-items:center;
+  border:1px solid var(--border);background:color-mix(in srgb,var(--foreground) 5%,transparent);
+}
+.qz-imm-clock.is-warn{
+  color:var(--qz-bad);border-color:color-mix(in srgb,var(--qz-bad) 45%,transparent);
+  background:var(--qz-bad-soft);
+}
+.qz-imm-scroll{
+  flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior-y:contain;
+  padding:1.1rem 1rem calc(7rem + env(safe-area-inset-bottom,0px));
+}
+.qz-imm-body{width:100%;max-width:760px;margin:0 auto;min-width:0}
+
+/* 切题方向性滑动淡入。只重建卡片内部节点，外壳、进度条与底栏框架不动。 */
+.qz-qwrap{animation:qzCardNext .22s var(--qz-ease) both}
+.qz-qwrap.is-prev{animation-name:qzCardPrev}
+@keyframes qzCardNext{from{opacity:0;translate:18px 0}to{opacity:1;translate:0 0}}
+@keyframes qzCardPrev{from{opacity:0;translate:-18px 0}to{opacity:1;translate:0 0}}
+
+/* 二级页与焦点页的视图入场 */
+.qz-view-in{animation:qzViewIn .22s var(--qz-ease) both}
+@keyframes qzViewIn{from{opacity:0;translate:0 8px}to{opacity:1;translate:0 0}}
 
 /* ── 题目本体 ───────────────────────────────────────────────────────── */
-.qz-qmeta{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;margin:0 0 .6rem}
-.qz-qstem{font-size:1.0625rem;line-height:1.8;margin:0 0 .9rem;overflow-wrap:anywhere;word-break:break-word}
+.qz-qmeta{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;margin:0 0 .7rem}
+.qz-qstem{
+  font-size:var(--qz-fs-3);line-height:1.6;font-weight:500;letter-spacing:-.01em;
+  margin:0 0 1rem;overflow-wrap:anywhere;word-break:break-word;
+}
 .qz-qstem strong{font-weight:600}
 .qz-qstem mark{background:transparent;padding:0;border-radius:.2rem;font-weight:500}
 .qz-qstem mark.qz-ok{color:var(--qz-ok);background:var(--qz-ok-soft)}
 .qz-qstem mark.qz-bad{color:var(--qz-bad);background:var(--qz-bad-soft)}
 .qz-case{
-  position:sticky;top:calc(var(--topbar-h,74px) + 3.6rem);z-index:8;
+  position:sticky;top:0;z-index:8;
   margin:0 0 .85rem;border:1px solid color-mix(in srgb,var(--graph-accent) 26%,var(--border));
   border-radius:.75rem;background:color-mix(in srgb,var(--graph-accent) 6%,var(--card));
   box-shadow:var(--shadow-sm);overflow:hidden;
 }
 .qz-case-h{display:flex;align-items:center;gap:.4rem;width:100%;
   appearance:none;border:0;background:transparent;color:inherit;font:inherit;
-  font-size:.78125rem;font-weight:600;text-align:left;padding:.5rem .75rem;min-height:36px;cursor:pointer}
-.qz-case-h .qz-caret{font-size:.7rem;opacity:.6;transition:rotate .2s var(--qz-ease)}
-.qz-case-h[aria-expanded="true"] .qz-caret{rotate:90deg}
-.qz-case-b{padding:0 .8rem .7rem;font-size:.875rem;line-height:1.75;max-height:34vh;overflow-y:auto;
+  font-size:var(--qz-fs-1);font-weight:600;letter-spacing:.02em;text-align:left;
+  padding:.5rem .75rem;min-height:40px;cursor:pointer}
+.qz-case-b{padding:0 .8rem .7rem;font-size:var(--qz-fs-2);line-height:1.7;max-height:34vh;overflow-y:auto;
   overflow-wrap:anywhere}
 .qz-pool{
   margin:0 0 .85rem;padding:.7rem .85rem;border-radius:.75rem;
   border:1px dashed color-mix(in srgb,var(--primary) 30%,var(--border));
   background:color-mix(in srgb,var(--primary) 4%,transparent);
-  font-size:.875rem;line-height:1.7;
+  font-size:var(--qz-fs-2);line-height:1.7;
 }
-.qz-pool-h{display:block;font-size:.71875rem;font-weight:600;letter-spacing:.02em;
+.qz-pool-h{display:block;font-size:var(--qz-fs-1);font-weight:600;letter-spacing:.08em;
   color:var(--muted-foreground);margin:0 0 .35rem}
 .qz-pool ol{margin:0;padding-left:1.2rem}
 .qz-pool li{margin:.1rem 0}
@@ -532,11 +666,11 @@ html.dark .qz-select{color-scheme:dark}
 .qz-opts{display:flex;flex-direction:column;gap:.5rem;margin:0 0 .9rem}
 .qz-opt{
   position:relative;appearance:none;text-align:left;font:inherit;color:inherit;
-  font-size:.90625rem;line-height:1.65;
-  border:1px solid var(--border);border-radius:999px;background:transparent;
-  padding:.62rem .95rem;min-height:44px;cursor:pointer;
+  font-size:var(--qz-fs-2);line-height:1.65;
+  border:1px solid var(--border);border-radius:.85rem;background:transparent;
+  padding:.7rem .95rem;min-height:48px;cursor:pointer;
   display:flex;align-items:flex-start;gap:.5rem;
-  transition:background .16s ease,border-color .16s ease,translate .16s ease;
+  transition:background .16s ease,border-color .16s ease,translate .16s ease,color .16s ease;
   overflow-wrap:anywhere;
 }
 .qz-opt:hover{background:color-mix(in srgb,var(--foreground) 5%,transparent);translate:2px 0}
@@ -556,56 +690,63 @@ html.dark .qz-select{color-scheme:dark}
 .qz-opt[data-state="sel"]:hover,.qz-opt[data-state="ok"]:hover,
 .qz-opt[data-state="bad"]:hover,.qz-opt[data-state="miss"]:hover{translate:none}
 
-.qz-acts{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin:.2rem 0 .9rem}
-.qz-self{display:flex;gap:.45rem;flex-wrap:wrap;margin:.6rem 0 .2rem}
-.qz-draft{margin:.5rem 0 0}
-.qz-draft-h{display:flex;align-items:center;gap:.4rem;font-size:.78125rem;color:var(--muted-foreground);
-  margin:0 0 .3rem}
-.qz-draft textarea{min-height:4.5rem;font-size:.84375rem}
+/* ── 可折叠区：0fr → 1fr ──────────────────────────────────────────────
+   解析、共用病例、草稿、笔记全部走这一条。上一版是 hidden 开关 + 整页重建，
+   于是「展开解析」是一次硬弹出。 */
+.qz-fold{
+  display:grid;grid-template-rows:0fr;opacity:0;
+  transition:grid-template-rows .26s var(--qz-ease),opacity .22s ease;
+}
+.qz-fold>div{min-height:0;overflow:hidden}
+.qz-fold.is-open{grid-template-rows:1fr;opacity:1}
+
+.qz-draft{margin:.2rem 0 0}
+.qz-draft-h{display:flex;align-items:center;gap:.4rem;font-size:var(--qz-fs-1);
+  color:var(--muted-foreground);margin:0 0 .35rem;letter-spacing:.02em}
+.qz-draft textarea{min-height:4.5rem}
 
 /* ── 解析区 ─────────────────────────────────────────────────────────── */
 .qz-explain{margin:.2rem 0 0}
 .qz-explain-sec{
   margin:0 0 .6rem;padding:.75rem .9rem;border-radius:.75rem;
   background:color-mix(in srgb,var(--muted) 34%,transparent);
-  font-size:.875rem;line-height:1.8;overflow-wrap:anywhere;
+  font-size:var(--qz-fs-2);line-height:1.7;overflow-wrap:anywhere;
 }
 .qz-explain-sec:last-child{margin-bottom:0}
 .qz-explain-sec.is-ans{background:color-mix(in srgb,var(--graph-accent) 8%,transparent)}
 .qz-explain-sec.is-bad{background:var(--qz-bad-soft)}
-.qz-explain-h{display:block;font-size:.71875rem;font-weight:600;letter-spacing:.03em;
+.qz-explain-h{display:block;font-size:var(--qz-fs-1);font-weight:600;letter-spacing:.08em;
   color:var(--muted-foreground);margin:0 0 .3rem}
 .qz-explain-sec.is-ans .qz-explain-h{color:var(--graph-accent)}
-.qz-ansline{font-size:.9375rem;font-weight:600;margin:0 0 .35rem;font-variant-numeric:tabular-nums}
+.qz-ansline{font-size:var(--qz-fs-2);font-weight:600;margin:0 0 .35rem;font-variant-numeric:tabular-nums}
 .qz-ansline.is-ok{color:var(--qz-ok)}
 .qz-ansline.is-bad{color:var(--qz-bad)}
 
 /* SRS 徽章与微调药丸：只在计划模式里出现，是「这道题下次什么时候再见」的唯一出口。 */
 .qz-srs{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;margin:.55rem 0 0}
 .qz-srs-badge{
-  display:inline-flex;align-items:center;gap:.25rem;font-size:.75rem;line-height:1.6;
+  display:inline-flex;align-items:center;gap:.25rem;font-size:var(--qz-fs-1);line-height:1.6;
   padding:0 .45rem;border-radius:.35rem;font-variant-numeric:tabular-nums;
   border:1px solid color-mix(in srgb,var(--graph-accent) 35%,transparent);
   background:color-mix(in srgb,var(--graph-accent) 9%,transparent);color:var(--graph-accent);
 }
 .qz-srs-act{
   appearance:none;border:1px solid var(--border);background:transparent;color:inherit;
-  font:inherit;font-size:.71875rem;line-height:1.4;min-height:30px;padding:0 .55rem;
+  font:inherit;font-size:var(--qz-fs-1);line-height:1.4;min-height:32px;padding:0 .55rem;
   border-radius:999px;cursor:pointer;transition:background .16s ease,border-color .16s ease;
 }
 .qz-srs-act:hover{background:color-mix(in srgb,var(--foreground) 6%,transparent)}
 .qz-srs-act[disabled]{opacity:.45;cursor:default}
 
 /* ── 私人笔记 ───────────────────────────────────────────────────────── */
-.qz-note{margin:.8rem 0 0;border-top:1px dashed var(--qz-rule);padding-top:.7rem}
-.qz-note-h{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;font-size:.78125rem;
+.qz-note{margin:.9rem 0 0;border-top:1px dashed var(--qz-rule);padding-top:.7rem}
+.qz-note-h{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap;font-size:var(--qz-fs-1);
   color:var(--muted-foreground);margin:0 0 .35rem}
-.qz-note-h .qz-sp{font-size:.71875rem;color:var(--graph-accent)}
-.qz-note textarea{min-height:3.6rem;font-size:.84375rem}
+.qz-note-h .qz-sp{font-size:var(--qz-fs-1);color:var(--graph-accent)}
 
 /* ── 关联本站笔记 ───────────────────────────────────────────────────── */
-.qz-rel{margin:.8rem 0 0}
-.qz-rel-h{font-size:.78125rem;color:var(--muted-foreground);margin:0 0 .4rem}
+.qz-rel{margin:.9rem 0 0}
+.qz-rel-h{font-size:var(--qz-fs-1);letter-spacing:.08em;color:var(--muted-foreground);margin:0 0 .4rem}
 .qz-rel-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(13rem,1fr));gap:.5rem}
 .qz-rel-card{
   display:block;border:1px solid var(--border);border-radius:.75rem;padding:.6rem .7rem;
@@ -614,53 +755,115 @@ html.dark .qz-select{color-scheme:dark}
 }
 .qz-rel-card:hover{translate:0 -1px;border-color:color-mix(in srgb,var(--primary) 30%,var(--border));
   background:color-mix(in srgb,var(--foreground) 3%,var(--card))}
-.qz-rel-t{display:block;font-size:.8125rem;font-weight:600;margin:0 0 .15rem;
+.qz-rel-t{display:block;font-size:var(--qz-fs-2);font-weight:600;margin:0 0 .15rem;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.qz-rel-s{display:block;font-size:.71875rem;color:var(--muted-foreground);line-height:1.6;
+.qz-rel-s{display:block;font-size:var(--qz-fs-1);color:var(--muted-foreground);line-height:1.6;
   max-height:2.9em;overflow:hidden}
-.qz-rel-hd{display:block;font-size:.6875rem;color:var(--graph-accent);margin:.2rem 0 0}
+.qz-rel-hd{display:block;font-size:var(--qz-fs-1);color:var(--graph-accent);margin:.2rem 0 0}
 
-/* ── 移动端底部操作栏 ───────────────────────────────────────────────── */
-.qz-mbar{
-  display:none;position:fixed;left:0;right:0;bottom:0;z-index:56;
-  align-items:center;gap:.35rem;overflow-x:hidden;
-  padding:.45rem .6rem calc(.45rem + env(safe-area-inset-bottom,0px));
-  background:color-mix(in srgb,var(--background) 94%,transparent);
-  backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+/* ── 底部拇指决策区 ──────────────────────────────────────────────────
+   移动端贴底并留出安全区，桌面端居中在 760px 卡片下方。主按钮 >=48px，
+   辅助图标键 >=44×44px。毛玻璃 + 顶细边框，不抢版面。 */
+.qz-imm-bar{
+  position:fixed;left:0;right:0;bottom:0;z-index:64;
+  padding:.55rem .8rem calc(.55rem + env(safe-area-inset-bottom,0px));
+  background:color-mix(in srgb,var(--background) 93%,transparent);
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
   border-top:1px solid var(--border);
 }
-.qz-mbar-b{
+.qz-imm-bar-in{
+  width:100%;max-width:760px;margin:0 auto;
+  display:flex;align-items:center;gap:.45rem;flex-wrap:wrap;
+  animation:qzBarSwap .18s var(--qz-ease) both;
+}
+@keyframes qzBarSwap{from{opacity:0;translate:0 6px}to{opacity:1;translate:0 0}}
+.qz-imm-bar-in .qz-btn{min-height:48px}
+.qz-imm-bar-in .qz-icon{width:44px;height:44px}
+.qz-decide{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.45rem;width:100%}
+.qz-decide-b{
+  appearance:none;font:inherit;font-size:var(--qz-fs-2);font-weight:500;cursor:pointer;
+  min-height:52px;padding:0 .5rem;border-radius:.85rem;
+  border:1px solid var(--border);background:color-mix(in srgb,var(--foreground) 4%,transparent);color:inherit;
+  display:inline-flex;align-items:center;justify-content:center;gap:.3rem;
+  transition:background .16s ease,border-color .16s ease,translate .16s ease;
+}
+.qz-decide-b:hover{translate:0 -1px}
+.qz-decide-b[disabled]{opacity:.45;cursor:default;translate:none}
+.qz-decide-b.is-bad{
+  color:var(--qz-bad);border-color:color-mix(in srgb,var(--qz-bad) 42%,transparent);
+  background:var(--qz-bad-soft);
+}
+.qz-decide-b.is-warn{
+  color:var(--qz-warn);border-color:color-mix(in srgb,var(--qz-warn) 42%,transparent);
+  background:var(--qz-warn-soft);
+}
+.qz-decide-b.is-ok{
+  color:var(--graph-accent);border-color:color-mix(in srgb,var(--graph-accent) 46%,transparent);
+  background:color-mix(in srgb,var(--graph-accent) 12%,transparent);
+}
+.qz-wide{flex:1 1 100%;min-height:48px}
+.qz-srsbar{
+  width:100%;display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;
+  padding:.35rem .1rem .1rem;font-size:var(--qz-fs-1);color:var(--muted-foreground);
+}
+.qz-srsbar b{color:var(--graph-accent);font-weight:600;font-variant-numeric:tabular-nums}
+
+/* ── 答题卡抽屉 ──────────────────────────────────────────────────────
+   桌面端默认收起，按 G 或点顶栏计数才以 320px 从右侧滑出；手机是底部半屏。 */
+.qz-sheetp{
+  position:fixed;top:0;right:0;bottom:0;z-index:70;width:320px;
+  display:flex;flex-direction:column;overflow-x:hidden;
+  background:var(--card);border-left:1px solid var(--border);box-shadow:var(--shadow-sm);
+  translate:101% 0;transition:translate .28s var(--qz-ease);
+}
+.qz-sheetp.is-open{translate:0 0}
+.qz-sheetp-h{display:flex;align-items:center;gap:.45rem;padding:.6rem .8rem;
+  border-bottom:1px solid var(--border);font-size:var(--qz-fs-2);font-weight:600}
+.qz-sheetp-h .qz-icon{margin-left:auto}
+.qz-sheetp-b{flex:1 1 auto;min-height:0;overflow-y:auto;padding:.8rem .8rem}
+.qz-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(2.4rem,1fr));gap:.3rem}
+.qz-grid-b{
+  position:relative;
   appearance:none;border:1px solid var(--border);background:transparent;color:inherit;
-  font:inherit;font-size:.78125rem;line-height:1.2;
-  min-height:44px;min-width:44px;padding:0 .55rem;border-radius:999px;cursor:pointer;
-  display:inline-flex;align-items:center;justify-content:center;gap:.25rem;
+  font:inherit;font-size:var(--qz-fs-1);font-variant-numeric:tabular-nums;
+  min-height:2.4rem;border-radius:.35rem;cursor:pointer;
+  display:flex;align-items:center;justify-content:center;
   transition:background .16s ease,border-color .16s ease;
 }
-.qz-mbar-b:hover{background:color-mix(in srgb,var(--foreground) 6%,transparent)}
-.qz-mbar-b.is-primary{border-color:color-mix(in srgb,var(--primary) 45%,var(--border));
-  background:color-mix(in srgb,var(--primary) 10%,transparent);font-weight:500}
-.qz-mbar-b.is-on{color:var(--graph-accent);border-color:color-mix(in srgb,var(--graph-accent) 50%,transparent)}
-.qz-mbar-b.is-wide{flex:1 1 auto}
-.qz-mbar-n{font-variant-numeric:tabular-nums}
+.qz-grid-b:hover{border-color:color-mix(in srgb,var(--primary) 40%,var(--border))}
+.qz-grid-b[data-s="ok"]{background:var(--qz-ok-soft);border-color:color-mix(in srgb,var(--qz-ok) 45%,transparent);color:var(--qz-ok)}
+.qz-grid-b[data-s="bad"]{background:var(--qz-bad-soft);border-color:color-mix(in srgb,var(--qz-bad) 45%,transparent);color:var(--qz-bad)}
+.qz-grid-b[data-s="warn"]{background:var(--qz-warn-soft);border-color:color-mix(in srgb,var(--qz-warn) 45%,transparent);color:var(--qz-warn)}
+.qz-grid-b[data-cur="1"]{border-color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary);font-weight:600}
+.qz-grid-b[data-mark="1"]::after{content:"";position:absolute;top:.18rem;right:.18rem;width:.26rem;height:.26rem;border-radius:999px;background:var(--qz-warn)}
+.qz-legend{display:flex;flex-wrap:wrap;gap:.45rem;margin:.7rem 0 0;font-size:var(--qz-fs-1);
+  color:var(--muted-foreground)}
+.qz-legend span{display:inline-flex;align-items:center;gap:.22rem}
+.qz-legend i{width:.6rem;height:.6rem;border-radius:.2rem;border:1px solid var(--border);display:inline-block}
+.qz-legend i[data-s="ok"]{background:var(--qz-ok-soft);border-color:color-mix(in srgb,var(--qz-ok) 45%,transparent)}
+.qz-legend i[data-s="bad"]{background:var(--qz-bad-soft);border-color:color-mix(in srgb,var(--qz-bad) 45%,transparent)}
+.qz-legend i[data-s="warn"]{background:var(--qz-warn-soft);border-color:color-mix(in srgb,var(--qz-warn) 45%,transparent)}
+.qz-legend i[data-s="cur"]{background:transparent;border-color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary)}
 
 /* ── 弹窗 / 抽屉 / 提示 ─────────────────────────────────────────────── */
 .qz-veil{
   position:fixed;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;
   padding:1rem;overflow-x:hidden;
   background:color-mix(in srgb,var(--foreground) 38%,transparent);
-  animation:qz-fade .18s var(--qz-ease);
+  opacity:0;transition:opacity .2s ease;
 }
-@keyframes qz-fade{from{opacity:0}to{opacity:1}}
+.qz-veil.is-open{opacity:1}
 .qz-dialog{
   width:100%;max-width:32rem;max-height:88dvh;display:flex;flex-direction:column;
   background:var(--card);border:1px solid var(--border);border-radius:1rem;
   box-shadow:var(--shadow-sm);overflow:hidden;
-  animation:qz-rise .24s var(--qz-ease);
+  opacity:0;translate:0 14px;
+  transition:opacity .22s ease,translate .26s var(--qz-ease);
 }
-@keyframes qz-rise{from{opacity:0;translate:0 12px}to{opacity:1;translate:0 0}}
-.qz-dialog-h{display:flex;align-items:center;gap:.5rem;padding:.85rem 1rem;
-  border-bottom:1px solid var(--border);font-size:.9375rem;font-weight:600}
-.qz-dialog-h .qz-tool{margin-left:auto}
+.qz-veil.is-open .qz-dialog{opacity:1;translate:0 0}
+.qz-dialog-h{display:flex;align-items:center;gap:.5rem;padding:.75rem .9rem;
+  border-bottom:1px solid var(--border);font-size:var(--qz-fs-3);font-weight:600;letter-spacing:-.01em}
+.qz-dialog-h .qz-icon{margin-left:auto}
 .qz-dialog-b{padding:.9rem 1rem;overflow-y:auto;min-height:0;flex:1 1 auto}
 .qz-dialog-f{display:flex;align-items:center;gap:.45rem;flex-wrap:wrap;
   padding:.75rem 1rem;border-top:1px solid var(--border)}
@@ -674,34 +877,57 @@ html.dark .qz-select{color-scheme:dark}
   translate:101% 0;transition:translate .3s var(--qz-ease);
 }
 .qz-drawer.is-open{translate:0 0}
-.qz-drawer-h{display:flex;align-items:center;gap:.45rem;padding:.7rem .9rem;
-  border-bottom:1px solid var(--border);font-size:.875rem;font-weight:600}
-.qz-drawer-h .qz-tool{margin-left:auto}
+.qz-drawer-h{display:flex;align-items:center;gap:.45rem;padding:.6rem .8rem;
+  border-bottom:1px solid var(--border);font-size:var(--qz-fs-2);font-weight:600}
+.qz-drawer-h .qz-icon{margin-left:auto}
 .qz-drawer-b{flex:1 1 auto;min-height:0;overflow-y:auto;padding:.85rem .9rem}
 .qz-drawer-f{display:flex;align-items:flex-end;gap:.4rem;padding:.6rem .9rem;
   border-top:1px solid var(--border)}
-.qz-drawer-f textarea{min-height:2.6rem;max-height:8rem;resize:none}
+.qz-drawer-f textarea{min-height:2.8rem;max-height:8rem;resize:none;flex:1 1 auto;min-width:0}
 .qz-ask-q{margin:0 0 .7rem;padding:.55rem .7rem;border-radius:.75rem;
-  background:color-mix(in srgb,var(--primary) 7%,transparent);font-size:.8125rem;line-height:1.7}
-.qz-ask-a{margin:0 0 .8rem;font-size:.875rem;line-height:1.85;overflow-wrap:anywhere}
+  background:color-mix(in srgb,var(--primary) 7%,transparent);font-size:var(--qz-fs-2);line-height:1.7}
+.qz-ask-a{margin:0 0 .8rem;font-size:var(--qz-fs-2);line-height:1.75;overflow-wrap:anywhere}
 .qz-ask-a p{margin:0 0 .5rem}
-.qz-ask-stage{display:flex;align-items:center;gap:.4rem;font-size:.75rem;
+.qz-ask-stage{display:flex;align-items:center;gap:.4rem;font-size:var(--qz-fs-1);
   color:var(--muted-foreground);margin:0 0 .5rem}
 .qz-ask-src{display:flex;flex-wrap:wrap;gap:.3rem;margin:.4rem 0 0}
-.qz-ask-src a{font-size:.71875rem;color:var(--muted-foreground);text-decoration:none;
+.qz-ask-src a{font-size:var(--qz-fs-1);color:var(--muted-foreground);text-decoration:none;
   border:1px solid var(--border);border-radius:.35rem;padding:.05rem .35rem}
 .qz-ask-src a:hover{color:var(--foreground)}
 
+/* 浮层菜单（顶栏「更多」）：极简一列，进出都有过渡。 */
+.qz-menu{
+  position:fixed;z-index:92;min-width:12rem;max-width:min(20rem,92vw);
+  /* 这个浮层有十行左右（背题/字号/主题/两个开关/筛题）。不限高时它在 667px
+     的视口上会顶出屏幕，而浮层没有滚动条就没有第二个能到达的入口。 */
+  max-height:min(72dvh,34rem);overflow-y:auto;overscroll-behavior:contain;
+  padding:.35rem;border-radius:.85rem;
+  background:var(--card);border:1px solid var(--border);box-shadow:var(--shadow-sm);
+  opacity:0;translate:0 -6px;transition:opacity .18s ease,translate .2s var(--qz-ease);
+}
+.qz-menu.is-open{opacity:1;translate:0 0}
+.qz-menu-b{
+  display:flex;align-items:center;gap:.45rem;width:100%;
+  appearance:none;border:0;background:transparent;color:inherit;
+  font:inherit;font-size:var(--qz-fs-2);text-align:left;
+  padding:.5rem .6rem;min-height:44px;border-radius:.6rem;cursor:pointer;
+  transition:background .16s ease;
+}
+.qz-menu-b:hover{background:color-mix(in srgb,var(--foreground) 6%,transparent)}
+.qz-menu-b.is-on{color:var(--graph-accent);font-weight:500}
+.qz-menu-b .qz-sp{font-size:var(--qz-fs-1);color:var(--muted-foreground);font-variant-numeric:tabular-nums}
+.qz-menu-sep{height:1px;margin:.3rem .4rem;background:var(--border)}
+
 .qz-toast{
-  position:fixed;left:50%;bottom:calc(4.6rem + env(safe-area-inset-bottom,0px));z-index:95;
+  position:fixed;left:50%;bottom:calc(5.2rem + env(safe-area-inset-bottom,0px));z-index:95;
   translate:-50% 0;max-width:min(26rem,92vw);
   padding:.5rem .9rem;border-radius:999px;
   background:var(--primary);color:var(--primary-foreground);
-  font-size:.8125rem;line-height:1.5;box-shadow:var(--shadow-sm);
-  animation:qz-toast-in .24s var(--qz-ease);
+  font-size:var(--qz-fs-2);line-height:1.5;box-shadow:var(--shadow-sm);
+  opacity:0;transition:opacity .2s ease,translate .24s var(--qz-ease);
 }
-.qz-toast.is-bad{background:var(--qz-bad);color:#fff}
-@keyframes qz-toast-in{from{opacity:0;translate:-50% 10px}to{opacity:1;translate:-50% 0}}
+.qz-toast.is-open{opacity:1;translate:-50% 0}
+.qz-toast.is-bad{background:var(--qz-bad);color:var(--primary-foreground)}
 
 /* ── 模拟考场 ───────────────────────────────────────────────────────── */
 .qz-exam-hero{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.7rem;margin:0 0 1rem}
@@ -712,65 +938,63 @@ html.dark .qz-select{color-scheme:dark}
   transition:border-color .16s ease,translate .16s ease;
 }
 .qz-exam-opt:hover{translate:0 -1px;border-color:color-mix(in srgb,var(--primary) 32%,var(--border))}
-.qz-exam-opt b{display:block;font-size:.9375rem;margin:0 0 .2rem}
-.qz-exam-opt span{display:block;font-size:.78125rem;color:var(--muted-foreground);line-height:1.6}
+.qz-exam-opt b{display:block;font-size:var(--qz-fs-3);font-weight:600;letter-spacing:-.01em;margin:0 0 .2rem}
+.qz-exam-opt span{display:block;font-size:var(--qz-fs-1);color:var(--muted-foreground);line-height:1.6}
 .qz-timer{
   display:inline-flex;align-items:center;gap:.3rem;font-variant-numeric:tabular-nums;
-  font-size:.875rem;font-weight:600;padding:0 .6rem;border-radius:999px;min-height:32px;
+  font-size:var(--qz-fs-2);font-weight:600;padding:0 .6rem;border-radius:999px;min-height:32px;
   border:1px solid var(--border);background:color-mix(in srgb,var(--foreground) 5%,transparent);
 }
 .qz-timer.is-warn{color:var(--qz-bad);border-color:color-mix(in srgb,var(--qz-bad) 45%,transparent);
   background:var(--qz-bad-soft)}
 .qz-report{margin:0 0 1rem}
 .qz-report-score{display:flex;align-items:baseline;gap:.5rem;flex-wrap:wrap;margin:0 0 .2rem}
-.qz-report-score b{font-size:2rem;font-weight:600;font-variant-numeric:tabular-nums;line-height:1.2}
-.qz-report-score span{font-size:.8125rem;color:var(--muted-foreground)}
+.qz-report-score b{font-size:var(--qz-fs-4);font-weight:700;letter-spacing:-.022em;
+  font-variant-numeric:tabular-nums;line-height:1.2}
+.qz-report-score span{font-size:var(--qz-fs-1);color:var(--muted-foreground)}
 .qz-typebar{display:grid;grid-template-columns:6.5rem minmax(0,1fr) 4rem;gap:.5rem;
-  align-items:center;font-size:.78125rem;margin:.35rem 0}
+  align-items:center;font-size:var(--qz-fs-1);margin:.35rem 0}
 .qz-typebar .qz-bar{height:6px}
 .qz-typebar-n{text-align:right;font-variant-numeric:tabular-nums;color:var(--muted-foreground)}
 .qz-hist{margin:0}
 .qz-hist-row{display:flex;align-items:center;gap:.6rem;padding:.5rem .1rem;
-  border-bottom:1px dashed var(--qz-rule);font-size:.8125rem}
+  border-bottom:1px dashed var(--qz-rule);font-size:var(--qz-fs-2)}
 .qz-hist-row:last-child{border-bottom:0}
 .qz-hist-t{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.qz-hist-m{flex:0 0 auto;font-size:.71875rem;color:var(--muted-foreground);font-variant-numeric:tabular-nums}
+.qz-hist-m{flex:0 0 auto;font-size:var(--qz-fs-1);color:var(--muted-foreground);font-variant-numeric:tabular-nums}
 
 /* ── 搜题 / 错题本 / 收藏夹 ─────────────────────────────────────────── */
 .qz-filters{display:grid;grid-template-columns:minmax(0,1fr) repeat(4,minmax(0,8.5rem));gap:.45rem;
   align-items:center;margin:0 0 .8rem}
-.qz-filters .qz-input{min-height:36px}
+.qz-filters .qz-input{min-height:40px}
 .qz-res{margin:0}
 .qz-res-row{
   display:flex;align-items:flex-start;gap:.6rem;padding:.65rem .1rem;
-  border-bottom:1px solid var(--border);font-size:.84375rem;line-height:1.7;
+  border-bottom:1px solid var(--border);font-size:var(--qz-fs-2);line-height:1.65;
 }
 .qz-res-row:last-child{border-bottom:0}
-.qz-res-n{flex:0 0 2.2rem;font-size:.71875rem;color:var(--muted-foreground);
+.qz-res-n{flex:0 0 2.2rem;font-size:var(--qz-fs-1);color:var(--muted-foreground);
   font-variant-numeric:tabular-nums;padding-top:.1rem}
 .qz-res-b{flex:1 1 auto;min-width:0}
 .qz-res-t{display:block;margin:0 0 .15rem;overflow-wrap:anywhere}
 .qz-res-m{display:flex;align-items:center;gap:.3rem;flex-wrap:wrap;margin:.2rem 0 0;
-  font-size:.71875rem;color:var(--muted-foreground)}
+  font-size:var(--qz-fs-1);color:var(--muted-foreground)}
 .qz-res-a{flex:0 0 auto;display:flex;align-items:center;gap:.3rem;flex-wrap:wrap}
 .qz-res-note{margin:.3rem 0 0;padding:.35rem .5rem;border-radius:.5rem;
-  background:color-mix(in srgb,var(--foreground) 4%,transparent);font-size:.75rem;line-height:1.7;
+  background:color-mix(in srgb,var(--foreground) 4%,transparent);font-size:var(--qz-fs-1);line-height:1.65;
   color:var(--muted-foreground);overflow-wrap:anywhere}
 .qz-pager{display:flex;align-items:center;justify-content:center;gap:.5rem;margin:.9rem 0 0;
-  font-size:.78125rem;color:var(--muted-foreground)}
+  font-size:var(--qz-fs-1);color:var(--muted-foreground)}
 
 /* ── 双端适配 ───────────────────────────────────────────────────────── */
 @media (max-width:860px){
   .fns-quiz{padding:0 .8rem 6.5rem}
-  .qz-top{margin:0 -.8rem .7rem;padding:.45rem .8rem;gap:.4rem}
   /* 0px 横向溢出的硬约束：每个可能撑破 100% 的容器都显式钉住宽度与最小尺寸。
      min-width:0 是关键：flex/grid 子项的自动最小尺寸等于 min-content，
-     一条 nowrap 的长标题或一排不换行的药丸就足以把整页推宽 263px。
-     .qz-top 刻意不在名单里：它靠负外边距铺满视口，max-width:100% 会把它夹回
-     内容盒宽度，反而在右侧留下一条 0.8rem 的缝。 */
-  .fns-quiz,.qz-tabs,#qz-view,.qz-wb,.qz-wb-main,.qz-card,
-  .qz-tools,.qz-filterbar,.qz-filters,.qz-hero,.qz-explain-sec,.qz-pool,
-  .qz-rel-list,.qz-res-row,.qz-tree{min-width:0;max-width:100%}
+     一条 nowrap 的长标题或一排不换行的药丸就足以把整页推宽 263px。 */
+  .fns-quiz,.qz-tabs,#qz-view,.qz-card,.qz-focus,.qz-cta,
+  .qz-tools,.qz-filterbar,.qz-filters,.qz-explain-sec,.qz-pool,
+  .qz-rel-list,.qz-res-row,.qz-tree,.qz-figures,.qz-guide{min-width:0;max-width:100%}
   .qz-tabs{flex:1 1 100%;order:2;width:100%;max-width:100%;overflow-x:auto}
   .qz-tools{order:1;margin-left:auto;flex:1 1 100%;justify-content:flex-end}
   /* 长题干、选项、表格与代码不断词就会横向撑破屏幕；手机上必须允许在任意位置折行。 */
@@ -779,63 +1003,61 @@ html.dark .qz-select{color-scheme:dark}
   .qz-opt .qz-ot{white-space:pre-wrap}
   .qz-badge{max-width:100%;white-space:normal}
   /* 移动端所有可点目标 44px：手指不是指针，36px 的胶囊在真机上按不中。 */
-  .qz-tab,.qz-tool,.qz-btn,.qz-pill,.qz-plan-tab,.qz-mbar-b,.qz-sheet-b,
-  .qz-mig-x,.qz-srs-act,.qz-badge-btn{min-height:44px}
+  .qz-btn,.qz-pill,.qz-icon,.qz-mig-x,.qz-srs-act,.qz-badge-btn,.qz-decide-b{min-height:44px}
+  .qz-icon{min-width:44px}
   .qz-input,.qz-select{min-height:44px}
   /* iOS 在聚焦字号小于 16px 的输入框时会自动放大整页，而放大后不会自己缩回去。
-     移动端把输入类控件抬到 1rem 是唯一可靠的修法。 */
-  .qz-input,.qz-select,.qz-textarea{font-size:1rem}
-  .qz-tool{min-width:44px}
-  .qz-sheet-b{min-height:44px;min-width:44px}
-  .qz-h{font-size:1.0625rem}
+     移动端把输入类控件抬到 16px 是唯一可靠的修法——这是四级阶梯唯一的例外。 */
+  .qz-input,.qz-select,.qz-textarea{font-size:max(16px,var(--qz-fs-2))}
   .qz-card{padding:1rem .9rem;border-radius:1rem}
-  .qz-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .qz-stat:nth-child(2){border-right:0}
-  .qz-stat:nth-child(-n+2){border-bottom:1px solid var(--border)}
+  .qz-figures{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .qz-cta{grid-template-columns:minmax(0,1fr);gap:.55rem}
+  .qz-cta-b{min-height:88px}
+  .qz-focus{margin:1.2rem 0 0}
   .qz-banks{grid-template-columns:minmax(0,1fr);gap:.45rem}
   .qz-bank{display:flex;align-items:center;gap:.6rem;padding:.7rem .8rem}
   .qz-bank-t{flex:0 0 auto;margin:0}
   .qz-bank-n{flex:1 1 auto;margin:0;text-align:right}
   .qz-bank .qz-bar{flex:0 0 3.5rem;width:3.5rem}
-  .qz-wb{grid-template-columns:minmax(0,1fr);gap:.6rem}
-  /* 答题卡在手机上是一张底部抽屉，不是右栏：280px 的侧栏在 375px 的屏幕上
-     会把题干挤成一条竖线。 */
-  .qz-wb-side{
-    position:fixed;left:0;right:0;bottom:0;top:auto;z-index:70;
-    max-height:72dvh;border-radius:1rem 1rem 0 0;border-bottom:0;
-    padding:.85rem .9rem calc(5rem + env(safe-area-inset-bottom,0px));
-    translate:0 101%;transition:translate .3s var(--qz-ease);
-    box-shadow:var(--shadow-sm);overflow-y:auto;
-  }
-  .qz-wb-side.is-open{translate:0 0}
-  .qz-mbar{display:flex}
-  .qz-qstem{font-size:1rem}
   .qz-case{position:static;max-height:none}
   .qz-case-b{max-height:26vh}
   .qz-exam-hero{grid-template-columns:minmax(0,1fr)}
   .qz-filters{grid-template-columns:repeat(2,minmax(0,1fr))}
   .qz-filters .qz-input{grid-column:1 / -1}
-  .qz-typebar{grid-template-columns:5.2rem minmax(0,1fr) 3.4rem;font-size:.75rem}
+  .qz-typebar{grid-template-columns:5.2rem minmax(0,1fr) 3.4rem}
   .qz-drawer{top:auto;left:0;right:0;bottom:0;width:auto;height:74dvh;
     border-left:0;border-top:1px solid var(--border);border-radius:1rem 1rem 0 0;
     translate:0 101%}
   .qz-drawer.is-open{translate:0 0}
+  .qz-sheetp{top:auto;left:0;right:0;bottom:0;width:auto;height:72dvh;
+    border-left:0;border-top:1px solid var(--border);border-radius:1rem 1rem 0 0;
+    translate:0 101%}
+  .qz-sheetp.is-open{translate:0 0}
   .qz-dialog{max-height:92dvh}
   .qz-rel-list{grid-template-columns:minmax(0,1fr)}
   .qz-res-row{flex-wrap:wrap}
   .qz-res-a{width:100%;justify-content:flex-end}
+  .qz-imm-top{height:52px;padding:0 .35rem}
+  .qz-imm-scroll{padding:.9rem .8rem calc(7.5rem + env(safe-area-inset-bottom,0px))}
+  .qz-imm-bar{padding:.5rem .6rem calc(.5rem + env(safe-area-inset-bottom,0px))}
+  .qz-decide-b{min-height:52px}
 }
 
+/* ── 降级：只对真的会动的选择器关掉 ───────────────────────────────────
+   上一版在这里列了 24 个选择器，其中四个在基础规则里根本没有 transition——
+   那四行是「动效层本来设计过、但没接线」最硬的证据。 */
 @media (prefers-reduced-motion:reduce){
-  .qz-tab,.qz-tool,.qz-btn,.qz-pill,.qz-plan-tab,.qz-mbar-b,.qz-sheet-b,.qz-opt,
-  .qz-bank,.qz-node,.qz-acc-h .qz-caret,.qz-case-h .qz-caret,.qz-rel-card,.qz-srs-act,
-  .qz-mig-x,.qz-badge-btn,.qz-bar i,.qz-drawer,.qz-wb-side,.qz-explain-sec,
-  .qz-input,.qz-select,.qz-textarea,.qz-tree-row,.qz-exam-opt,.qz-hist-row{
+  .qz-tab::after,.qz-icon,.qz-btn,.qz-pill,.qz-decide-b,.qz-opt,.qz-bank,
+  .qz-node,.qz-caret,.qz-rel-card,.qz-srs-act,.qz-mig-x,.qz-badge-btn,
+  .qz-bar i,.qz-prog i,#qz-imm-prog i,.qz-drawer,.qz-sheetp,.qz-fold,
+  .qz-input,.qz-select,.qz-textarea,.qz-tree-row,.qz-exam-opt,.qz-hist-row,
+  .qz-veil,.qz-dialog,.qz-toast,.qz-menu,.qz-cta-b,.qz-imm-count,.qz-plan-row,
+  .qz-planpick,.qz-back,.qz-imm-bar-in{
     transition:none;animation:none;
   }
-  .qz-btn:hover,.qz-opt:hover,.qz-bank:hover,.qz-rel-card:hover,.qz-exam-opt:hover{translate:none}
+  .qz-btn:hover,.qz-opt:hover,.qz-bank:hover,.qz-rel-card:hover,.qz-exam-opt:hover,
+  .qz-decide-b:hover,.qz-cta-b:hover{translate:none}
   .qz-dot{animation:none;opacity:.6}
-  .qz-veil,.qz-dialog,.qz-toast{animation:none}
-  .qz-drawer,.qz-wb-side{transition:none}
+  .qz-qwrap,.qz-view-in,.qz-imm-bar-in{animation:none}
 }
 `

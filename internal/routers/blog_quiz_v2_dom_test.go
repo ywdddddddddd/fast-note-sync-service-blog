@@ -3,25 +3,27 @@ package routers
 // The browser-side smoke test of the workbench script.
 //
 // TestQuizV2ScriptHasNoBackticksAndParses proves the script parses. This proves it *runs*: a
-// minimal DOM and fetch shim boots it, clicks through all six views, renders and submits one
-// question of each q_mode, requeues a wrong plan answer, sits a mock exam, streams the AI
-// drawer and resolves a related note. The shim is not jsdom on purpose — it supports exactly
-// the selectors and properties this script uses, so a new DOM API in the script shows up here
-// as a failure rather than as a surprise in a browser.
+// minimal DOM and fetch shim boots it, walks the focus home, opens both queue kinds, switches the
+// font scale, answers one question of each q_mode, requeues a wrong plan answer, sits a mock exam,
+// streams the AI drawer and resolves a related note. The shim is not jsdom on purpose — it supports
+// exactly the selectors and properties this script uses, so a new DOM API in the script shows up
+// here as a failure rather than as a surprise in a browser.
 //
 // 工作台脚本的浏览器侧冒烟测试。
 //
 // TestQuizV2ScriptHasNoBackticksAndParses 证明脚本能解析；这个证明它能跑：一套最小 DOM 与 fetch
-// 垫片把它启动起来，点过六个视图，渲染并提交四种 qMode 各一道题，让计划里的错答回炉，坐一场模考，
-// 流式接收 AI 抽屉，并解析一条关联笔记。垫片刻意不是 jsdom——它只支持这份脚本真正用到的选择器与
-// 属性，因此脚本里新出现一个 DOM API 会在这里失败，而不是在浏览器里变成惊喜。
+// 垫片把它启动起来，走一遍焦点主页、两种队列、字号开关，四种 qMode 各答一道题，让计划里的错答回炉，
+// 坐一场模考，流式接收 AI 抽屉，并解析一条关联笔记。垫片刻意不是 jsdom——它只支持这份脚本真正用到的
+// 选择器与属性，因此脚本里新出现一个 DOM API 会在这里失败，而不是在浏览器里变成惊喜。
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 // blogQuizV2DOMHarness is the shim plus the drive. It reads the script path from argv[2] so the
@@ -43,6 +45,9 @@ function assert(cond, msg) {
   if (!cond) { failures++; console.error('FAIL: ' + msg); }
   else { console.log('ok: ' + msg); }
 }
+function eq(got, want, msg) {
+  assert(String(got) === String(want), msg + ' (got ' + got + ', want ' + want + ')');
+}
 
 class TextNode {
   constructor(text) {
@@ -55,6 +60,17 @@ class TextNode {
   get innerHTML() { return this.text; }
 }
 
+function makeStyle() {
+  const props = {};
+  return {
+    setProperty: function (k, v) { props[k] = String(v); },
+    getPropertyValue: function (k) {
+      return Object.prototype.hasOwnProperty.call(props, k) ? props[k] : '';
+    },
+    removeProperty: function (k) { delete props[k]; }
+  };
+}
+
 class Elem {
   constructor(tag) {
     this.nodeType = 1;
@@ -63,13 +79,16 @@ class Elem {
     this.parentNode = null;
     this.attrs = {};
     this.listeners = {};
-    this.style = {};
+    this.style = makeStyle();
+    this.dataset = {};
     this.className = '';
     this.id = '';
     this.hidden = false;
     this.disabled = false;
     this.checked = false;
     this.value = '';
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
     this._text = '';
     this._html = '';
   }
@@ -81,6 +100,11 @@ class Elem {
       add: function (c) { if (!this.contains(c)) { self.className = (self.className + ' ' + c).trim(); } },
       remove: function (c) {
         self.className = self.className.split(/\s+/).filter(function (x) { return x && x !== c; }).join(' ');
+      },
+      toggle: function (c) {
+        if (this.contains(c)) { this.remove(c); return false; }
+        this.add(c);
+        return true;
       }
     };
   }
@@ -94,10 +118,24 @@ class Elem {
   get innerHTML() { return this._html || this.textContent; }
   set innerHTML(v) { this.children = []; this._text = ''; this._html = String(v); }
   appendChild(n) { n.parentNode = this; this.children.push(n); return n; }
+  insertBefore(n, ref) {
+    n.parentNode = this;
+    const i = this.children.indexOf(ref);
+    if (i < 0) { this.children.push(n); } else { this.children.splice(i, 0, n); }
+    return n;
+  }
   removeChild(n) {
     const i = this.children.indexOf(n);
     if (i >= 0) { this.children.splice(i, 1); n.parentNode = null; }
     return n;
+  }
+  contains(n) {
+    let cur = n;
+    while (cur) {
+      if (cur === this) { return true; }
+      cur = cur.parentNode;
+    }
+    return false;
   }
   setAttribute(k, v) {
     this.attrs[k] = String(v);
@@ -128,6 +166,7 @@ class Elem {
   focus() {}
   select() {}
   scrollIntoView() {}
+  getBoundingClientRect() { return { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 }; }
   closest(sel) {
     let n = this;
     while (n) {
@@ -225,6 +264,41 @@ const localStorage = {
   removeItem: function (k) { delete store[k]; }
 };
 
+/* ── window: history, listeners, rAF, theme ──────────────────────────── */
+
+const winListeners = {};
+const history = {
+  state: null,
+  pushState: function (s) { history.state = s; },
+  replaceState: function (s) { history.state = s; },
+  back: function () { setTimeout(function () { fireWin('popstate', {}); }, 0); }
+};
+function fireWin(ev, arg) {
+  const l = (winListeners[ev] || []).slice();
+  for (let i = 0; i < l.length; i++) { l[i](arg); }
+}
+const THEMES = [];
+const win = {
+  innerWidth: 1280,
+  scrollTo: function () {},
+  location: { href: '/blog/quiz', reload: function () {} },
+  AbortController: null,
+  history: history,
+  requestAnimationFrame: function (fn) { return setTimeout(fn, 0); },
+  addEventListener: function (ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); },
+  removeEventListener: function (ev, fn) {
+    const l = winListeners[ev] || [];
+    const i = l.indexOf(fn);
+    if (i >= 0) { l.splice(i, 1); }
+  },
+  fnsApplyTheme: function (mode) {
+    THEMES.push(mode);
+    doc.documentElement.classList.remove('dark', 'light');
+    if (mode === 'dark') { doc.documentElement.classList.add('dark'); }
+    if (mode === 'light') { doc.documentElement.classList.add('light'); }
+  }
+};
+
 /* ── fixtures ─────────────────────────────────────────────────────────── */
 
 function opt(k, t) { return { key: k, text: t }; }
@@ -272,8 +346,9 @@ const PLAN = {
   planId: 'plan-1', name: '真实题库 · 跨库计划',
   scope: { banks: ['kaoyan'], subjects: ['63'], chapters: [] },
   qModes: [1, 2, 3, 4], typeStrs: [], dailyNew: 20, dailyReview: 20, isActive: true,
-  totalInScope: 716, learnedCount: 0, dueCount: 0, todayNewDone: 0, todayReviewDone: 0,
-  todayCorrect: 0, todayWrong: 0, createdAt: 1, updatedAt: 1
+  totalInScope: 716, learnedCount: 0, dueCount: 5, todayNewDone: 0, todayReviewDone: 0,
+  todayCorrect: 0, todayWrong: 0, todayRemNew: 20, todayRemReview: 5,
+  createdAt: 1, updatedAt: 1
 };
 
 const BOOT = {
@@ -281,7 +356,7 @@ const BOOT = {
   banks: [
     { bankKey: 'kaoyan', name: '考研考点题库', subjectLabel: '学科', chapterLabel: '章节', questionCount: 2550, doneCount: 0, correctCount: 0, wrongCount: 0 },
     { bankKey: 'school', name: '院校真题', subjectLabel: '院校', chapterLabel: '年份', questionCount: 24202, doneCount: 0, correctCount: 0, wrongCount: 0 },
-    { bankKey: 'assistant', name: '口腔执业助理', subjectLabel: '学科', questionCount: 9032, doneCount: 0, correctCount: 0, wrongCount: 0 }
+    { bankKey: 'assistant', name: '口腔执业助理', subjectLabel: '学科', chapterLabel: '章节', questionCount: 9032, doneCount: 0, correctCount: 0, wrongCount: 0 }
   ],
   prefs: { autoNext: false, shuffleOptions: false, fontSize: 'md', reciteDefault: false, activePlanId: 'plan-1' },
   plans: [PLAN],
@@ -373,7 +448,12 @@ function fetchShim(path, opt) {
   if (path.indexOf('/api/blog/quiz/tree') === 0) { return Promise.resolve(json(TREE)); }
   if (path.indexOf('/api/blog/quiz/plans/estimate') === 0) { return Promise.resolve(json({ count: 716 })); }
   if (path.indexOf('/api/blog/quiz/plans/') === 0 && path.indexOf('/queue') > 0) {
-    return Promise.resolve(json({ plan: PLAN, reviewCount: 0, newCount: 1, questions: [Q1] }));
+    /* 两个按钮各自只发自己那一堆：?kind=new 只给新题，?kind=review 只给到期复习。 */
+    const kind = qsParam(path, 'kind');
+    const items = kind === 'review' ? [Q3] : [Q1];
+    return Promise.resolve(json({
+      plan: PLAN, reviewCount: kind === 'review' ? 1 : 0, newCount: kind === 'new' ? 1 : 0, questions: items
+    }));
   }
   if (path.indexOf('/api/blog/quiz/plans') === 0 && method === 'POST') { return Promise.resolve(json(PLAN)); }
   if (path.indexOf('/api/blog/quiz/plans') === 0) { return Promise.resolve(json({ items: [PLAN] })); }
@@ -452,13 +532,10 @@ globalThis.document = doc;
 globalThis.localStorage = localStorage;
 globalThis.fetch = fetchShim;
 globalThis.AbortController = class { constructor() { this.signal = {}; } abort() {} };
-globalThis.window = {
-  innerWidth: 1280,
-  scrollTo: function () {},
-  location: { href: '', reload: function () {} },
-  AbortController: globalThis.AbortController,
-  addEventListener: function () {}
-};
+globalThis.window = win;
+win.AbortController = globalThis.AbortController;
+globalThis.history = history;
+globalThis.requestAnimationFrame = win.requestAnimationFrame;
 
 /* ── helpers ──────────────────────────────────────────────────────────── */
 
@@ -469,6 +546,7 @@ function flush(n) {
   }
   return p;
 }
+function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 function all(sel) { return queryAll(doc.body, sel); }
 function text() { return doc.body.textContent; }
 function byText(sel, needle) {
@@ -488,6 +566,11 @@ function lastReq(fragment) {
   return null;
 }
 function count(sel) { return all(sel).length; }
+function one(sel) { return all(sel)[0] || null; }
+function attr(sel, name) {
+  const n = one(sel);
+  return n ? n.getAttribute(name) : null;
+}
 function rowButtons() {
   const out = [];
   all('.qz-res-a').forEach(function (row) {
@@ -495,6 +578,15 @@ function rowButtons() {
     if (b.length) { out.push(b[0]); }
   });
   return out;
+}
+function iconBtn(label) {
+  return all('.qz-icon').filter(function (n) { return n.getAttribute('aria-label') === label; })[0] || null;
+}
+function menuClick(needle) {
+  const items = byText('.qz-menu-b', needle);
+  assert(items.length > 0, 'menu has ' + needle);
+  if (!items.length) { return; }
+  items[items.length - 1].click();
 }
 
 /* ── the drive ────────────────────────────────────────────────────────── */
@@ -505,45 +597,27 @@ function rowButtons() {
   vm.runInThisContext(src, { filename: 'quiz-v2.js' });
   await flush(12);
 
-  assert(text().indexOf('累计刷题') >= 0, 'plan view renders the overview');
-  assert(text().indexOf('真实题库 · 跨库计划') >= 0, 'plan view renders the saved plan');
-  assert(doc.body.textContent.indexOf('abcdef12') >= 0, 'bootstrap profile hint is shown');
+  /* ── the focus home ── */
+  assert(text().indexOf('真实题库 · 跨库计划') >= 0, 'the focus home renders the active plan name');
+  assert(text().indexOf('今日学习') >= 0, 'the focus home renders its eyebrow');
+  var newBtn = one('.qz-cta-b.is-new');
+  var revBtn = one('.qz-cta-b.is-review');
+  assert(newBtn && newBtn.textContent.indexOf('开始新学') >= 0, 'the home renders 开始新学');
+  assert(newBtn && newBtn.textContent.indexOf('20') >= 0, '开始新学 prints todayRemNew');
+  assert(revBtn && revBtn.textContent.indexOf('到期复习') >= 0, 'the home renders 到期复习');
+  assert(revBtn && revBtn.textContent.indexOf('5') >= 0, '到期复习 prints todayRemReview');
+  assert(one('#qz-mig') === null, 'no migration banner is created when there is no old wrong book');
+  assert(count('.qz-figure') === 3, 'the home prints exactly three figures');
+  assert(one('.qz-figure-n').textContent === '0', 'the first figure is today done');
 
-  // ── six views ──
-  clickText('.qz-tab', '章节刷题'); await flush(10);
-  assert(text().indexOf('按学科与章节推进') >= 0, 'chapter view renders');
-  assert(count('.qz-acc') > 0, 'chapter tree rendered its roots');
+  /* ── the plan editor: a partial subject must not smuggle the whole bank in ── */
+  one('.qz-planpick').click(); await flush(6);
+  assert(text().indexOf('学习计划') >= 0, 'the plan picker opened');
+  clickText('.qz-btn', '新建计划'); await flush(10);
+  assert(text().indexOf('计划名称') >= 0, 'the plan editor opened');
+  assert(text().indexOf('当前范围共') >= 0, 'the plan editor estimated the scope');
+  assert(text().indexOf('口腔颌面外科学') >= 0, 'the plan editor rendered the bank tree');
 
-  clickText('.qz-tab', '模拟考场'); await flush(10);
-  assert(text().indexOf('院校真题整卷') >= 0, 'exam view renders');
-  assert(text().indexOf('历史模考') >= 0, 'exam history card renders');
-
-  clickText('.qz-tab', '专项搜题'); await flush(6);
-  assert(text().indexOf('跨库按关键词与条件筛题') >= 0, 'search view renders');
-
-  clickText('.qz-tab', '错题本'); await flush(10);
-  assert(text().indexOf('错题本') >= 0, 'wrong book view renders');
-
-  clickText('.qz-tab', '收藏夹'); await flush(10);
-  assert(text().indexOf('收藏的题不会因为答对而消失') >= 0, 'favourite view renders');
-
-  clickText('.qz-tab', '计划复习'); await flush(6);
-  assert(text().indexOf('开始今日学习') >= 0, 'plan view is reachable again');
-
-  // Settings and the plan editor are the two largest dialogs; a dead identifier in either
-  // would only show up when a reader opens it.
-  clickText('.qz-tool', '设置'); await flush(4);
-  assert(text().indexOf('自动跳题') >= 0, 'settings dialog opened');
-  clickText('.qz-btn', '完成'); await flush(2);
-
-  clickText('.qz-btn', '编辑'); await flush(10);
-  assert(text().indexOf('计划名称') >= 0, 'plan editor opened');
-  assert(text().indexOf('当前范围共') >= 0, 'plan editor estimated the scope');
-  assert(text().indexOf('口腔颌面外科学') >= 0, 'plan editor rendered the bank tree');
-
-  // Scope serialisation: a single subject must not smuggle the whole bank in. The shipped bug
-  // sent banks:['kaoyan'] together with subjects:['kaoyan:s:63'], so the estimate answered 2550
-  // (the whole bank) instead of the subject's own count.
   var bankRow = all('.qz-tree-row')[0];
   var bankCb = bankRow.querySelector('input');
   bankCb.checked = false;
@@ -558,19 +632,103 @@ function rowButtons() {
   assert(estReq.body.scope.subjects.length === 1 && estReq.body.scope.subjects[0] === '63',
     'the subject node id is what the estimate receives');
   assert(estReq.body.scope.chapters.length === 0, 'a whole subject clears its explicit chapters');
+  clickText('.qz-btn', '取消'); await flush(4);
 
-  clickText('.qz-btn', '取消'); await flush(2);
+  /* ── the font scale must move --qz-scale on <html>, not a class on a button ── */
+  iconBtn('设置').click(); await flush(6);
+  assert(text().indexOf('自动跳题') >= 0, 'the settings dialog opened');
+  clickText('.qz-pill', '大'); await flush(2);
+  eq(doc.documentElement.style.getPropertyValue('--qz-scale'), '1.15', 'font lg sets --qz-scale 1.15');
+  clickText('.qz-pill', '小'); await flush(2);
+  eq(doc.documentElement.style.getPropertyValue('--qz-scale'), '0.9', 'font sm sets --qz-scale 0.9');
+  clickText('.qz-pill', '中'); await flush(2);
+  eq(doc.documentElement.style.getPropertyValue('--qz-scale'), '1', 'font md sets --qz-scale 1');
+  eq(doc.documentElement.dataset.qzFont, 'md', 'the chosen size lands on the html dataset');
+  clickText('.qz-btn', '完成'); await flush(2);
 
-  clickText('.qz-btn', '删除'); await flush(4);
-  assert(text().indexOf('只删计划本身') >= 0, 'delete dialog opened');
-  clickText('.qz-btn', '保留'); await flush(2);
+  /* ── 开始新学 -> ?kind=new, and the immersive shell ── */
+  one('.qz-cta-b.is-new').click(); await flush(12);
+  assert(lastReq('/queue?kind=new') !== null, '开始新学 requested ?kind=new');
+  assert(doc.body.classList.contains('qz-immersive') === true, 'entering a session adds body.qz-immersive');
+  assert(one('#qz-imm') !== null, 'the immersive shell exists');
+  assert(one('#qz-imm-prog') !== null, 'the top-edge progress bar exists');
+  assert(text().indexOf('复习 0 · 新学 1') >= 0, 'the plan session shows its counts');
+  assert(one('.qz-imm-count').textContent.indexOf('1 / 1') >= 0, 'the answer-sheet key prints 1 / 1');
+  var progFill = one('#qz-imm-prog') ? one('#qz-imm-prog').firstChild : null;
+  assert(progFill && progFill.style.width === '100%', 'the progress bar is a persistent node updated by width');
 
-  // ── four qModes: render and submit ──
+  /* qMode 1: optimistic paint, the fold opens in place, the bar swaps in place */
+  assert(count('.qz-opt') === 2, 'qMode 1 renders its two options');
+  all('.qz-opt')[0].click(); await flush(10);
+  var req = lastReq('/quiz/answer');
+  assert(req && req.body.choice === 'A', 'qMode 1 submitted the clicked letter');
+  eq(attr('.qz-opt[data-letter="A"]', 'data-state'), 'ok', 'the correct option is painted ok immediately');
+  eq(attr('.qz-opt[data-letter="B"]', 'data-state'), 'dim', 'the other option is dimmed');
+  assert(one('#qz-fold') && one('#qz-fold').classList.contains('is-open'),
+    'the explanation fold opened in place');
+  assert(text().indexOf('答案与解析') >= 0, 'qMode 1 revealed the explanation');
+  assert(text().indexOf('教材考点还原') >= 0, 'qMode 1 revealed the textbook restore block');
+  assert(one('#qz-srs') && one('#qz-srs').hidden === false, 'the SRS badge is refreshed after answering');
+  assert(one('#qz-srs').textContent.indexOf('明天复习') >= 0, 'the SRS badge prints the next interval');
+  assert(text().indexOf('蒙对') >= 0 && text().indexOf('太简单') >= 0, 'the bar carries the two SRS nudges');
+  await flush(8);
+  assert(text().indexOf('口腔笔记 · 牙体解剖') >= 0, 'related notes resolved through /api/blog/search');
+  assert(text().indexOf('别称"珐琅质"') >= 0, 'the snippet entity &#34; is decoded before rendering');
+  assert(text().indexOf('&#34;') < 0, 'no literal entity survives into the page text');
+  assert(all('a').filter(function (a) { return a.href === '/blog/note-1#h1'; }).length > 0,
+    'the related note link carries the anchor');
+
+  /* the star is optimistic: one click, filled immediately */
+  var fav = one('#qz-fav-btn');
+  assert(fav && !fav.classList.contains('is-on'), 'the star starts empty');
+  fav.click(); await flush(6);
+  var metaReq = lastReq('/quiz/meta');
+  assert(metaReq && metaReq.body.isFavorite === true, 'the star submitted isFavorite true');
+  assert(one('#qz-fav-btn').classList.contains('is-on'), 'the star filled in place');
+
+  /* the more menu: theme goes through the site's own switch */
+  iconBtn('更多').click(); await flush(4);
+  assert(count('.qz-menu') > 0, 'the more menu opened');
+  menuClick('主题 · 深色'); await flush(2);
+  assert(THEMES.indexOf('dark') >= 0, 'the theme key calls window.fnsApplyTheme');
+  assert(doc.documentElement.classList.contains('dark'), 'the dark track is applied');
+
+  /* AI drawer */
+  clickText('.qz-btn', '问 AI'); await flush(14);
+  assert(text().indexOf('牙釉质是最硬的') >= 0, 'the AI drawer streamed the answer');
+  assert(all('a').filter(function (a) { return a.href === '/blog/note-1#h1'; }).length > 1,
+    'the AI drawer rendered its citation');
+  assert(iconBtn('关闭') !== null, 'the drawer has a close key');
+  iconBtn('关闭').click(); await flush(4);
+
+  /* leaving the session must take body.qz-immersive with it */
+  iconBtn('退出刷题').click(); await flush(10);
+  assert(doc.body.classList.contains('qz-immersive') === false, 'leaving a session removes body.qz-immersive');
+  assert(one('#qz-imm') === null, 'the immersive shell is gone');
+  assert(text().indexOf('开始新学') >= 0, 'the focus home is back');
+
+  /* ── 到期复习 -> ?kind=review, and it must hand out only the due pile ── */
+  one('.qz-cta-b.is-review').click(); await flush(12);
+  assert(lastReq('/queue?kind=review') !== null, '到期复习 requested ?kind=review');
+  assert(text().indexOf('牙龈炎一定进展为牙周炎') >= 0, 'the review queue handed out its own pile');
+  iconBtn('退出刷题').click(); await flush(8);
+
+  /* ── a wrong plan answer requeues to the end of this round ── */
+  one('.qz-cta-b.is-new').click(); await flush(12);
+  assert(one('.qz-imm-count').textContent.indexOf('1 / 1') >= 0, 'a fresh plan queue starts at 1 / 1');
+  all('.qz-opt')[1].click(); await flush(12);
+  assert(text().indexOf('1 / 2') >= 0, 'a wrong answer in plan mode requeued the question');
+  assert(text().indexOf('已加入本轮末重刷') >= 0, 'the reader is told the question will come back');
+  eq(one('#qz-imm-prog').firstChild.style.width, '50%', 'the progress bar re-measured after the requeue');
+  iconBtn('退出刷题').click(); await flush(8);
+
+  /* ── 专项搜题 ── */
   clickText('.qz-tab', '专项搜题'); await flush(6);
-  const searchInput = all('.qz-input')[0];
+  assert(text().indexOf('跨库按关键词与条件筛题') >= 0, 'the search view renders');
+  var searchInput = all('.qz-input')[0];
   searchInput.value = '牙';
   clickText('.qz-btn', '搜索'); await flush(10);
-  assert(count('.qz-res-row') === 4, 'search rendered the four qMode rows');
+  assert(count('.qz-res-row') === 4, 'the search rendered the four qMode rows');
   (function () {
     /* 院校真题库的 subjectName 就是 schoolName，所以搜题结果行曾经并排两个「安徽医科大学」。 */
     var dupes = [];
@@ -585,44 +743,22 @@ function rowButtons() {
     assert(dupes.length === 0, 'no search row repeats a badge: ' + dupes.join(','));
   })();
 
-  // qMode 1: single choice
-  rowButtons()[0].click(); await flush(6);
-  assert(count('.qz-opt') === 2, 'qMode 1 renders its two options');
-  assert(count('#qz-confirm') === 0, 'qMode 1 has no multi confirm button');
-  all('.qz-opt')[0].click(); await flush(8);
-  let req = lastReq('/quiz/answer');
-  assert(req && req.body.choice === 'A', 'qMode 1 submitted the clicked letter');
-  assert(text().indexOf('答案与解析') >= 0, 'qMode 1 revealed the explanation');
-  assert(text().indexOf('教材考点还原') >= 0, 'qMode 1 revealed the textbook restore block');
-  await flush(8);
-  assert(doc.body.textContent.indexOf('口腔笔记 · 牙体解剖') >= 0, 'related notes resolved through /api/blog/search');
-  assert(doc.body.textContent.indexOf('别称"珐琅质"') >= 0, 'the snippet entity &#34; is decoded before rendering');
-  assert(doc.body.textContent.indexOf('&#34;') < 0, 'no literal entity survives into the page text');
-  assert(all('a').filter(function (a) { return a.href === '/blog/note-1#h1'; }).length > 0, 'related note link carries the anchor');
-
-  // AI drawer
-  clickText('.qz-btn', '问问道 AI'); await flush(12);
-  assert(doc.body.textContent.indexOf('牙釉质是最硬的') >= 0, 'AI drawer streamed the answer');
-  assert(all('a').filter(function (a) { return a.href === '/blog/note-1#h1'; }).length > 1, 'AI drawer rendered its citation');
-  clickText('.qz-tool', '✕'); await flush(2);
-
-  clickText('.qz-tool', '返回'); await flush(8);
-
-  // qMode 2: multiple choice
-  rowButtons()[1].click(); await flush(6);
+  /* qMode 2: multiple choice */
+  rowButtons()[1].click(); await flush(8);
   assert(count('.qz-opt') === 3, 'qMode 2 renders its three options');
-  assert(count('#qz-confirm') === 1, 'qMode 2 has a confirm button');
-  assert(all('#qz-confirm')[0].disabled === true, 'qMode 2 confirm starts disabled');
+  assert(one('#qz-confirm').disabled === true, 'qMode 2 confirm starts disabled');
   all('.qz-opt')[0].click();
   all('.qz-opt')[1].click(); await flush(2);
-  assert(all('#qz-confirm')[0].disabled === false, 'qMode 2 confirm enables after a selection');
-  all('#qz-confirm')[0].click(); await flush(8);
-  req = lastReq('/quiz/answer');
-  assert(req && req.body.choice === 'AB', 'qMode 2 submitted the sorted letter set');
-  clickText('.qz-tool', '返回'); await flush(8);
+  assert(one('#qz-confirm').disabled === false, 'qMode 2 confirm enables after a selection');
+  assert(one('#qz-confirm').textContent.indexOf('已选 2 项') >= 0, 'the confirm button counts the ticks');
+  one('#qz-confirm').click(); await flush(10);
+  var mreq = lastReq('/quiz/answer');
+  assert(mreq && mreq.body.choice === 'AB', 'qMode 2 submitted the sorted letter set');
+  assert(one('#qz-fold').classList.contains('is-open'), 'qMode 2 opened the explanation after submitting');
+  iconBtn('退出刷题').click(); await flush(8);
 
-  // qMode 3: true/false
-  rowButtons()[2].click(); await flush(6);
+  /* qMode 3: true/false, with the school and year badges deduplicated */
+  rowButtons()[2].click(); await flush(8);
   assert(count('.qz-opt') === 2, 'qMode 3 renders exactly two options');
   (function () {
     var meta = all('.qz-qmeta')[0];
@@ -632,41 +768,57 @@ function rowButtons() {
     assert(labels.filter(function (t) { return t === '2002'; }).length === 1,
       'the exam-year badge is rendered once, not twice');
   })();
-  all('.qz-opt')[1].click(); await flush(8);
-  req = lastReq('/quiz/answer');
-  assert(req && req.body.choice === 'B', 'qMode 3 submitted the chosen side');
-  clickText('.qz-tool', '返回'); await flush(8);
+  all('.qz-opt')[1].click(); await flush(10);
+  var jreq = lastReq('/quiz/answer');
+  assert(jreq && jreq.body.choice === 'B', 'qMode 3 submitted the chosen side');
+  iconBtn('退出刷题').click(); await flush(8);
 
-  // qMode 4: subjective
-  rowButtons()[3].click(); await flush(6);
+  /* qMode 4: subjective — one reveal key, then three equal decide keys in the same bar */
+  rowButtons()[3].click(); await flush(8);
   assert(count('.qz-opt') === 0, 'qMode 4 renders no options');
   assert(text().indexOf('自测草稿') >= 0, 'qMode 4 renders the self-test draft box');
-  var reveals = all('.qz-btn').filter(function (n) { return n.textContent.indexOf('展开参考答案') >= 0; });
-  assert(reveals.length === 1, 'the subjective question shows exactly one reveal button');
-  clickText('.qz-btn', '展开参考答案'); await flush(4);
-  clickText('.qz-btn', '已掌握'); await flush(8);
-  req = lastReq('/quiz/answer');
-  assert(req && req.body.rating === 4, 'qMode 4 submitted the self-rating');
+  assert(count('.qz-decide-b') === 0, 'the decide keys are hidden before the answer is revealed');
+  var reveal = byText('.qz-btn', '查看参考答案与考点还原');
+  assert(reveal.length === 1, 'the subjective question shows exactly one reveal key');
+  reveal[0].click(); await flush(4);
+  assert(one('#qz-fold').classList.contains('is-open'), 'the reference answer folded open in place');
   assert(text().indexOf('参考答案') >= 0, 'qMode 4 revealed the reference answer');
+  assert(count('.qz-decide-b') === 3, 'the bar swapped to three equal decide keys');
+  var decideTexts = all('.qz-decide-b').map(function (n) { return n.textContent; }).join(',');
+  assert(decideTexts.indexOf('不会') >= 0 && decideTexts.indexOf('模糊') >= 0 && decideTexts.indexOf('掌握') >= 0,
+    'the decide keys are 不会 / 模糊 / 掌握');
+  clickText('.qz-decide-b', '不会'); await flush(10);
+  var sreq = lastReq('/quiz/answer');
+  assert(sreq && sreq.body.rating === 1, 'qMode 4 submitted the self-rating');
+  assert(text().indexOf('已记入错题本') >= 0, 'a self-rated 不会 is recorded in the wrong book');
+  assert(count('.qz-decide-b') === 0, 'the decide keys leave once the rating is in');
+  assert(byText('.qz-btn', '完成本轮').length === 1, 'the bar falls back to the next-question key');
+  iconBtn('退出刷题').click(); await flush(8);
 
-  // ── plan requeue ──
-  clickText('.qz-tab', '计划复习'); await flush(6);
-  clickText('.qz-btn', '开始今日学习'); await flush(10);
-  assert(text().indexOf('复习 0 · 新学 1') >= 0, 'plan queue opened with its counts');
-  all('.qz-opt')[1].click(); await flush(10);
-  assert(text().indexOf('1 / 2') >= 0, 'a wrong answer in plan mode requeued the question');
-
-  // ── mock exam: submit and report ──
+  /* ── mock exam: no judging until the paper is handed in ── */
+  clickText('.qz-back', '返回今日学习'); await flush(6);
   clickText('.qz-tab', '模拟考场'); await flush(8);
+  assert(text().indexOf('院校真题整卷') >= 0, 'the exam view renders');
+  assert(text().indexOf('历史模考') >= 0, 'the exam history card renders');
   clickText('.qz-exam-opt', '自定义模考'); await flush(4);
-  clickText('.qz-btn', '开始考试'); await flush(10);
-  assert(text().indexOf('⏱') >= 0, 'the exam timer is running');
-  clickText('.qz-btn', '下一题'); await flush(4);
-  clickText('.qz-btn', '完成本轮'); await flush(4);
-  clickText('.qz-btn', '确认交卷'); await flush(12);
+  clickText('.qz-btn', '开始考试'); await flush(12);
+  assert(doc.body.classList.contains('qz-immersive') === true, 'the exam runs in the immersive shell');
+  assert(one('.qz-imm-clock') !== null, 'the exam timer is running');
+  assert(one('.qz-imm-clock').textContent.indexOf(':') > 0, 'the timer prints mm:ss');
+  assert(count('.qz-opt') === 2, 'the paper carries the first question');
+  all('.qz-opt')[0].click(); await flush(2);
+  eq(attr('.qz-opt[data-letter="A"]', 'data-state'), 'sel', 'the exam records the choice without judging it');
+  clickText('.qz-btn', '下一题'); await flush(6);
+  assert(text().indexOf('牙龈炎一定进展为牙周炎') >= 0, 'the second question is on screen');
+  clickText('.qz-btn', '交卷'); await flush(4);
+  clickText('.qz-btn', '确认交卷'); await flush(14);
+  var sub = lastReq('/quiz/exam/submit');
+  assert(sub !== null, 'the paper was submitted');
+  assert(sub.body.qids.length === 2, 'the whole paper is submitted by qid, not only the answered ones');
+  assert(sub.body.answers && sub.body.answers.q1 === 'A', 'the recorded answer travels with the paper');
+  assert(doc.body.classList.contains('qz-immersive') === false, 'submitting leaves the immersive shell');
   assert(text().indexOf('成绩报告') >= 0, 'the exam report rendered');
   assert(text().indexOf('/ 100 分') >= 0, 'the report shows a score');
-  assert(lastReq('/quiz/exam/submit') !== null, 'the paper was submitted');
 
   console.log('requests: ' + REQUESTS.length);
   if (failures > 0) {
@@ -705,5 +857,80 @@ func TestQuizV2ScriptDrivesARealDOM(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "DOM SMOKE PASSED") {
 		t.Fatalf("the harness did not report success:\n%s", out)
+	}
+}
+
+// TestQuizV2ScriptHasNoColourEmoji is the automated half of the "zero emoji" rule.
+//
+// The rule is not cosmetic: every emoji in the old script was a glyph whose advance width
+// differs between the fonts a reader may have installed, and the buttons around them are drawn
+// at 44px because a thumb needs that much. A colour emoji also ignores the theme, so it stays
+// bright on a dark page. The check looks at the UTF-16 code units rather than at a list of
+// characters: the surrogate range is where every emoji lives, and the symbol blocks below are
+// where the arrows, stars and crosses of the previous version lived.
+//
+// TestQuizV2ScriptHasNoColourEmoji 是「零 emoji」规则的自动化一半。
+//
+// 这条规则不是审美问题：旧脚本里每个 emoji 都是一个在不同字体里宽度不同的字形，而它们周围的
+// 按钮是按 44px 画的——那是拇指需要的尺寸。彩色 emoji 也不认主题，在深色页面上依然刺眼。
+// 检查看的是 UTF-16 码元而不是一张字符表：代理对区间是所有 emoji 的住处，下面几个符号区
+// 则是上一版那些箭头、星形与叉号的住处。
+func TestQuizV2ScriptHasNoColourEmoji(t *testing.T) {
+	units := utf16.Encode([]rune(blogQuizV2Script))
+	var hits []string
+	for i, u := range units {
+		bad := (u >= 0xD800 && u <= 0xDFFF) || // surrogates: every emoji above U+FFFF
+			(u >= 0x2190 && u <= 0x21FF) || // arrows
+			(u >= 0x2300 && u <= 0x23FF) || // misc technical: hourglass, watch
+			(u >= 0x25A0 && u <= 0x27BF) || // geometric shapes, stars, dingbats, crosses
+			(u >= 0x2B00 && u <= 0x2BFF) || // extra arrows and stars
+			u == 0xFE0F // variation selector: what makes a glyph a colour emoji
+		if bad {
+			hits = append(hits, fmt.Sprintf("U+%04X@%d", u, i))
+		}
+	}
+	if len(hits) > 0 {
+		t.Fatalf("blogQuizV2Script carries %d emoji/symbol code unit(s): %s",
+			len(hits), strings.Join(hits[:min(len(hits), 12)], ", "))
+	}
+
+	// The two characters that would end the Go raw string or the script element early.
+	if strings.Contains(blogQuizV2Script, "</script") {
+		t.Fatal("blogQuizV2Script contains a literal script closer")
+	}
+	if strings.Contains(blogQuizV2Script, "\x60") {
+		t.Fatal("blogQuizV2Script contains a backtick")
+	}
+}
+
+// TestQuizV2ScriptUsesTheFontScaleNotInlineSizes pins the structural fix behind the font switch.
+//
+// The scale lives on :root and every size in the stylesheet multiplies it, so the only thing the
+// script may write is --qz-scale on <html>. Any inline fontSize in the script re-pins a node to
+// pixels and the switch silently stops affecting it — which is exactly what the previous version
+// did in nine places.
+//
+// TestQuizV2ScriptUsesTheFontScaleNotInlineSizes 钉住字号开关背后的结构性修法。
+//
+// 比例尺声明在 :root 上，样式表里每个字号都乘它，因此脚本唯一可以写的是 <html> 上的
+// --qz-scale。脚本里任何内联 fontSize 都会把某个节点钉死在像素上，字号开关对它悄悄失效——
+// 这正是上一版在九个地方做过的事。
+func TestQuizV2ScriptUsesTheFontScaleNotInlineSizes(t *testing.T) {
+	for _, bad := range []string{"style.fontSize", "style.fontSize =", "font-size:"} {
+		if strings.Contains(blogQuizV2Script, bad) {
+			t.Errorf("blogQuizV2Script writes %q; the four sizes must come from --qz-scale", bad)
+		}
+	}
+	for _, want := range []string{
+		"setProperty('--qz-scale'",
+		"dataset.qzFont",
+		"qz-immersive",
+		"history.pushState",
+		"popstate",
+		"kind=",
+	} {
+		if !strings.Contains(blogQuizV2Script, want) {
+			t.Errorf("blogQuizV2Script never mentions %q", want)
+		}
 	}
 }

@@ -1135,6 +1135,172 @@ func TestQuizV2PlanQueueInterleavesReviews(t *testing.T) {
 	}
 }
 
+// TestQuizV2PlanQueueByKind pins the strict split a flashcard-style home screen depends on:
+// "new" hands out only questions without a memory card, "review" only the cards due now, and
+// the two remaining badges shrink exactly as the reader answers and are capped by what the
+// scope still holds.
+//
+// TestQuizV2PlanQueueByKind 钉住背单词式主页依赖的严格分流："new" 只发出没有记忆卡片的题，
+// "review" 只发出此刻到期的卡片，而两个剩余角标随作答精确递减，并被范围里真正剩下的题数封顶。
+func TestQuizV2PlanQueueByKind(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	plan, err := svc.UpsertPlan(ctx, "p1", dto.QuizPlanUpsertReq{
+		Name:        "分流计划",
+		Scope:       dto.QuizPlanScope{Banks: []string{"oral"}},
+		DailyNew:    3,
+		DailyReview: 2,
+	})
+	if err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	// Nothing has been answered yet: everything is new, nothing is due, and the new badge is the
+	// quota (3) rather than the size of the bank (7).
+	//
+	// 还没有任何作答：全是新题、没有到期，新学角标是配额 3 而不是题库的 7。
+	if plan.TodayRemNew != 3 || plan.TodayRemReview != 0 {
+		t.Fatalf("fresh plan badges = new %d review %d, want 3/0", plan.TodayRemNew, plan.TodayRemReview)
+	}
+
+	newOnly, err := svc.GetPlanQueueByKind(ctx, "p1", plan.PlanID, "new")
+	if err != nil {
+		t.Fatalf("queue new: %v", err)
+	}
+	if newOnly.ReviewCount != 0 {
+		t.Fatalf("new queue review count = %d, want 0", newOnly.ReviewCount)
+	}
+	if newOnly.NewCount != 3 || len(newOnly.Questions) != 3 {
+		t.Fatalf("new queue = %d questions, %d new, want 3/3",
+			len(newOnly.Questions), newOnly.NewCount)
+	}
+	for _, q := range newOnly.Questions {
+		if q.SRS != nil {
+			t.Fatalf("new queue handed out %s, which already has a card", q.QID)
+		}
+	}
+
+	// Two questions get learned, then their cards are forced due: a manual "Again" only requeues
+	// them ten minutes out, so the clock is moved by writing the cards directly.
+	//
+	// 两道题被学习，随后卡片被强制设为到期：手动「重来」只是十分钟后回炉，因此直接改写卡片来拨动时钟。
+	for _, qid := range []string{"q5", "q6"} {
+		if _, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{
+			QID: qid, Choice: "A", PlanID: plan.PlanID,
+		}); err != nil {
+			t.Fatalf("answer %s: %v", qid, err)
+		}
+	}
+	db, err := svc.user()
+	if err != nil {
+		t.Fatalf("user db: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE quiz_srs_cards SET due_at = ? WHERE profile_id = ?`,
+		time.Now().Unix()-60, "p1"); err != nil {
+		t.Fatalf("force due: %v", err)
+	}
+
+	reviewOnly, err := svc.GetPlanQueueByKind(ctx, "p1", plan.PlanID, "review")
+	if err != nil {
+		t.Fatalf("queue review: %v", err)
+	}
+	if reviewOnly.NewCount != 0 {
+		t.Fatalf("review queue new count = %d, want 0", reviewOnly.NewCount)
+	}
+	if reviewOnly.ReviewCount != 2 || len(reviewOnly.Questions) != 2 {
+		t.Fatalf("review queue = %d questions, %d reviews, want 2/2",
+			len(reviewOnly.Questions), reviewOnly.ReviewCount)
+	}
+	now := time.Now().Unix()
+	for _, q := range reviewOnly.Questions {
+		if q.SRS == nil {
+			t.Fatalf("review queue handed out %s, which has no card", q.QID)
+		}
+		if q.SRS.DueAt > now {
+			t.Fatalf("review queue handed out %s due at %d, which is still in the future",
+				q.QID, q.SRS.DueAt)
+		}
+	}
+	// After two new answers the new quota is 3-2 = 1, and the review badge is the two due cards.
+	//
+	// 两道新题之后新学配额是 3-2=1，复习角标就是那两张到期卡片。
+	if reviewOnly.Plan.TodayRemNew != 1 || reviewOnly.Plan.TodayRemReview != 2 {
+		t.Fatalf("badges after two answers = new %d review %d, want 1/2",
+			reviewOnly.Plan.TodayRemNew, reviewOnly.Plan.TodayRemReview)
+	}
+
+	newAfter, err := svc.GetPlanQueueByKind(ctx, "p1", plan.PlanID, qv2QueueKindNew)
+	if err != nil {
+		t.Fatalf("queue new again: %v", err)
+	}
+	if newAfter.NewCount != 1 || len(newAfter.Questions) != 1 || newAfter.ReviewCount != 0 {
+		t.Fatalf("new queue after two answers = %d questions, %d new, %d reviews, want 1/1/0",
+			len(newAfter.Questions), newAfter.NewCount, newAfter.ReviewCount)
+	}
+	if q := newAfter.Questions[0]; q.SRS != nil {
+		t.Fatalf("new queue handed out %s, which already has a card", q.QID)
+	} else if q.QID == "q5" || q.QID == "q6" {
+		t.Fatalf("new queue handed out learned question %s", q.QID)
+	}
+
+	// Answering one of the due reviews moves the review badge, not the new one.
+	//
+	// 复习一张到期卡片只让复习角标移动，不动新学角标。
+	dueQID := reviewOnly.Questions[0].QID
+	if _, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{
+		QID: dueQID, Choice: "A", PlanID: plan.PlanID, IsSRS: true,
+	}); err != nil {
+		t.Fatalf("answer review %s: %v", dueQID, err)
+	}
+	afterReview, err := svc.GetPlanQueueByKind(ctx, "p1", plan.PlanID, "review")
+	if err != nil {
+		t.Fatalf("queue review again: %v", err)
+	}
+	if afterReview.Plan.TodayRemReview != 1 || afterReview.Plan.TodayRemNew != 1 {
+		t.Fatalf("badges after one review = new %d review %d, want 1/1",
+			afterReview.Plan.TodayRemNew, afterReview.Plan.TodayRemReview)
+	}
+	if afterReview.ReviewCount != 1 || len(afterReview.Questions) != 1 {
+		t.Fatalf("review queue after one review = %d questions, want 1", len(afterReview.Questions))
+	}
+	if afterReview.Questions[0].QID == dueQID {
+		t.Fatalf("answered review %s is still in the queue", dueQID)
+	}
+
+	// An unknown kind is "all", never an empty queue: a typo in a query parameter must not look
+	// like a plan that has nothing left to do.
+	//
+	// 未知 kind 按 "all" 处理，绝不返回空队列：查询参数打错不该看起来像计划已经做完。
+	fallback, err := svc.GetPlanQueueByKind(ctx, "p1", plan.PlanID, "  ")
+	if err != nil {
+		t.Fatalf("queue fallback: %v", err)
+	}
+	if fallback.NewCount != 1 || fallback.ReviewCount != 1 || len(fallback.Questions) != 2 {
+		t.Fatalf("fallback queue = %d questions, %d new, %d reviews, want 2/1/1",
+			len(fallback.Questions), fallback.NewCount, fallback.ReviewCount)
+	}
+
+	// A generous quota is capped by the scope: 500 new a day cannot promise more than the five
+	// questions that still have no card, and 1000 reviews cannot promise more than the one due.
+	//
+	// 宽松配额被范围封顶：每天 500 道新题也承诺不出那五道还没有卡片的题，1000 道复习也承诺不出
+	// 那一张到期卡片。
+	wide, err := svc.UpsertPlan(ctx, "p1", dto.QuizPlanUpsertReq{
+		Name:        "宽松配额",
+		Scope:       dto.QuizPlanScope{Banks: []string{"oral"}},
+		DailyNew:    500,
+		DailyReview: 1000,
+	})
+	if err != nil {
+		t.Fatalf("wide plan: %v", err)
+	}
+	if wide.TodayRemNew != 5 || wide.TodayRemReview != 1 {
+		t.Fatalf("capped badges = new %d review %d, want 5/1", wide.TodayRemNew, wide.TodayRemReview)
+	}
+}
+
 // ── Exams ────────────────────────────────────────────────────────────────────────────────
 
 // TestQuizV2Exam covers assembling a paper, grading it, and reading it back from history.
@@ -1442,16 +1608,16 @@ func TestQuizV2BootstrapCounters(t *testing.T) {
 // 真实题库，是为了将来节点 id 的形状再变时，这里能在毫秒内失败并指出确切的输入。
 func TestQuizV2ScopeIDReducesTreeNodeIDs(t *testing.T) {
 	cases := map[string]string{
-		"kaoyan:c:66002":      "66002",
-		"kaoyan:s:66":         "66",
-		"school:c:15001":      "15001",
-		"school:s:15":         "15",
-		"assistant:c:7001":    "7001",
-		"66002":               "66002",
-		"  66  ":              "66",
-		"口腔解剖生理学":             "口腔解剖生理学",
+		"kaoyan:c:66002":       "66002",
+		"kaoyan:s:66":          "66",
+		"school:c:15001":       "15001",
+		"school:s:15":          "15",
+		"assistant:c:7001":     "7001",
+		"66002":                "66002",
+		"  66  ":               "66",
+		"口腔解剖生理学":              "口腔解剖生理学",
 		"school:c:15001:extra": "extra",
-		"":                    "",
+		"":                     "",
 	}
 	for in, want := range cases {
 		if got := qv2ScopeID(in); got != want {
