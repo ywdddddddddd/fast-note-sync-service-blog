@@ -389,6 +389,8 @@ const PLAN = {
   skipTomorrowOnFirstRight: true, isActive: true,
   totalInScope: 716, learnedCount: 120, dueCount: 5, todayNewDone: 0, todayReviewDone: 0,
   todayCorrect: 0, todayWrong: 0, todayRemNew: 20, todayRemReview: 5,
+  /* 今日到期 37 张、每日配额只放得下 5 张：首页必须把顺延的 32 张说出来。 */
+  totalDueInScope: 37, overflowDueCount: 32,
   createdAt: 1, updatedAt: 1
 };
 
@@ -406,7 +408,9 @@ const BOOT = {
   ],
   prefs: {
     autoNext: false, shuffleOptions: false, fontSize: 'md', reciteDefault: false, activePlanId: 'plan-1',
-    refreshHour: 2, masterStreakAfterWrong: 5
+    /* 服务端只回这四个旧字段：目标保持率、间隔浮动、回闪乱序与时区在旧偏好块里根本不存在，
+       客户端必须把它们读成 0.90 / 开 / 开 / Asia/Shanghai，而不是 undefined。 */
+    refreshHour: 2, masterStreakAfterWrong: 4
   },
   plans: [PLAN],
   wrongBookCount: 1, favoriteCount: 2, totalDone: 5, totalCorrect: 4, todayDone: 2, todayCorrect: 2
@@ -615,6 +619,20 @@ function fetchShim(path, opt) {
       cached: !(body && body.refresh),
       model: 'deepseek-chat',
       elapsedMs: 1180
+    }));
+  }
+  if (path.indexOf('/api/blog/quiz/plans/') === 0 && path.indexOf('/defer') > 0) {
+    return Promise.resolve(json({ planId: 'plan-1', deferredCount: 32, nextRefresh: 0, plan: PLAN }));
+  }
+  if (path.indexOf('/api/blog/quiz/plans/') === 0 && path.indexOf('/forecast') > 0) {
+    return Promise.resolve(json({
+      planId: 'plan-1', days: 7, overdueCount: 0,
+      items: [
+        { dayYmd: '2026-12-13', dueCount: 5 }, { dayYmd: '2026-12-14', dueCount: 2 },
+        { dayYmd: '2026-12-15', dueCount: 8 }, { dayYmd: '2026-12-16', dueCount: 18 },
+        { dayYmd: '2026-12-17', dueCount: 12 }, { dayYmd: '2026-12-18', dueCount: 6 },
+        { dayYmd: '2026-12-19', dueCount: 4 }
+      ]
     }));
   }
   if (path.indexOf('/api/blog/quiz/plans/') === 0 && path.indexOf('/queue') > 0) {
@@ -868,11 +886,34 @@ function menuClick(needle) {
     assert(one('.qz-figure-n').textContent === '0', 'the first figure is today done');
   })();
 
-  /* ── 3. settings: font scale + refreshHour + masterStreakAfterWrong ── */
+  /* ── 2.5 溢出顺延：今日到期多于每日配额时把积压说出来，并给一个出口 ── */
+  (function () {
+    var bar = one('.qz-defer-bar');
+    assert(bar !== null, 'the portal renders the overflow defer bar');
+    assert(bar.textContent.indexOf('今日到期 37 张，超出每日配额 32 张') >= 0,
+      'the defer bar states the real backlog instead of hiding it');
+    var btn = one('#qz-defer-btn');
+    assert(btn !== null && btn.textContent === '延后到明日', 'the defer bar carries a 延后到明日 key');
+  })();
+  var bootBeforeDefer = REQUESTS.filter(function (r) { return r.path.indexOf('/quiz/bootstrap') >= 0; }).length;
+  one('#qz-defer-btn').click(); await flush(12);
+  (function () {
+    var req = lastReq('/plans/plan-1/defer');
+    assert(req && req.method === 'POST', '延后到明日 POSTs /plans/:id/defer');
+    assert(req && req.body && typeof req.body === 'object', 'the defer request carries an empty JSON body');
+    var bootAfterDefer = REQUESTS.filter(function (r) { return r.path.indexOf('/quiz/bootstrap') >= 0; }).length;
+    assert(bootAfterDefer > bootBeforeDefer, 'deferring refreshes the bootstrap counters');
+    assert(text().indexOf('已把 32 张顺延到明日') >= 0, 'the reader is told how many cards moved to tomorrow');
+  })();
+
+  /* ── 3. settings: font scale + refreshHour + clean-run graduation + memory knobs ── */
   iconBtn('设置').click(); await flush(6);
   assert(text().indexOf('自动跳题') >= 0, 'the settings dialog opened');
-  assert(text().indexOf('每日刷新时间') >= 0 && text().indexOf('错后连对自动掌握') >= 0,
-    'settings renders refreshHour and masterStreakAfterWrong fields');
+  assert(text().indexOf('每日刷新时间') >= 0 && text().indexOf('干净连对毕业次数') >= 0,
+    'settings renders refreshHour and the clean-run graduation field');
+  assert(text().indexOf('错后连对自动掌握') < 0, 'the old 错后连对自动掌握 label is gone');
+  assert(text().indexOf('作答时间由服务器记录，修改手机时间无效') >= 0,
+    'settings tells the reader that the elapsed time is recorded server-side');
   clickText('.qz-pill', '大'); await flush(2);
   eq(doc.documentElement.style.getPropertyValue('--qz-scale'), '1.15', 'font lg sets --qz-scale 1.15');
   clickText('.qz-pill', '小'); await flush(2);
@@ -883,17 +924,19 @@ function menuClick(needle) {
   (function () {
     var rh = one('#qz-refresh-hour');
     var ms = one('#qz-master-streak');
-    assert(rh !== null && ms !== null, 'refreshHour and masterStreakAfterWrong selects exist');
+    assert(rh !== null && ms !== null, 'refreshHour and clean-run graduation selects exist');
     eq(rh.value, '2', 'refreshHour defaults to 2');
-    eq(ms.value, '5', 'masterStreakAfterWrong defaults to 5');
+    eq(ms.value, '4', 'the clean-run graduation default is 4');
+    eq(one('#qz-master-streak').children.map(function (o) { return o.value; }).join('|'),
+      '2|3|4|5|7|10', 'the graduation select offers 2/3/4/5/7/10');
     rh.value = '4';
     rh.dispatch('change', { target: rh });
   })();
   await flush(8);
   (function () {
     var prefReq = lastReq('/quiz/prefs');
-    assert(prefReq && prefReq.body && prefReq.body.refreshHour === 4 && prefReq.body.masterStreakAfterWrong === 5,
-      'changing refreshHour saves both refreshHour and masterStreakAfterWrong to prefs');
+    assert(prefReq && prefReq.body && prefReq.body.refreshHour === 4 && prefReq.body.masterStreakAfterWrong === 4,
+      'changing refreshHour saves both refreshHour and the graduation threshold to prefs');
     assert(lastReq('/quiz/bootstrap') !== null, 'saving refreshHour on plan view refreshes bootstrap');
   })();
   (function () {
@@ -902,7 +945,39 @@ function menuClick(needle) {
     ms.dispatch('change', { target: ms });
   })();
   await flush(8);
-  eq(lastReq('/quiz/prefs').body.masterStreakAfterWrong, 7, 'changing masterStreakAfterWrong persists 7');
+  eq(lastReq('/quiz/prefs').body.masterStreakAfterWrong, 7, 'changing the graduation threshold persists 7');
+  /* 记忆相关的四个旋钮：目标保持率、间隔浮动、回闪乱序、学习日时区。 */
+  (function () {
+    var rt = one('#qz-r-target');
+    var fz = one('#qz-fuzz-enabled');
+    var sf = one('#qz-shuffle-flashback');
+    var tz = one('#qz-timezone');
+    assert(rt !== null && fz !== null && sf !== null && tz !== null,
+      'settings renders the retention target, fuzz, flashback shuffle and timezone controls');
+    eq(rt.value, '0.90', 'the retention target defaults to 0.90');
+    eq(one('#qz-r-target').children.map(function (o) { return o.value; }).join('|'), '0.80|0.85|0.90|0.95',
+      'the retention target offers 0.80/0.85/0.90/0.95');
+    eq(fz.checked, true, 'interval fuzz is on by default');
+    eq(sf.checked, true, 'flashback shuffle is on by default');
+    eq(tz.value, 'Asia/Shanghai', 'the study-day timezone defaults to Asia/Shanghai');
+    eq(one('#qz-timezone').children.length, 6, 'the timezone select offers six zones');
+    rt.value = '0.95';
+    rt.dispatch('change', { target: rt });
+  })();
+  await flush(8);
+  (function () {
+    var b = lastReq('/quiz/prefs').body;
+    assert(b.rTarget === 0.95 && b.fuzzEnabled === true && b.shuffleFlashback === true &&
+      b.timezone === 'Asia/Shanghai',
+      'the memory knobs travel with the prefs blob');
+  })();
+  (function () {
+    var fz = one('#qz-fuzz-enabled');
+    fz.checked = false;
+    fz.dispatch('change', { target: fz });
+  })();
+  await flush(8);
+  eq(lastReq('/quiz/prefs').body.fuzzEnabled, false, 'turning interval fuzz off persists false');
   clickText('.qz-btn', '完成'); await flush(2);
 
   /* ── 3.5 章节刷题：6 库顺序 + 3 层目录树 + 整科开刷 ── */
@@ -1264,31 +1339,41 @@ function menuClick(needle) {
   assert(text().indexOf('教材考点还原') >= 0, 'qMode 1 revealed the textbook restore block');
   assert(one('#qz-srs') && one('#qz-srs').hidden === false, 'the SRS badge is refreshed after answering');
   assert(one('#qz-srs').textContent.indexOf('明天复习') >= 0, 'the SRS badge prints the next interval');
-  assert(text().indexOf('4 天后再看') >= 0 && text().indexOf('直接掌握') >= 0 && text().indexOf('蒙对') >= 0,
-    'tomorrow schedule shows 4 天后再看, 直接掌握, and 蒙对');
-  assert(one('.qz-srs-act.is-master') !== null && one('.qz-srs-act.is-guess') !== null,
-    'enlarged 直接掌握 and 蒙对 buttons carry is-master and is-guess');
-  clickText('.qz-srs-act', '4 天后再看'); await flush(8);
-  (function () {
-    var adj = lastReq('/srs/adjust');
-    assert(adj && adj.body && adj.body.rating === 4, '4 天后再看 submitted rating 4');
-    assert(one('#qz-srs').textContent.indexOf('4 天后复习') >= 0, 'SRS badge updated to 4 天后复习');
-    assert(byText('.qz-srs-act', '4 天后再看').length === 0, '4 天后再看 hides once scheduled 4 days out');
-  })();
-  clickText('.qz-srs-act', '直接掌握'); await flush(8);
+  /* 三个键：已掌握 / 没把握 / 运气好。「4 天后再看」已被终审删除——它既不是「会」，
+     也不是「不会」，读者点它只能得到一句「4 天后复习」。 */
+  assert(text().indexOf('4 天后再看') < 0, 'the removed 4 天后再看 key is gone');
+  assert(text().indexOf('已掌握') >= 0 && text().indexOf('没把握') >= 0 && text().indexOf('运气好') >= 0,
+    'an unmastered card shows 已掌握, 没把握 and 运气好');
+  assert(one('.qz-srs-act.is-master') !== null && one('.qz-srs-act.is-warn') !== null &&
+    one('.qz-srs-act.is-guess') !== null,
+    'the three keys carry is-master, is-warn and is-guess');
+  eq(count('.qz-srs-act'), 3, 'an unmastered card shows exactly three SRS keys');
+  clickText('.qz-srs-act', '已掌握'); await flush(8);
   (function () {
     var adj5 = lastReq('/srs/adjust');
-    assert(adj5 && adj5.body && adj5.body.rating === 5, '直接掌握 submitted rating 5');
+    assert(adj5 && adj5.body && adj5.body.rating === 5 && adj5.body.action === 'master',
+      '已掌握 submitted action=master with rating 5');
     assert(one('#qz-srs').textContent.indexOf('已掌握，不再推送') >= 0, 'SRS badge updated to 已掌握，不再推送');
     assert(one('.qz-srsbar').textContent.indexOf('已掌握，不再推送') >= 0, 'SRS bar updated to 已掌握，不再推送');
     assert(one('.qz-srsbar').textContent.indexOf('下次复习') < 0, 'mastered SRS bar omits 下次复习 suffix');
+    assert(byText('.qz-srs-act', '已掌握').length === 0, 'a mastered card drops the 已掌握 key');
+    eq(count('.qz-srs-act'), 2, 'a mastered card shows exactly two SRS keys');
   })();
-  clickText('.qz-srs-act.is-guess', '蒙对'); await flush(10);
+  clickText('.qz-srs-act', '没把握'); await flush(10);
   (function () {
     var adj2 = lastReq('/srs/adjust');
-    assert(adj2 && adj2.body && adj2.body.rating === 2, '蒙对 submitted rating 2');
-    assert(one('.qz-imm-count').textContent.indexOf('1 / 2') >= 0, '蒙对 triggers gap-2 flashback requeue');
-    assert(text().indexOf('已排入本轮末回闪') >= 0, '蒙对 announces flashback requeue');
+    assert(adj2 && adj2.body && adj2.body.rating === 2 && adj2.body.action === 'partial',
+      '没把握 submitted action=partial with rating 2');
+    assert(one('.qz-imm-count').textContent.indexOf('1 / 2') >= 0, '没把握 triggers a flashback requeue');
+    assert(text().indexOf('已排入本轮末回闪') >= 0, '没把握 announces the flashback requeue');
+  })();
+  clickText('.qz-srs-act', '运气好'); await flush(10);
+  (function () {
+    var adjG = lastReq('/srs/adjust');
+    assert(adjG && adjG.body && adjG.body.rating === 2 && adjG.body.action === 'guess',
+      '运气好 submitted action=guess with rating 2');
+    assert(one('.qz-imm-count').textContent.indexOf('1 / 2') >= 0,
+      '运气好 does not requeue a second time on the same card');
   })();
   await flush(8);
   assert(text().indexOf('口腔笔记 · 牙体解剖') >= 0, 'related notes resolved through /api/blog/search');
@@ -1399,10 +1484,10 @@ function menuClick(needle) {
     assert(reqDK && reqDK.body && reqDK.body.action === 'dont_know' && reqDK.body.isFlashback === false,
       '不会 submitted action=dont_know and isFlashback=false');
     assert(one('.qz-imm-count').textContent.indexOf('1 / 6') >= 0, '不会 inserted flashback into queue (1 / 6)');
-    assert(text().indexOf('将在 2 题后回闪重练') >= 0, '不会 announces gap-2 flashback');
+    assert(text().indexOf('将在 2 题后回闪（今日第 1/3 次）') >= 0, '不会 announces the round-1 gap-2 flashback');
     assert(one('#qz-fold') && one('#qz-fold').classList.contains('is-open'), '不会 opens explanation fold');
   })();
-  /* idx 1 (Q5): 点击「部分会」-> action=partial, 插在 idx 5 (gap=3) */
+  /* idx 1 (Q5): 点击「部分会」-> action=partial, 阶梯第 1 次仍是 gap 2, 插在 idx 4 */
   clickText('.qz-btn', '下一题'); await flush(6);
   clickText('.qz-self-btn', '部分会'); await flush(10);
   (function () {
@@ -1410,7 +1495,8 @@ function menuClick(needle) {
     assert(reqPart && reqPart.body && reqPart.body.action === 'partial' && reqPart.body.isFlashback === false,
       '部分会 submitted action=partial and isFlashback=false');
     assert(one('.qz-imm-count').textContent.indexOf('2 / 7') >= 0, '部分会 inserted flashback into queue (2 / 7)');
-    assert(text().indexOf('将在 3 题后回闪重练') >= 0, '部分会 announces gap-3 flashback');
+    assert(text().indexOf('将在 2 题后回闪（今日第 1/3 次）') >= 0,
+      'the ladder keeps the round-1 gap at 2 even for 部分会');
   })();
   /* idx 2 (Q6) -> idx 3 (Q3 flashback!) */
   clickText('.qz-btn', '下一题'); await flush(6);
@@ -1420,12 +1506,13 @@ function menuClick(needle) {
   (function () {
     var reqFB = lastReq('/quiz/answer');
     assert(reqFB && reqFB.body && reqFB.body.isFlashback === true, 'answering flashback sends isFlashback=true');
+    assert(reqFB && reqFB.body && reqFB.body.flashbackSeq === 1, 'the flashback submission carries its round');
     assert(one('.qz-imm-count').textContent.indexOf('4 / 8') >= 0, 'wrong flashback answer requeued again (4 / 8)');
+    assert(text().indexOf('（今日第 2/3 次）') >= 0, 'the second requeue announces round 2 of 3');
   })();
-  /* idx 4 (Q7) -> idx 5 (Q5 flashback!) */
+  /* idx 4 (Q5 flashback!)：阶梯第 1 次只隔 2 题，所以它落在 idx 4 而不是 5 */
   clickText('.qz-btn', '下一题'); await flush(6);
-  clickText('.qz-btn', '下一题'); await flush(6);
-  assert(text().indexOf('该患者最可能的诊断是') >= 0, 'Q5 flashed back at index 5 (gap 3)');
+  assert(text().indexOf('该患者最可能的诊断是') >= 0, 'Q5 flashed back at index 4 (gap 2)');
   iconBtn('退出刷题').click(); await flush(8);
 
   /* ── wrong plan answer requeues with gap 2 ── */
@@ -1719,10 +1806,77 @@ func TestQuizV2ScriptUsesTheFontScaleNotInlineSizes(t *testing.T) {
 			t.Errorf("blogQuizV2Script never mentions %q", want)
 		}
 	}
-	if blogQuizV2AssetVer != "q11" {
-		t.Errorf("blogQuizV2AssetVer = %q, want q11", blogQuizV2AssetVer)
+	if blogQuizV2AssetVer != "q12" {
+		t.Errorf("blogQuizV2AssetVer = %q, want q12", blogQuizV2AssetVer)
 	}
 	if strings.Contains(blogQuizV2Script, "M12 2.6v3.1") {
 		t.Error("blogQuizV2Script still carries the old sun-ray gear icon path")
+	}
+}
+
+// TestQuizV2ScriptPinsTheMemoryContract pins the parts of this round that a reader would notice
+// immediately if they regressed: the three SRS keys and the absence of the removed fourth one, the
+// settings ids the memory panel is driven by, the defer bar's id, and the two endpoints that only
+// exist because the home screen needs them.
+//
+// It also re-runs the two static bans on the new markup: a backtick would truncate the Go raw
+// string, and rgba()/--line would break the three-track palette.
+//
+// TestQuizV2ScriptPinsTheMemoryContract 钉住这一轮里读者一眼就能察觉的部分：SRS 的三个键以及被
+// 删掉的第四个键的缺席、记忆面板依赖的设置项 id、顺延条的 id，以及两个只因首页需要才存在的端点。
+//
+// 它同时对新增标记重跑两条静态禁令：反引号会截断 Go 原始字符串，rgba() 与 --line 会破坏三轨配色。
+func TestQuizV2ScriptPinsTheMemoryContract(t *testing.T) {
+	for _, want := range []string{
+		// 三个键的文案与类名。
+		"'已掌握'", "'没把握'", "'运气好'",
+		"is-master", "is-warn", "is-guess",
+		// 设置面板新增的四项与它们的 id。
+		"qz-master-streak", "干净连对毕业次数",
+		"qz-r-target", "目标保持率",
+		"qz-fuzz-enabled", "复习间隔浮动",
+		"qz-shuffle-flashback", "回闪选项乱序",
+		"qz-timezone", "学习日时区",
+		"作答时间由服务器记录，修改手机时间无效",
+		// 首页顺延条与它调用的端点。
+		"qz-defer-bar", "qz-defer-btn", "延后到明日", "/defer",
+		// 记忆详情与预测。
+		"/forecast",
+		// 会话内回闪的两项新证据。
+		"flashbackSeq", "elapsedMs",
+		"qz-srs-explain", "依据",
+	} {
+		if !strings.Contains(blogQuizV2Script, want) {
+			t.Errorf("blogQuizV2Script never mentions %q", want)
+		}
+	}
+	/* 「4 天后再看」是终审删掉的键：它既不是「会」也不是「不会」，读者点它只能得到一句
+	   「4 天后复习」，而这句话本来就该由算法自己说。 */
+	for _, gone := range []string{"4 天后再看", "题后回闪重练"} {
+		if strings.Contains(blogQuizV2Script, gone) {
+			t.Errorf("blogQuizV2Script still carries the retired wording %q", gone)
+		}
+	}
+	if strings.Contains(blogQuizV2Script, "optionOrder") {
+		t.Error("blogQuizV2Script still shuffles the array and moves the old letters with it")
+	}
+	for _, want := range []string{"_dispToOrig", "_origToDisp", "dispLetters", "fnv1a", "sessionSeed"} {
+		if !strings.Contains(blogQuizV2Script, want) {
+			t.Errorf("blogQuizV2Script never mentions %q; the letter remap is missing", want)
+		}
+	}
+	// The two static bans, re-checked on the new markup.
+	if strings.Contains(blogQuizV2Script, "\x60") {
+		t.Fatal("blogQuizV2Script contains a backtick")
+	}
+	for _, banned := range []string{"rgba(", "--line"} {
+		if strings.Contains(blogQuizV2CSS, banned) {
+			t.Errorf("blogQuizV2CSS contains %q", banned)
+		}
+	}
+	for _, want := range []string{".qz-srs-act.is-warn", ".qz-srs-explain", ".qz-defer-bar"} {
+		if !strings.Contains(blogQuizV2CSS, want) {
+			t.Errorf("blogQuizV2CSS never styles %q", want)
+		}
 	}
 }

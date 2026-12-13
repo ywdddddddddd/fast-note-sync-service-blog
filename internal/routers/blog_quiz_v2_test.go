@@ -1115,7 +1115,12 @@ func TestBlogQuizV2RandomAnalyticsAndAIAdviceOverHTTP(t *testing.T) {
 		t.Fatal("new plan must default skipTomorrowOnFirstRight=true")
 	}
 
-	// First right answer skips tomorrow (4 天后复习); rating=5 adjust graduates immediately.
+	// First right answer skips tomorrow. The exact interval belongs to the scheduler — FSRS-5
+	// derives it from S0 and the profile's retention target — so this pins the rule rather than
+	// the number: the card must land at least two days out and must never say 明天复习.
+	//
+	// 第一次答对会跳过明天。确切的间隔属于调度器——FSRS-5 由 S0 与档案的目标保持率算出——因此这里
+	// 钉的是规则而不是那个数字：卡片必须落在至少两天之后，且绝不能是「明天复习」。
 	ansRec := quizDo(r, http.MethodPost, "/api/blog/quiz/answer",
 		`{"qid":"bq1","choice":"A","planId":"`+plan.PlanID+`"}`, cookie)
 	if ansRec.Code != http.StatusOK {
@@ -1123,10 +1128,22 @@ func TestBlogQuizV2RandomAnalyticsAndAIAdviceOverHTTP(t *testing.T) {
 	}
 	var ans dto.QuizAnswerResp
 	_ = json.Unmarshal(ansRec.Body.Bytes(), &ans)
-	if ans.SRS == nil || ans.SRS.NextLabel != "4 天后复习" {
-		t.Fatalf("first right answer SRS = %+v, want 4 天后复习", ans.SRS)
+	if ans.SRS == nil {
+		t.Fatalf("first right answer carried no card: %s", ansRec.Body.String())
+	}
+	if gap := ans.SRS.DueAt - ans.SRS.LastReviewAt; gap < 2*24*3600 {
+		t.Fatalf("first right answer scheduled %d seconds out (%q), want at least two days",
+			gap, ans.SRS.NextLabel)
+	}
+	if ans.SRS.NextLabel == "明天复习" {
+		t.Fatalf("first right answer still says 明天复习; skipTomorrowOnFirstRight was not applied")
 	}
 
+	// rating=5 graduates the card. The wording belongs to the scheduler ("已掌握，不再推送" in the
+	// v1 rollback, "已毕业，约 10 年后复习" under FSRS-5), so this pins the graduation itself.
+	//
+	// rating=5 让卡片毕业。措辞属于调度器（v1 回滚是「已掌握，不再推送」，FSRS-5 是
+	// 「已毕业，约 10 年后复习」），因此这里钉的是「已毕业」这件事本身。
 	adjRec := quizDo(r, http.MethodPost, "/api/blog/quiz/srs/adjust",
 		`{"qid":"bq2","rating":5}`, cookie)
 	if adjRec.Code != http.StatusOK {
@@ -1134,8 +1151,8 @@ func TestBlogQuizV2RandomAnalyticsAndAIAdviceOverHTTP(t *testing.T) {
 	}
 	var card dto.QuizSRSCardDTO
 	_ = json.Unmarshal(adjRec.Body.Bytes(), &card)
-	if card.NextLabel != "已掌握，不再推送" {
-		t.Fatalf("adjust rating=5 label = %q, want 已掌握，不再推送", card.NextLabel)
+	if card.State != 4 && !strings.Contains(card.NextLabel, "已掌握") && !strings.Contains(card.NextLabel, "已毕业") {
+		t.Fatalf("adjust rating=5 label = %q (state %d), want a graduated card", card.NextLabel, card.State)
 	}
 
 	// Analytics before AI is configured => aiEnabled=false, ai-advice => 503.
@@ -1565,5 +1582,218 @@ func TestBlogQuizV2StreamExplainResetSRSAndLeaderboardFields(t *testing.T) {
 	}
 	if !strings.Contains(hitRec.Body.String(), `"cached":true`) || !strings.Contains(hitRec.Body.String(), `"type":"done"`) {
 		t.Fatalf("sse cache hit body = %s", hitRec.Body.String())
+	}
+}
+
+// ── SRS detail, overflow deferral and the load forecast ─────────────────────────────────────
+
+// quizTestDueAt reads one card's due date straight from the user database.
+//
+// The only way to observe "GET /plans did not move this card" is to look at the row itself: a
+// handler that silently rewrote due_at would still answer 200 with a plausible plan body.
+//
+// quizTestDueAt 直接从用户库里读一张卡片的到期时间。
+//
+// 「GET /plans 没有动这张卡」唯一可观察的方式就是看那一行本身：一个悄悄改写 due_at 的处理器
+// 依然会带着一份看起来合理的计划体回答 200。
+func quizTestDueAt(t *testing.T, userPath, qid string) int64 {
+	t.Helper()
+	db, err := sql.Open(gosqlite.DriverName, quizTestDSN(userPath))
+	if err != nil {
+		t.Fatalf("open user db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	var due int64
+	if err := db.QueryRow(`SELECT due_at FROM quiz_srs_cards WHERE qid = ?`, qid).Scan(&due); err != nil {
+		t.Fatalf("read due_at for %s: %v", qid, err)
+	}
+	return due
+}
+
+// TestBlogQuizV2SRSDetailDeferAndForecastOverHTTP pins the three routes this round added and the
+// two answer fields that make them meaningful.
+//
+// What is asserted, and why each one is a real defect if it regresses:
+//
+//  1. GET /srs/:qid answers with a card and the history behind it. Without the history the next
+//     date is unexplainable, and the reader cannot tell a scheduling bug from their own answer.
+//  2. POST /plans/:id/defer accepts an EMPTY body. The home screen's button sends nothing at all,
+//     so a 400 here would make the deferral button dead on the one screen that needs it.
+//  3. GET /plans/:id/forecast clamps ?days= into 1..30 and defaults to 14.
+//  4. GET /plans does not silently rewrite due_at. A list endpoint that "tidies" the schedule is
+//     the failure mode this whole round exists to prevent.
+//  5. /answer accepts elapsedMs and flashbackSeq, and /srs/adjust accepts the semantic action.
+//
+// TestBlogQuizV2SRSDetailDeferAndForecastOverHTTP 钉住这一轮新增的三条路由，以及让它们有意义的
+// 两个作答字段。
+//
+// 每一条断言都对应一个真实的缺陷：
+//
+//  1. GET /srs/:qid 回答一张卡片及其背后的历史。没有历史，下次日期就无法解释，读者也分不清
+//     那是调度出错还是自己答成这样。
+//  2. POST /plans/:id/defer 接受**空请求体**。首页那个按钮什么都不发，因此这里一旦 400，
+//     顺延按钮就会在唯一需要它的那一屏上失效。
+//  3. GET /plans/:id/forecast 把 ?days= 夹进 1..30，默认 14。
+//  4. GET /plans 不会悄悄改写 due_at。一个「顺手整理调度」的列表端点，正是这一轮要防的事故。
+//  5. /answer 接受 elapsedMs 与 flashbackSeq，/srs/adjust 接受语义化的 action。
+func TestBlogQuizV2SRSDetailDeferAndForecastOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+	r, _, userPath := newQuizTestServer(t, []string{quizTestPassphrase}, bankPath)
+
+	rec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth",
+		`{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("auth = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	cookie := quizSessionCookie(t, rec)
+
+	// Every one of these routes is private: without the cookie they must all answer 401 rather
+	// than leaking a card or a schedule to an anonymous caller.
+	//
+	// 这些路由全部是私有的：没有 Cookie 时它们必须一律回答 401，而不是把卡片或调度泄露给匿名调用者。
+	for _, probe := range []struct{ method, path string }{
+		{http.MethodGet, "/api/blog/quiz/srs/bq1"},
+		{http.MethodGet, "/api/blog/quiz/plans/whatever/forecast"},
+		{http.MethodPost, "/api/blog/quiz/plans/whatever/defer"},
+	} {
+		anon := quizDo(r, probe.method, probe.path, "", nil)
+		if anon.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s without a cookie = %d, want 401", probe.method, probe.path, anon.Code)
+		}
+	}
+
+	rec = quizDo(r, http.MethodPost, "/api/blog/quiz/plans",
+		`{"name":"记忆详情计划","scope":{"banks":[],"subjects":[],"chapters":[]},`+
+			`"dailyNew":4,"dailyReview":1,"setActive":true}`, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create plan = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var plan dto.QuizPlanDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &plan); err != nil {
+		t.Fatalf("decode plan: %v", err)
+	}
+	if plan.PlanID == "" {
+		t.Fatalf("plan has no id: %s", rec.Body.String())
+	}
+
+	// One scheduled review, carrying the two fields the workbench now sends.
+	// 一次计划内复习，带上工作台现在会发的两个字段。
+	rec = quizDo(r, http.MethodPost, "/api/blog/quiz/answer",
+		`{"qid":"bq1","choice":"A","planId":"`+plan.PlanID+`","isSrs":true,`+
+			`"elapsedMs":2600,"flashbackSeq":0}`, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("answer = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var ans dto.QuizAnswerResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &ans); err != nil {
+		t.Fatalf("decode answer: %v", err)
+	}
+	if !ans.Correct || ans.SRS == nil {
+		t.Fatalf("answer = %+v, want a correct verdict with a card", ans)
+	}
+	if ans.NeedsRating || ans.FlashbackRejected {
+		t.Fatalf("answer = %+v, want neither needsRating nor flashbackRejected on a plain answer", ans)
+	}
+
+	// 1. The card plus its history.
+	rec = quizDo(r, http.MethodGet, "/api/blog/quiz/srs/bq1", "", cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("srs detail = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var detail dto.QuizSRSDetailDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode srs detail: %v", err)
+	}
+	if detail.Card == nil || detail.Card.QID != "bq1" {
+		t.Fatalf("srs detail card = %+v, want bq1", detail.Card)
+	}
+	if detail.CurrentR <= 0 || detail.CurrentR > 1 {
+		t.Errorf("currentR = %v, want a retrievability in (0,1]", detail.CurrentR)
+	}
+	if len(detail.Logs) == 0 {
+		t.Errorf("srs detail carries no review log; the history is what makes the next date explainable")
+	}
+
+	// 2. The deferral, with an empty body — the home screen's button sends nothing.
+	rec = quizDo(r, http.MethodPost, "/api/blog/quiz/plans/"+plan.PlanID+"/defer", "", cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("defer with an empty body = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var deferred dto.QuizPlanDeferResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &deferred); err != nil {
+		t.Fatalf("decode defer: %v", err)
+	}
+	if deferred.PlanID != plan.PlanID {
+		t.Fatalf("defer planId = %q, want %q", deferred.PlanID, plan.PlanID)
+	}
+	if deferred.DeferredCount < 0 {
+		t.Fatalf("defer deferredCount = %d, want >= 0", deferred.DeferredCount)
+	}
+
+	// An explicit keep is honoured, and a malformed body is still a 400.
+	rec = quizDo(r, http.MethodPost, "/api/blog/quiz/plans/"+plan.PlanID+"/defer", `{"keep":0}`, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("defer with keep=0 = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	rec = quizDo(r, http.MethodPost, "/api/blog/quiz/plans/"+plan.PlanID+"/defer", `{"keep":`, cookie)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("defer with a truncated body = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. The forecast, its default and its clamp.
+	rec = quizDo(r, http.MethodGet, "/api/blog/quiz/plans/"+plan.PlanID+"/forecast", "", cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("forecast = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var forecast dto.QuizPlanForecastResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &forecast); err != nil {
+		t.Fatalf("decode forecast: %v", err)
+	}
+	if forecast.Days != quizForecastDefaultDays {
+		t.Fatalf("forecast days = %d, want the %d-day default", forecast.Days, quizForecastDefaultDays)
+	}
+	if forecast.PlanID != plan.PlanID {
+		t.Fatalf("forecast planId = %q, want %q", forecast.PlanID, plan.PlanID)
+	}
+	rec = quizDo(r, http.MethodGet, "/api/blog/quiz/plans/"+plan.PlanID+"/forecast?days=99", "", cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("forecast days=99 = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	forecast = dto.QuizPlanForecastResp{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &forecast); err != nil {
+		t.Fatalf("decode clamped forecast: %v", err)
+	}
+	if forecast.Days != quizForecastMaxDays {
+		t.Fatalf("forecast days=99 = %d, want the %d-day cap", forecast.Days, quizForecastMaxDays)
+	}
+
+	// 4. Listing the plans must not move a single card.
+	// 4. 列出计划不该移动任何一张卡片。
+	before := quizTestDueAt(t, userPath, "bq1")
+	rec = quizDo(r, http.MethodGet, "/api/blog/quiz/plans", "", cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list plans = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if after := quizTestDueAt(t, userPath, "bq1"); after != before {
+		t.Fatalf("GET /plans moved due_at from %d to %d; listing a plan must never reschedule", before, after)
+	}
+
+	// 5. The semantic adjust the three SRS keys send.
+	// 5. 三个 SRS 键发出的语义化调整。
+	rec = quizDo(r, http.MethodPost, "/api/blog/quiz/srs/adjust",
+		`{"qid":"bq1","planId":"`+plan.PlanID+`","action":"guess","rating":2}`, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("srs adjust action=guess = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var card dto.QuizSRSCardDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil {
+		t.Fatalf("decode adjusted card: %v", err)
+	}
+	if card.QID != "bq1" {
+		t.Fatalf("adjusted card qid = %q, want bq1", card.QID)
 	}
 }

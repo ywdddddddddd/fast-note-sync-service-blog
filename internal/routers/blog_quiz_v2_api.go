@@ -92,6 +92,7 @@ func registerBlogQuizV2APIRoutes(r *gin.Engine, appContainer *app.App) {
 	// 作答。
 	api.POST("/answer", h.answer)
 	api.POST("/srs/adjust", h.adjustSRS)
+	api.GET("/srs/:qid", h.srsDetail)
 	api.POST("/meta", h.meta)
 	api.POST("/prefs", h.prefs)
 
@@ -105,6 +106,8 @@ func registerBlogQuizV2APIRoutes(r *gin.Engine, appContainer *app.App) {
 	api.GET("/plans/:id/queue", h.planQueue)
 	api.GET("/plans/:id/analytics", h.planAnalytics)
 	api.POST("/plans/:id/ai-advice", h.planAIAdvice)
+	api.POST("/plans/:id/defer", h.deferPlanOverflow)
+	api.GET("/plans/:id/forecast", h.planForecast)
 
 	// Mock exams.
 	// 模拟考场。
@@ -389,6 +392,33 @@ func (h quizAPI) adjustSRS(c *gin.Context) {
 	quizJSON(c, http.StatusOK, out)
 }
 
+// srsDetail returns one card together with the review history behind it.
+//
+// The history is what makes the next date explainable: a reader who is told "8 天后" and nothing
+// else has no way to tell a scheduling bug from their own answer, and the factor list is computed
+// per request rather than stored, so it can never drift from the card.
+//
+// srsDetail 返回一张卡片及其背后的复习历史。
+//
+// 历史正是「下次日期可解释」的来源：一个只被告知「8 天后」的读者，无法分辨那是调度出错还是
+// 自己答成这样；而因子列表按请求计算、不落库，因此永远不会与卡片本身不一致。
+func (h quizAPI) srsDetail(c *gin.Context) {
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	out, err := svc.GetSRSDetail(c.Request.Context(), profileID, c.Param("qid"))
+	if err != nil {
+		h.internal(c, "srs/detail", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
 // meta updates the three per-question switches: favourite, wrong book, private note.
 // meta 更新每题的三个开关：收藏、错题本、私人笔记。
 func (h quizAPI) meta(c *gin.Context) {
@@ -417,7 +447,17 @@ func (h quizAPI) meta(c *gin.Context) {
 }
 
 // prefs saves the reader's synced preferences.
+//
+// The whole blob is forwarded as it arrived: every preference lives in one JSON column, so a new
+// field (retention target, interval fuzz, flashback shuffle, study-day timezone, …) is saved by the
+// browser and read back by the scheduler without this handler ever learning its name. Field-level
+// validation belongs to the service, which is the only place that knows the legal ranges.
+//
 // prefs 保存读者跨端同步的偏好。
+//
+// 整块原样转发：所有偏好都存在同一个 JSON 列里，因此一个新字段（目标保持率、间隔浮动、回闪乱序、
+// 学习日时区……）由浏览器写入、由调度器读回，这个处理器从不需要知道它的名字。逐字段校验属于
+// 服务层——只有那里知道合法区间。
 func (h quizAPI) prefs(c *gin.Context) {
 	if !h.writeAllowed(c) {
 		return
@@ -653,6 +693,79 @@ func (h quizAPI) planAnalytics(c *gin.Context) {
 		return
 	}
 	out.AIEnabled = len(quizAIRoutes(h.app)) > 0
+	quizJSON(c, http.StatusOK, out)
+}
+
+// The forecast horizon the home screen asks for by default, and the widest one it may ask for.
+// The clamp lives here rather than in the service because it protects the query, not the schedule:
+// a hand-written ?days=100000 is a way to make the server count a hundred thousand days.
+//
+// 首页默认索取的预测区间，以及它最多能索取多宽。夹取放在这里而不是服务层，因为它保护的是查询
+// 而不是调度：一个手写的 ?days=100000 就是让服务端去数十万天的方法。
+const (
+	quizForecastDefaultDays = 14
+	quizForecastMaxDays     = 30
+)
+
+// deferPlanOverflow pushes today's overflow to tomorrow and answers with the refreshed plan.
+//
+// The body is optional on purpose. The home screen's button sends nothing at all — "defer the
+// overflow" is a complete instruction — so an empty request must succeed rather than 400. A reader
+// who wants to keep a few cards for today sends {"keep":N} and the service honours it.
+//
+// deferPlanOverflow 把今日溢出的复习顺延到明天，并回答刷新后的计划。
+//
+// 请求体刻意可选。首页那个按钮什么都不发——「把溢出顺延」本身就是一句完整的指令——因此空请求
+// 必须成功而不是 400。想留几张在今天做的读者发 {"keep":N}，服务层照办。
+func (h quizAPI) deferPlanOverflow(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	var in dto.QuizPlanDeferReq
+	if err := c.ShouldBindJSON(&in); err != nil && !errors.Is(err, io.EOF) {
+		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+		return
+	}
+	out, err := svc.DeferPlanOverflow(c.Request.Context(), profileID, c.Param("id"), in.Keep)
+	if err != nil {
+		h.internal(c, "plans/defer", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// planForecast returns the day-by-day review load of one plan, ?days= wide (default 14, capped 30).
+//
+// planForecast 返回某个计划逐日的复习负荷，宽度由 ?days= 决定（默认 14，上限 30）。
+func (h quizAPI) planForecast(c *gin.Context) {
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	days := quizIntParam(c.Query("days"))
+	if days <= 0 {
+		days = quizForecastDefaultDays
+	}
+	if days > quizForecastMaxDays {
+		days = quizForecastMaxDays
+	}
+	out, err := svc.GetPlanForecast(c.Request.Context(), profileID, c.Param("id"), days)
+	if err != nil {
+		h.internal(c, "plans/forecast", err)
+		return
+	}
 	quizJSON(c, http.StatusOK, out)
 }
 

@@ -98,3 +98,53 @@ func TestBlogQuizConfigYAMLTags(t *testing.T) {
 		t.Fatalf("AllQuizPassphrases = %#v", got)
 	}
 }
+
+// TestBlogQuizConfigEffectiveAlgoVersion pins the emergency rollback switch: only an explicit 1
+// selects the v1 scheduler, and everything else — unset, 2, or a typo — stays on FSRS-5.
+//
+// TestBlogQuizConfigEffectiveAlgoVersion 固定紧急回滚开关：只有显式的 1 才选择 v1 调度器，
+// 其余情况——未设置、2、或写错的值——都留在 FSRS-5。
+func TestBlogQuizConfigEffectiveAlgoVersion(t *testing.T) {
+	one, two, three := 1, 2, 3
+	cases := []struct {
+		name string
+		in   *int
+		want int
+	}{
+		{"unset", nil, 2},
+		{"v1 rollback", &one, 1},
+		{"v2", &two, 2},
+		{"unknown value", &three, 2},
+	}
+	for _, tc := range cases {
+		c := BlogConfig{QuizAlgoVersion: tc.in}
+		if got := c.EffectiveQuizAlgoVersion(); got != tc.want {
+			t.Fatalf("%s: EffectiveQuizAlgoVersion = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestBlogQuizConfigAlgoVersionYAML makes sure the key is readable under the documented name
+// and that an omitted key still reads as v2.
+//
+// TestBlogQuizConfigAlgoVersionYAML 确认该键能以文档记载的名字读入，且省略该键时仍读作 v2。
+func TestBlogQuizConfigAlgoVersionYAML(t *testing.T) {
+	var c BlogConfig
+	if err := yaml.Unmarshal([]byte("quiz-algo-version: 1\n"), &c); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got := c.EffectiveQuizAlgoVersion(); got != 1 {
+		t.Fatalf("quiz-algo-version: 1 => %d, want 1", got)
+	}
+
+	var empty BlogConfig
+	if err := yaml.Unmarshal([]byte("quiz-bank-path: x\n"), &empty); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if empty.QuizAlgoVersion != nil {
+		t.Fatalf("omitted key = %v, want nil", *empty.QuizAlgoVersion)
+	}
+	if got := empty.EffectiveQuizAlgoVersion(); got != 2 {
+		t.Fatalf("omitted key => %d, want 2", got)
+	}
+}

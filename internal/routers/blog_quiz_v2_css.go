@@ -848,6 +848,37 @@ html.dark .qz-textarea{color-scheme:dark}
 .qz-srs-act.is-guess:hover{
   background:color-mix(in srgb,var(--qz-warn) 24%,transparent);
 }
+/* 没把握：比「运气好」轻一档。它不是蒙的，是「知道一半」——语气上要让读者敢点它。 */
+.qz-srs-act.is-warn{
+  border-color:color-mix(in srgb,var(--qz-warn) 40%,var(--border));
+  background:color-mix(in srgb,var(--qz-warn) 8%,transparent);
+  color:var(--qz-warn);font-weight:600;
+}
+.qz-srs-act.is-warn:hover{
+  background:color-mix(in srgb,var(--qz-warn) 16%,transparent);
+}
+/* 因子分解：默认收起，点「依据」就地展开。一行一个因子，等宽数字，
+   读者因此能对上「保持率 R / 难度 D / S 饱和 / h / 浮动」与那个日期。 */
+.qz-srs-explain{
+  width:100%;display:flex;flex-wrap:wrap;gap:.3rem .45rem;
+  padding:.5rem .6rem;border-radius:.6rem;
+  background:color-mix(in srgb,var(--muted) 32%,transparent);
+  font-size:var(--qz-fs-1);line-height:1.6;color:var(--muted-foreground);
+  font-variant-numeric:tabular-nums;
+}
+.qz-srs-explain span{
+  padding:0 .4rem;border-radius:.35rem;
+  border:1px solid color-mix(in srgb,var(--foreground) 10%,transparent);
+}
+/* 今日到期超出每日配额时的顺延提示条：一句实话，一个出口。 */
+.qz-defer-bar{
+  display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;
+  margin:.85rem 0 0;padding:.6rem .8rem;border-radius:.75rem;
+  border:1px solid color-mix(in srgb,var(--qz-warn) 30%,var(--border));
+  background:var(--qz-warn-soft);
+  font-size:var(--qz-fs-2);line-height:1.6;
+}
+.qz-defer-bar .qz-btn{margin-left:auto}
 
 /* ── 私人笔记 ───────────────────────────────────────────────────────── */
 .qz-note{margin:.9rem 0 0;border-top:1px dashed var(--qz-rule);padding-top:.7rem}

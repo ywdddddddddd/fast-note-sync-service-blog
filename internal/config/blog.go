@@ -180,6 +180,20 @@ type BlogConfig struct {
 	// QuizAISelfVerify 开启刷题 AI 讲解的第二段自验证。未配置时为开：经过验证的讲解才是产品，
 	// 而不是可选项；想要更省钱的单段初稿必须显式关闭。
 	QuizAISelfVerify *bool `yaml:"quiz-ai-self-verify"`
+
+	// QuizAlgoVersion pins the SRS algorithm of the whole site. 2 (the default) is FSRS-5; 1 is
+	// the emergency rollback to the v1 scheduler, and any other value is read as 2.
+	//
+	// It exists as a site-level switch rather than a per-profile preference because a rollback
+	// is an operator decision made once, not something a reader should be able to pick — and a
+	// pointer lets an omitted key keep the v2 behaviour on a hand-edited config.
+	//
+	// QuizAlgoVersion 固定全站使用的 SRS 算法。2（默认）为 FSRS-5；1 表示紧急回滚到 v1 调度器，
+	// 其他值一律读作 2。
+	//
+	// 它做成站点级开关而不是按档案的偏好，因为回滚是运维一次性的决定，不该由读者自选；
+	// 用指针则使手工编辑删掉该键时仍保留 v2 行为。
+	QuizAlgoVersion *int `yaml:"quiz-algo-version"`
 }
 
 // QuizAISelfVerifyEnabled reports whether the AI explainer runs its verification pass.
@@ -191,6 +205,27 @@ type BlogConfig struct {
 // 未配置读作开启，使手工编辑删掉该键的配置仍保留「经过验证」的行为。
 func (b BlogConfig) QuizAISelfVerifyEnabled() bool {
 	return b.QuizAISelfVerify == nil || *b.QuizAISelfVerify
+}
+
+// EffectiveQuizAlgoVersion returns the SRS algorithm version the site runs: 1 only when the
+// operator explicitly asked for the v1 rollback, 2 (FSRS-5) otherwise.
+//
+// Any value other than 1 — unset, 2, or a typo such as 3 — reads as 2, so a bad config key can
+// never silently downgrade the scheduler.
+//
+// EffectiveQuizAlgoVersion 返回站点实际运行的 SRS 算法版本：仅当运维显式要求回滚 v1 时为 1，
+// 其余情况为 2（FSRS-5）。
+//
+// 除 1 以外的任何值——未设置、2、或像 3 这样的笔误——都读作 2，因此写错的配置键绝不会
+// 悄悄把调度器降级。
+func (b BlogConfig) EffectiveQuizAlgoVersion() int {
+	if b.QuizAlgoVersion == nil {
+		return 2
+	}
+	if *b.QuizAlgoVersion == 1 {
+		return 1
+	}
+	return 2
 }
 
 // DislikeBurst reports whether the dislike burst is enabled, defaulting to on.

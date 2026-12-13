@@ -41,6 +41,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	_ "time/tzdata"
 	"unicode"
 	"unicode/utf8"
 
@@ -160,6 +161,15 @@ type QuizV2Service struct {
 	// explainCalls 把同一道题的并发 AI 讲解请求合并成一次模型调用：第一个请求生成，其余等待并读取它的结果。
 	explainMu    sync.Mutex
 	explainCalls map[string]*qv2ExplainCall
+
+	// guardMu guards guards, the in-memory anti-cheat windows. They are deliberately not
+	// persisted: a restart must not be able to launder a paused session, and a window that
+	// outlives its 30 minutes is worthless anyway.
+	//
+	// guardMu 保护 guards，即内存里的防作弊窗口。它们刻意不落库：重启不该能洗白一个已暂停的
+	// 会话，而超过 30 分钟的窗口本来就没有意义。
+	guardMu sync.Mutex
+	guards  map[string]*qv2SessionGuard
 }
 
 // NewQuizV2Service builds the engine. The user database is opened (and created) eagerly so a
@@ -175,7 +185,8 @@ func NewQuizV2Service(cfg *config.BlogConfig, signSecret string, logger *zap.Log
 	if logger == nil {
 		logger = zap.NewNop()
 	}
-	s := &QuizV2Service{cfg: cfg, signSecret: signSecret, logger: logger}
+	s := &QuizV2Service{cfg: cfg, signSecret: signSecret, logger: logger,
+		guards: make(map[string]*qv2SessionGuard, 16)}
 	db, err := s.openUserDB()
 	if err != nil {
 		s.userErr = err
@@ -251,6 +262,11 @@ var qv2UserSchema = []string{
 		is_favorite         INTEGER NOT NULL DEFAULT 0,
 		note_text           TEXT    NOT NULL DEFAULT '',
 		updated_at          INTEGER NOT NULL DEFAULT 0,
+		best_streak         INTEGER NOT NULL DEFAULT 0,
+		last_streak_day     TEXT    NOT NULL DEFAULT '',
+		graduated_reason    TEXT    NOT NULL DEFAULT '',
+		clean_streak        INTEGER NOT NULL DEFAULT 0,
+		last_clean_at       INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (profile_id, qid)
 	)`,
 	`CREATE TABLE IF NOT EXISTS quiz_profile_daily_stats (
@@ -270,6 +286,17 @@ var qv2UserSchema = []string{
 		lapses         INTEGER NOT NULL DEFAULT 0,
 		due_at         INTEGER NOT NULL DEFAULT 0,
 		last_review_at INTEGER NOT NULL DEFAULT 0,
+		grade          INTEGER NOT NULL DEFAULT 0,
+		day_reps       INTEGER NOT NULL DEFAULT 0,
+		day_recovered  INTEGER NOT NULL DEFAULT 0,
+		day_ymd        TEXT    NOT NULL DEFAULT '',
+		day_failed     INTEGER NOT NULL DEFAULT 0,
+		last_interval  INTEGER NOT NULL DEFAULT 0,
+		overdue_days   INTEGER NOT NULL DEFAULT 0,
+		fuzz_pct       REAL    NOT NULL DEFAULT 0,
+		last_r         REAL    NOT NULL DEFAULT 0,
+		last_h         REAL    NOT NULL DEFAULT 0,
+		algo_ver       INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (profile_id, qid)
 	)`,
 	`CREATE TABLE IF NOT EXISTS quiz_plans (
@@ -351,6 +378,57 @@ var qv2UserSchema = []string{
 	// 排行榜按 updated_at 聚合整个档案；没有这个索引，每次请求都要按档案扫一遍全表。
 	`CREATE INDEX IF NOT EXISTS idx_quiz_user_state_profile_updated ON quiz_user_state (profile_id, updated_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_quiz_srs_due ON quiz_srs_cards (profile_id, due_at)`,
+	// quiz_review_log is the audit trail behind every scheduled review. It is append-only and
+	// carries a full before/after snapshot of the card plus the *Before copies of the state
+	// counters, which is what lets AdjustSRS replay a review instead of re-counting it.
+	//
+	// quiz_review_log 是每次调度复习背后的审计轨迹。它只追加，并携带卡片的完整前后快照，
+	// 外加状态计数的 *Before 副本——正是它使 AdjustSRS 能重放一次复习，而不是重新计数。
+	`CREATE TABLE IF NOT EXISTS quiz_review_log (
+		id                   TEXT    PRIMARY KEY,
+		profile_id           TEXT    NOT NULL,
+		qid                  TEXT    NOT NULL,
+		at                   INTEGER NOT NULL DEFAULT 0,
+		source               TEXT    NOT NULL DEFAULT '',
+		grade                INTEGER NOT NULL DEFAULT 0,
+		is_flashback         INTEGER NOT NULL DEFAULT 0,
+		state_before         INTEGER NOT NULL DEFAULT 0,
+		stability_before     REAL    NOT NULL DEFAULT 0,
+		difficulty_before    REAL    NOT NULL DEFAULT 0,
+		interval_before      INTEGER NOT NULL DEFAULT 0,
+		reps_before          INTEGER NOT NULL DEFAULT 0,
+		last_review_before   INTEGER NOT NULL DEFAULT 0,
+		clean_streak_before  INTEGER NOT NULL DEFAULT 0,
+		last_clean_at_before INTEGER NOT NULL DEFAULT 0,
+		overdue_days         INTEGER NOT NULL DEFAULT 0,
+		elapsed_days         INTEGER NOT NULL DEFAULT 0,
+		effective_days       INTEGER NOT NULL DEFAULT 0,
+		retention            REAL    NOT NULL DEFAULT 0,
+		h                    REAL    NOT NULL DEFAULT 0,
+		state_after          INTEGER NOT NULL DEFAULT 0,
+		stability_after      REAL    NOT NULL DEFAULT 0,
+		difficulty_after     REAL    NOT NULL DEFAULT 0,
+		interval_after       INTEGER NOT NULL DEFAULT 0,
+		fuzz_pct             REAL    NOT NULL DEFAULT 0,
+		elapsed_ms           INTEGER NOT NULL DEFAULT 0,
+		flags                INTEGER NOT NULL DEFAULT 0,
+		algo_ver             INTEGER NOT NULL DEFAULT 0
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_quiz_review_log_card ON quiz_review_log (profile_id, qid, at DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_quiz_review_log_recent ON quiz_review_log (profile_id, at DESC)`,
+	// quiz_algo_params is where a per-profile weight set would live if the site ever fits its
+	// own parameters. It is created now so that day needs no migration, and left empty because
+	// the shipped behaviour is the published default vector.
+	//
+	// quiz_algo_params 是站点将来若自拟合参数时按档案保存权重的地方。现在就建表，使那一天无需
+	// 迁移；保持为空，因为当前行为就是公开的默认权重向量。
+	`CREATE TABLE IF NOT EXISTS quiz_algo_params (
+		profile_id  TEXT    NOT NULL,
+		algo_ver    INTEGER NOT NULL DEFAULT 0,
+		params_json TEXT    NOT NULL DEFAULT '{}',
+		updated_at  INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (profile_id, algo_ver)
+	)`,
 	`CREATE INDEX IF NOT EXISTS idx_quiz_plans_active ON quiz_plans (profile_id, is_active)`,
 	`CREATE INDEX IF NOT EXISTS idx_quiz_plan_logs_day ON quiz_plan_daily_logs (profile_id, day_ymd)`,
 	`CREATE INDEX IF NOT EXISTS idx_quiz_exam_created ON quiz_exam_sessions (profile_id, created_at)`,
@@ -424,20 +502,22 @@ func (s *QuizV2Service) openUserDB() (*sql.DB, error) {
 	return db, nil
 }
 
-// qv2EnsureUserSchema idempotently adds missing behavior columns onto legacy quiz_user_state
-// tables and ensures quiz_profile_daily_stats exists, guaranteeing zero data loss on upgrade.
+// qv2EnsureColumn adds one column to an existing table when it is missing. It is the only
+// migration primitive the user database needs: PRAGMA table_info is an O(1) catalogue read,
+// ALTER TABLE ... ADD COLUMN with a NOT NULL DEFAULT is an O(1) metadata change in SQLite, and
+// running the pair again is a no-op. That combination is what makes an upgrade lossless on a
+// database that already holds a reader's whole history.
 //
-// qv2EnsureUserSchema 幂等补齐老版本 quiz_user_state 缺失的行为统计列并创建每日统计表，
-// 保证老数据库 100% 零数据丢失平滑升级。
-func qv2EnsureUserSchema(db *sql.DB) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(quiz_user_state)`)
+// qv2EnsureColumn 在列缺失时给既有表加一列。它是用户库唯一需要的迁移原语：PRAGMA table_info
+// 是 O(1) 的目录读取，带 NOT NULL DEFAULT 的 ALTER TABLE ... ADD COLUMN 在 SQLite 里是 O(1) 的
+// 元数据变更，而把这对操作再跑一遍是空操作。正是这个组合使一个已经装着读者全部历史的数据库
+// 能够零丢失升级。
+func qv2EnsureColumn(ctx context.Context, db *sql.DB, table, col, ddl string) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
 	if err != nil {
 		return err
 	}
-	cols := make(map[string]bool, 16)
+	found := false
 	for rows.Next() {
 		var cid int
 		var name, colType string
@@ -448,35 +528,98 @@ func qv2EnsureUserSchema(db *sql.DB) error {
 			rows.Close()
 			return err
 		}
-		cols[strings.ToLower(name)] = true
+		if strings.EqualFold(name, col) {
+			found = true
+		}
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
 		return err
 	}
 	rows.Close()
+	if found {
+		return nil
+	}
+	_, err = db.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN `+col+` `+ddl)
+	return err
+}
 
-	for _, col := range []string{
-		"dont_know_count",
-		"partial_count",
-		"guessed_count",
-		"direct_master_count",
+// qv2EnsureUserSchema brings a user database of any age up to the current shape without losing
+// a single row: it adds the FSRS-5 bookkeeping columns to quiz_srs_cards, the streak columns to
+// quiz_user_state, creates quiz_review_log and quiz_algo_params, and backfills the one value
+// that can be derived from data that already exists (last_interval).
+//
+// algo_ver is deliberately *not* backfilled: 0 means "written before FSRS-5 existed", which is
+// exactly what the operator needs to know when deciding whether to trust an old due date.
+//
+// qv2EnsureUserSchema 把任何年代的用户库升到当前形状而不丢一行：给 quiz_srs_cards 补 FSRS-5
+// 记账列、给 quiz_user_state 补连击列、建 quiz_review_log 与 quiz_algo_params，并回填唯一
+// 一个能从既有数据推导出来的值（last_interval）。
+//
+// algo_ver 刻意不回填：0 表示「在 FSRS-5 存在之前写入」，而这正是运维判断一个旧到期日是否
+// 可信时需要知道的事。
+func qv2EnsureUserSchema(db *sql.DB) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	for _, col := range []struct{ name, ddl string }{
+		{"grade", "INTEGER NOT NULL DEFAULT 0"},
+		{"day_reps", "INTEGER NOT NULL DEFAULT 0"},
+		{"day_recovered", "INTEGER NOT NULL DEFAULT 0"},
+		{"day_ymd", "TEXT NOT NULL DEFAULT ''"},
+		{"day_failed", "INTEGER NOT NULL DEFAULT 0"},
+		{"last_interval", "INTEGER NOT NULL DEFAULT 0"},
+		{"overdue_days", "INTEGER NOT NULL DEFAULT 0"},
+		{"fuzz_pct", "REAL NOT NULL DEFAULT 0"},
+		{"last_r", "REAL NOT NULL DEFAULT 0"},
+		{"last_h", "REAL NOT NULL DEFAULT 0"},
+		{"algo_ver", "INTEGER NOT NULL DEFAULT 0"},
 	} {
-		if !cols[col] {
-			if _, err := db.ExecContext(ctx,
-				`ALTER TABLE quiz_user_state ADD COLUMN `+col+` INTEGER NOT NULL DEFAULT 0`); err != nil {
-				return err
-			}
+		if err := qv2EnsureColumn(ctx, db, "quiz_srs_cards", col.name, col.ddl); err != nil {
+			return err
 		}
 	}
 
-	_, err = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS quiz_profile_daily_stats (
-		profile_id    TEXT    NOT NULL,
-		day_ymd       TEXT    NOT NULL,
-		attempts      INTEGER NOT NULL DEFAULT 0,
-		correct_count INTEGER NOT NULL DEFAULT 0,
-		PRIMARY KEY (profile_id, day_ymd)
-	)`)
+	for _, col := range []struct{ name, ddl string }{
+		{"dont_know_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"partial_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"guessed_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"direct_master_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"best_streak", "INTEGER NOT NULL DEFAULT 0"},
+		{"last_streak_day", "TEXT NOT NULL DEFAULT ''"},
+		{"graduated_reason", "TEXT NOT NULL DEFAULT ''"},
+		{"clean_streak", "INTEGER NOT NULL DEFAULT 0"},
+		{"last_clean_at", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if err := qv2EnsureColumn(ctx, db, "quiz_user_state", col.name, col.ddl); err != nil {
+			return err
+		}
+	}
+
+	// The two new tables and their indexes are created from the same statements a fresh
+	// database uses, so there is exactly one definition of each.
+	//
+	// 两张新表及其索引用与新库完全相同的语句创建，因此每张表只有一个定义。
+	for _, stmt := range qv2UserSchema {
+		if !strings.Contains(stmt, "quiz_review_log") && !strings.Contains(stmt, "quiz_algo_params") &&
+			!strings.Contains(stmt, "quiz_profile_daily_stats") {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+
+	// Backfill only what the existing columns can prove: a card reviewed at least a day before
+	// it fell due was given that many days. Cards whose due_at is at or before last_review_at
+	// are left at 0 rather than guessed at.
+	//
+	// 只回填既有列能证明的东西：一张在到期前至少一天被复习过的卡片，当时得到的间隔就是那么多天。
+	// due_at 不晚于 last_review_at 的卡片保持 0，而不是去猜。
+	_, err := db.ExecContext(ctx,
+		`UPDATE quiz_srs_cards
+		    SET last_interval = MIN(3650, CAST((due_at - last_review_at) / 86400 AS INTEGER))
+		  WHERE last_interval = 0 AND last_review_at > 0 AND due_at > last_review_at`)
 	return err
 }
 
@@ -1588,19 +1731,64 @@ func qv2Today(now int64) string {
 	return time.Unix(now, 0).Format(qv2DayLayout)
 }
 
-// qv2StudyDayBounds resolves the active study-day key (YYYY-MM-DD), its start unix timestamp,
-// and the next rollover unix timestamp for a profile's local refreshHour (clamped to 0..6).
+// qv2StudyDayBoundsInTZ resolves the active study-day key (YYYY-MM-DD), its start unix
+// timestamp and the next rollover unix timestamp for a profile's local refreshHour in its own
+// IANA timezone.
 //
-// qv2StudyDayBounds 根据账号的刷新小时（夹取 0..6，如 2 代表 02:00）计算当前所属学习日、
-// 学习日起始时间戳与下一个刷新时间戳。
-func qv2StudyDayBounds(nowUnix int64, refreshHour int) (dayYmd string, dayStart int64, nextRefresh int64) {
+// The zone matters because "today" is a wall-clock notion: a reader in Shanghai and a reader in
+// Berlin must each get their own day, and a name (not an offset) is what makes a daylight
+// saving transition land on the right hour. An unknown or empty name falls back to
+// Asia/Shanghai — the product's default — rather than to the server's local zone, so a
+// container running in UTC cannot silently shift everybody's day by eight hours.
+//
+// The next boundary is computed by adding one calendar day in the zone, not 86400 seconds: on
+// the two days a year a zone shifts its clocks, a day is 23 or 25 hours long.
+//
+// qv2StudyDayBoundsInTZ 按账号自己的 IANA 时区与刷新小时（夹取 0..6，如 2 代表 02:00）计算
+// 当前所属学习日、学习日起始时间戳与下一个刷新时间戳。
+//
+// 时区很关键，因为「今天」是墙上时钟的概念：上海的读者与柏林的读者必须各自得到自己的那一天，
+// 而用名字（不是偏移量）才能让夏令时切换落在正确的小时上。未知或空名字回退到产品默认的
+// Asia/Shanghai，而不是服务器本地时区，使一个跑在 UTC 的容器无法悄悄把所有人的一天挪八小时。
+//
+// 下一个边界按时区加一个日历日算出，而不是加 86400 秒：在一年中时区拨钟的那两天，一天是
+// 23 或 25 小时。
+func qv2StudyDayBoundsInTZ(nowUnix int64, refreshHour int, tz string) (dayYmd string, dayStart int64, nextRefresh int64) {
 	refreshHour = qv2ClampInt(refreshHour, 0, 6)
-	t := time.Unix(nowUnix, 0)
+	loc := qv2LoadLocation(tz)
+	t := time.Unix(nowUnix, 0).In(loc)
 	shifted := t.Add(-time.Duration(refreshHour) * time.Hour)
 	dayYmd = shifted.Format(qv2DayLayout)
-	dayStart = time.Date(shifted.Year(), shifted.Month(), shifted.Day(), refreshHour, 0, 0, 0, t.Location()).Unix()
-	nextRefresh = dayStart + 86400
+	dayStart = time.Date(shifted.Year(), shifted.Month(), shifted.Day(), refreshHour, 0, 0, 0, loc).Unix()
+	nextRefresh = time.Date(shifted.Year(), shifted.Month(), shifted.Day()+1, refreshHour, 0, 0, 0, loc).Unix()
 	return dayYmd, dayStart, nextRefresh
+}
+
+// qv2StudyDayBounds is the timezone-less form kept for the v1 rollback path and for callers
+// that have no profile in hand. An empty zone means the server's local zone, which is what the
+// v1 scheduler always assumed.
+//
+// qv2StudyDayBounds 是无时区的形式，留给 v1 回滚路径与手里没有档案的调用方。空时区表示
+// 服务器本地时区，这正是 v1 调度器一直假定的事。
+func qv2StudyDayBounds(nowUnix int64, refreshHour int) (dayYmd string, dayStart int64, nextRefresh int64) {
+	return qv2StudyDayBoundsInTZ(nowUnix, refreshHour, "")
+}
+
+// qv2LoadLocation resolves an IANA zone name, falling back to Asia/Shanghai. The tzdata package
+// is embedded (see the blank import) so this works in a scratch container that ships no zoneinfo.
+//
+// qv2LoadLocation 解析 IANA 时区名，回退到 Asia/Shanghai。tzdata 包已内嵌（见空导入），
+// 因此在一个不带 zoneinfo 的精简容器里也能工作。
+func qv2LoadLocation(tz string) *time.Location {
+	if name := strings.TrimSpace(tz); name != "" {
+		if loc, err := time.LoadLocation(name); err == nil {
+			return loc
+		}
+	}
+	if name := strings.TrimSpace(tz); name == "" {
+		return time.Local
+	}
+	return time.FixedZone("CST", 8*3600)
 }
 
 // qv2ClampInt bounds v to [lo, hi].
@@ -1924,16 +2112,14 @@ func (s *QuizV2Service) qv2LoadSnapshot(ctx context.Context, profileID string) (
 
 	now := time.Now().Unix()
 	rows, err = db.QueryContext(ctx,
-		`SELECT qid, state, stability, difficulty, reps, lapses, due_at, last_review_at
-		   FROM quiz_srs_cards WHERE profile_id = ?`, profileID)
+		`SELECT `+qv2CardCols+` FROM quiz_srs_cards WHERE profile_id = ?`, profileID)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var qid string
 		var c FSRSCard
-		if err := rows.Scan(&qid, &c.State, &c.Stability, &c.Difficulty, &c.Reps,
-			&c.Lapses, &c.DueAt, &c.LastReviewAt); err != nil {
+		if err := qv2ScanCard(rows, &qid, &c); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -1967,7 +2153,10 @@ func (s *QuizV2Service) qv2LoadStates(ctx context.Context, profileID string, qid
 		q := `SELECT qid, status, last_choice, last_correct, attempt_count, wrong_count,
 		             streak_correct, COALESCE(dont_know_count, 0), COALESCE(partial_count, 0),
 		             COALESCE(guessed_count, 0), COALESCE(direct_master_count, 0),
-		             is_wrong_book, is_favorite, note_text, updated_at
+		             is_wrong_book, is_favorite, note_text, updated_at,
+		             COALESCE(best_streak, 0), COALESCE(last_streak_day, ''),
+		             COALESCE(graduated_reason, ''), COALESCE(clean_streak, 0),
+		             COALESCE(last_clean_at, 0)
 		        FROM quiz_user_state WHERE profile_id = ? AND qid IN ` + qv2In(len(chunk))
 		args := append([]any{profileID}, qv2AnyStrings(chunk)...)
 		rows, err := db.QueryContext(ctx, q, args...)
@@ -1979,7 +2168,9 @@ func (s *QuizV2Service) qv2LoadStates(ctx context.Context, profileID string, qid
 			var lastCorrect, wrong, fav int
 			if err := rows.Scan(&st.QID, &st.Status, &st.LastChoice, &lastCorrect, &st.AttemptCount,
 				&st.WrongCount, &st.StreakCorrect, &st.DontKnowCount, &st.PartialCount,
-				&st.GuessedCount, &st.DirectMasterCount, &wrong, &fav, &st.NoteText, &st.UpdatedAt); err != nil {
+				&st.GuessedCount, &st.DirectMasterCount, &wrong, &fav, &st.NoteText, &st.UpdatedAt,
+				&st.BestStreak, &st.LastStreakDay, &st.GraduatedReason, &st.CleanStreak,
+				&st.LastCleanAt); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -2023,8 +2214,9 @@ func (s *QuizV2Service) qv2SaveState(ctx context.Context, profileID string, st d
 		`INSERT INTO quiz_user_state
 		   (profile_id, qid, status, last_choice, last_correct, attempt_count, wrong_count,
 		    streak_correct, dont_know_count, partial_count, guessed_count, direct_master_count,
-		    is_wrong_book, is_favorite, note_text, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		    is_wrong_book, is_favorite, note_text, updated_at,
+		    best_streak, last_streak_day, graduated_reason, clean_streak, last_clean_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(profile_id, qid) DO UPDATE SET
 		   status = excluded.status,
 		   last_choice = excluded.last_choice,
@@ -2039,12 +2231,36 @@ func (s *QuizV2Service) qv2SaveState(ctx context.Context, profileID string, st d
 		   is_wrong_book = excluded.is_wrong_book,
 		   is_favorite = excluded.is_favorite,
 		   note_text = excluded.note_text,
-		   updated_at = excluded.updated_at`,
+		   updated_at = excluded.updated_at,
+		   best_streak = excluded.best_streak,
+		   last_streak_day = excluded.last_streak_day,
+		   graduated_reason = excluded.graduated_reason,
+		   clean_streak = excluded.clean_streak,
+		   last_clean_at = excluded.last_clean_at`,
 		profileID, st.QID, st.Status, st.LastChoice, qv2BoolToInt(st.LastCorrect),
 		st.AttemptCount, st.WrongCount, st.StreakCorrect,
 		st.DontKnowCount, st.PartialCount, st.GuessedCount, st.DirectMasterCount,
-		qv2BoolToInt(st.IsWrongBook), qv2BoolToInt(st.IsFavorite), st.NoteText, st.UpdatedAt)
+		qv2BoolToInt(st.IsWrongBook), qv2BoolToInt(st.IsFavorite), st.NoteText, st.UpdatedAt,
+		st.BestStreak, st.LastStreakDay, st.GraduatedReason, st.CleanStreak, st.LastCleanAt)
 	return err
+}
+
+// qv2CardCols is the shared select list for a memory card. Column order matches qv2ScanCard
+// exactly; the two must be edited together.
+//
+// qv2CardCols 是记忆卡片的共用选择列表。列顺序与 qv2ScanCard 严格一致，两者必须一起修改。
+const qv2CardCols = `qid, state, stability, difficulty, reps, lapses, due_at, last_review_at,
+	COALESCE(grade, 0), COALESCE(day_reps, 0), COALESCE(day_recovered, 0), COALESCE(day_ymd, ''),
+	COALESCE(day_failed, 0), COALESCE(last_interval, 0), COALESCE(overdue_days, 0),
+	COALESCE(fuzz_pct, 0), COALESCE(last_r, 0), COALESCE(last_h, 0), COALESCE(algo_ver, 0)`
+
+// qv2ScanCard reads one row of qv2CardCols into a card.
+//
+// qv2ScanCard 把 qv2CardCols 的一行读进一张卡片。
+func qv2ScanCard(sc qv2Scanner, qid *string, c *FSRSCard) error {
+	return sc.Scan(qid, &c.State, &c.Stability, &c.Difficulty, &c.Reps, &c.Lapses,
+		&c.DueAt, &c.LastReviewAt, &c.Grade, &c.DayReps, &c.DayRecovered, &c.DayYmd,
+		&c.DayFailed, &c.LastInterval, &c.OverdueDays, &c.FuzzPct, &c.LastR, &c.LastH, &c.AlgoVer)
 }
 
 // qv2LoadCards loads the memory cards for one page of questions.
@@ -2060,8 +2276,7 @@ func (s *QuizV2Service) qv2LoadCards(ctx context.Context, profileID string, qids
 		return nil, err
 	}
 	for _, chunk := range qv2Chunks(qids, qv2ChunkSize) {
-		q := `SELECT qid, state, stability, difficulty, reps, lapses, due_at, last_review_at
-		        FROM quiz_srs_cards WHERE profile_id = ? AND qid IN ` + qv2In(len(chunk))
+		q := `SELECT ` + qv2CardCols + ` FROM quiz_srs_cards WHERE profile_id = ? AND qid IN ` + qv2In(len(chunk))
 		args := append([]any{profileID}, qv2AnyStrings(chunk)...)
 		rows, err := db.QueryContext(ctx, q, args...)
 		if err != nil {
@@ -2070,8 +2285,7 @@ func (s *QuizV2Service) qv2LoadCards(ctx context.Context, profileID string, qids
 		for rows.Next() {
 			var qid string
 			var c FSRSCard
-			if err := rows.Scan(&qid, &c.State, &c.Stability, &c.Difficulty, &c.Reps,
-				&c.Lapses, &c.DueAt, &c.LastReviewAt); err != nil {
+			if err := qv2ScanCard(rows, &qid, &c); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -2099,9 +2313,9 @@ func (s *QuizV2Service) qv2LoadCard(ctx context.Context, profileID, qid string) 
 	return m[qid], nil
 }
 
-// qv2SaveCard upserts one memory card.
+// qv2SaveCard upserts one memory card, including every FSRS-5 bookkeeping column.
 //
-// qv2SaveCard 写入一张记忆卡片（存在则更新）。
+// qv2SaveCard 写入一张记忆卡片（存在则更新），包含全部 FSRS-5 记账列。
 func (s *QuizV2Service) qv2SaveCard(ctx context.Context, profileID, qid string, c FSRSCard) error {
 	db, err := s.user()
 	if err != nil {
@@ -2109,8 +2323,10 @@ func (s *QuizV2Service) qv2SaveCard(ctx context.Context, profileID, qid string, 
 	}
 	_, err = db.ExecContext(ctx,
 		`INSERT INTO quiz_srs_cards
-		   (profile_id, qid, state, stability, difficulty, reps, lapses, due_at, last_review_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		   (profile_id, qid, state, stability, difficulty, reps, lapses, due_at, last_review_at,
+		    grade, day_reps, day_recovered, day_ymd, day_failed, last_interval, overdue_days,
+		    fuzz_pct, last_r, last_h, algo_ver)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(profile_id, qid) DO UPDATE SET
 		   state = excluded.state,
 		   stability = excluded.stability,
@@ -2118,25 +2334,54 @@ func (s *QuizV2Service) qv2SaveCard(ctx context.Context, profileID, qid string, 
 		   reps = excluded.reps,
 		   lapses = excluded.lapses,
 		   due_at = excluded.due_at,
-		   last_review_at = excluded.last_review_at`,
-		profileID, qid, c.State, c.Stability, c.Difficulty, c.Reps, c.Lapses, c.DueAt, c.LastReviewAt)
+		   last_review_at = excluded.last_review_at,
+		   grade = excluded.grade,
+		   day_reps = excluded.day_reps,
+		   day_recovered = excluded.day_recovered,
+		   day_ymd = excluded.day_ymd,
+		   day_failed = excluded.day_failed,
+		   last_interval = excluded.last_interval,
+		   overdue_days = excluded.overdue_days,
+		   fuzz_pct = excluded.fuzz_pct,
+		   last_r = excluded.last_r,
+		   last_h = excluded.last_h,
+		   algo_ver = excluded.algo_ver`,
+		profileID, qid, c.State, c.Stability, c.Difficulty, c.Reps, c.Lapses, c.DueAt, c.LastReviewAt,
+		c.Grade, c.DayReps, c.DayRecovered, c.DayYmd, c.DayFailed, c.LastInterval, c.OverdueDays,
+		c.FuzzPct, c.LastR, c.LastH, c.AlgoVer)
 	return err
 }
 
-// qv2CardDTO converts a card to its wire form with the human interval label.
+// qv2CardDTO converts a card to its wire form with the human interval label. nextRefresh is the
+// profile's next study-day boundary, so "明天复习" is aligned on the day the reader will
+// actually study rather than on 24 hours from this second.
 //
-// qv2CardDTO 把卡片转成传输形态，并附上人话间隔标签。
-func qv2CardDTO(qid string, c FSRSCard, now int64) *dto.QuizSRSCardDTO {
+// qv2CardDTO 把卡片转成传输形态，并附上人话间隔标签。nextRefresh 是账号的下一个学习日边界，
+// 因此「明天复习」对齐到读者真正会学习的那一天，而不是此刻起 24 小时。
+func qv2CardDTO(qid string, c FSRSCard, now, nextRefresh int64) *dto.QuizSRSCardDTO {
 	return &dto.QuizSRSCardDTO{
-		QID:          qid,
-		State:        c.State,
-		Stability:    qv2Round2(c.Stability),
-		Difficulty:   qv2Round2(c.Difficulty),
-		Reps:         c.Reps,
-		Lapses:       c.Lapses,
-		DueAt:        c.DueAt,
-		LastReviewAt: c.LastReviewAt,
-		NextLabel:    FormatNextInterval(now, c.DueAt),
+		QID:             qid,
+		State:           c.State,
+		Stability:       qv2Round2(c.Stability),
+		Difficulty:      qv2Round2(c.Difficulty),
+		Reps:            c.Reps,
+		Lapses:          c.Lapses,
+		DueAt:           c.DueAt,
+		LastReviewAt:    c.LastReviewAt,
+		NextLabel:       FormatNextIntervalV2(now, c.DueAt, nextRefresh),
+		Grade:           c.Grade,
+		DayReps:         c.DayReps,
+		DayRecovered:    c.DayRecovered,
+		DayYmd:          c.DayYmd,
+		DayFailed:       c.DayFailed,
+		LastInterval:    c.LastInterval,
+		OverdueDays:     c.OverdueDays,
+		FuzzPct:         qv2Round2(c.FuzzPct),
+		LastR:           qv2Round2(c.LastR),
+		LastH:           qv2Round2(c.LastH),
+		AlgoVer:         c.AlgoVer,
+		GraduatedReason: c.GraduatedReason,
+		Explain:         c.Explain,
 	}
 }
 
@@ -2279,6 +2524,8 @@ func (s *QuizV2Service) qv2Decorate(ctx context.Context, profileID string, rows 
 		return nil, err
 	}
 	now := time.Now().Unix()
+	prefs := s.qv2ProfileSchedulePrefs(ctx, profileID)
+	_, _, nextRefresh := qv2StudyDayBoundsInTZ(now, prefs.RefreshHour, prefs.Timezone)
 	out := make([]dto.QuizQuestionDTO, 0, len(rows))
 	for _, r := range rows {
 		q := qv2QuestionDTO(r, groups)
@@ -2287,7 +2534,7 @@ func (s *QuizV2Service) qv2Decorate(ctx context.Context, profileID string, rows 
 			q.UserState = &stCopy
 		}
 		if c, ok := cards[r.QID]; ok {
-			q.SRS = qv2CardDTO(r.QID, c, now)
+			q.SRS = qv2CardDTO(r.QID, c, now, nextRefresh)
 		}
 		if _, ok := explained[r.QID]; ok {
 			q.HasAIExplain = true
@@ -2673,6 +2920,59 @@ func (s *QuizV2Service) qv2ApplyAnswer(ctx context.Context, profileID, qid, choi
 //
 // SubmitAnswer 判一道练习作答。判定在这里算出，从不采信客户端：浏览器可以说它选了什么，
 // 但不能说它是否答对。
+// qv2MaxFlashbacksPerDay is the server-side cap on same-sitting re-flashes of one card. Three
+// is enough to rescue a card that slipped during the sitting and few enough that a forged queue
+// cannot grind a card's difficulty down by repetition.
+//
+// qv2MaxFlashbacksPerDay 是服务端对同一张卡片当轮回闪次数的上限。三次足以救回一张在自习中
+// 滑落的卡片，又少到伪造的队列无法靠重复把卡片的难度磨低。
+const qv2MaxFlashbacksPerDay = 3
+
+// qv2GradeFromRating folds the five FSRS ratings the browser sends onto the six business grades.
+//
+// qv2GradeFromRating 把浏览器发来的五档 FSRS 评分折成六档业务评分。
+func qv2GradeFromRating(rating int) int {
+	switch rating {
+	case FSRSRatingAgain:
+		return GradeAgain
+	case FSRSRatingHard:
+		return GradeGuess
+	case FSRSRatingGood:
+		return GradeGood
+	case FSRSRatingEasy:
+		return GradeEasy
+	case FSRSRatingMastered:
+		return GradeMastered
+	default:
+		return GradeGood
+	}
+}
+
+// SubmitAnswer grades one practice answer. The verdict is computed here, never taken from the
+// client: the browser may say what it picked, it may not say whether it was right.
+//
+// The order of the steps is the contract:
+//
+//  1. An ungraded subjective answer is a request for the model answer, not an answer (P-02).
+//  2. The per-day counters are reset when the card belongs to an earlier study day (trap 2).
+//  3. The server refuses a fourth flashback of the same card in one day (M6).
+//  4. `now` is always the server's clock, and the anti-cheat window is fed from it (M5).
+//  5. The card is scheduled, and only then is graduation judged — a clean streak may only
+//     retire a card the scheduler itself just decided is worth at least a week (trap 4.1).
+//  6. One review-log row is appended for every graded answer, including a refused-later one.
+//
+// SubmitAnswer 判一道练习作答。判定在这里算出，从不采信客户端：浏览器可以说它选了什么，
+// 但不能说它是否答对。
+//
+// 步骤顺序就是契约：
+//
+//  1. 未评分的主观题是在要参考答案，不是作答（P-02）。
+//  2. 卡片属于更早的学习日时，按日计数被重置（陷阱 2）。
+//  3. 服务端拒绝同一张卡片一天内的第四次回闪（M6）。
+//  4. `now` 永远是服务端时钟，防作弊窗口由它驱动（M5）。
+//  5. 先调度卡片，之后才判毕业——全对连击只能让调度器自己刚判定「至少值一周」的卡片退役
+//     （陷阱 4.1）。
+//  6. 每一次判分作答都追加一条复习日志，包括之后被拒绝的那种。
 func (s *QuizV2Service) SubmitAnswer(ctx context.Context, profileID string, req dto.QuizAnswerReq) (*dto.QuizAnswerResp, error) {
 	profileID = strings.TrimSpace(profileID)
 	if profileID == "" {
@@ -2692,20 +2992,42 @@ func (s *QuizV2Service) SubmitAnswer(ctx context.Context, profileID string, req 
 		rating = 0
 	}
 	action := strings.ToLower(strings.TrimSpace(req.Action))
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	// Recite mode shows the answer first and asks the reader to grade themselves, so even an
 	// objective question is judged by the rating there rather than by a selection.
 	//
 	// 背诵模式先给答案、由读者自评，因此在那个模式下连客观题也按评分判定，而不是按选择判定。
-	recite := strings.EqualFold(strings.TrimSpace(req.Mode), "recite")
+	recite := mode == "recite"
 	objective := !recite && !qv2IsSubjective(q.QMode, q.TypeStr)
 
+	// P-02: nothing is written for an ungraded subjective answer. Counting it would fill the
+	// wrong book and burn a daily quota on a question the reader has not answered yet.
+	//
+	// P-02：未评分的主观题不写任何表。计进去会塞满错题本，并在一道读者还没作答的题上
+	// 消耗每日配额。
+	if !objective && action == "" && rating == 0 {
+		st := dto.QuizUserStateDTO{QID: qid}
+		if prev, loadErr := s.qv2LoadState(ctx, profileID, qid); loadErr == nil && prev != nil {
+			st = *prev
+		}
+		return &dto.QuizAnswerResp{
+			QID:           qid,
+			CorrectAnswer: q.Answer,
+			UserState:     st,
+			NeedsRating:   true,
+		}, nil
+	}
+
 	var correct bool
+	var grade int
 	switch action {
 	case "dont_know":
 		correct = false
+		grade = GradeAgain
 		rating = FSRSRatingAgain
 	case "partial":
 		correct = false
+		grade = GradePartial
 		rating = FSRSRatingHard
 	default:
 		action = ""
@@ -2720,21 +3042,20 @@ func (s *QuizV2Service) SubmitAnswer(ctx context.Context, profileID string, req 
 			}
 		} else {
 			// A subjective question cannot be judged by a machine; the reader's own grade is the
-			// verdict, and an ungraded submission is treated as "good" rather than "wrong" so a
-			// client that forgets the rating does not silently fill the wrong book.
+			// verdict, and an ungraded submission was already answered above with NeedsRating.
 			//
-			// 主观题机器判不了；读者自己的评分就是判定，而未评分提交按「良好」处理而不是「错」，
-			// 以免忘记传评分的客户端悄悄把错题本塞满。
+			// 主观题机器判不了；读者自己的评分就是判定，而未评分的提交已在上面以 NeedsRating 返回。
 			if rating == 0 {
 				rating = FSRSRatingGood
 			}
 			correct = rating >= FSRSRatingGood
 		}
+		grade = qv2GradeFromRating(rating)
 	}
 
-	refreshHour, masterStreak := s.qv2ProfileSchedulePrefs(ctx, profileID)
+	prefs := s.qv2ProfileSchedulePrefs(ctx, profileID)
 	now := time.Now().Unix()
-	dayYmd, _, nextRefresh := qv2StudyDayBounds(now, refreshHour)
+	dayYmd, _, nextRefresh := qv2StudyDayBoundsInTZ(now, prefs.RefreshHour, prefs.Timezone)
 
 	prev, err := s.qv2LoadState(ctx, profileID, qid)
 	if err != nil {
@@ -2748,91 +3069,93 @@ func (s *QuizV2Service) SubmitAnswer(ctx context.Context, profileID string, req 
 	if err != nil {
 		return nil, err
 	}
-
-	// Flashback isolation: same-sitting flashback reviews reinforce short-term recall without
-	// inflating streak_correct, attempt_count, daily plan quotas, or daily profile stats.
+	// Trap 2: the per-day counters belong to exactly one study day. A card carried across the
+	// rollover starts today at zero instead of inheriting yesterday's flashback budget.
 	//
-	// 回闪隔离：当轮回闪答对不加 streak_correct、不计入每日学习配额与累计做题数，防刷满连对直接毕业；
-	// 回闪再错或点不会/部分会则清零 streak_correct 并保持 due_at = nextRefresh 留给明天复习。
+	// 陷阱 2：按日计数只属于一个学习日。跨过刷新点的卡片今天从零开始，而不是继承昨天的回闪额度。
+	if card.DayYmd != dayYmd {
+		card.DayReps = 0
+		card.DayRecovered = 0
+		card.DayFailed = 0
+		card.DayYmd = dayYmd
+	}
+
+	// M6: the server owns the flashback cap. A client that keeps re-flashing one card is
+	// refused here, before anything is written, so a forged queue cannot grind a card down.
+	//
+	// M6：回闪上限由服务端掌握。反复回闪同一张卡片的客户端在这里、在任何写入之前被拒绝，
+	// 因此伪造的队列无法把卡片磨低。
+	if req.IsFlashback && card.DayReps >= qv2MaxFlashbacksPerDay {
+		return &dto.QuizAnswerResp{
+			QID:               qid,
+			CorrectAnswer:     q.Answer,
+			UserState:         st,
+			SRS:               qv2CardDTO(qid, card, now, nextRefresh),
+			FlashbackRejected: true,
+		}, nil
+	}
+
+	// M5: `now` is the server's clock and the only clock the window reads.
+	//
+	// M5：`now` 是服务端时钟，也是窗口唯一读取的时钟。
+	flags, paused := s.qv2GuardAnswer(profileID, req.ScopeKey, now, grade, req.ElapsedMs)
+
+	cleanStreakBefore, lastCleanAtBefore := st.CleanStreak, st.LastCleanAt
+	cleanAnswer := correct && action == "" && grade >= GradeGood
+
+	// Flashback isolation: a same-sitting flashback reinforces short-term recall without
+	// inflating attempt_count, streak_correct, daily plan quotas or daily profile stats.
+	//
+	// 回闪隔离：当轮回闪强化短期记忆，但不抬高 attempt_count、streak_correct、每日计划配额
+	// 与每日档案统计。
 	if req.IsFlashback {
 		st.LastChoice = req.Choice
 		st.LastCorrect = correct
 		st.UpdatedAt = now
-		if correct {
-			if card.DueAt < nextRefresh {
-				if card.LastReviewAt <= 0 {
-					card.LastReviewAt = now
-				}
-				if card.State == FSRSStateNew {
-					card.State = FSRSStateRelearning
-				}
-				if card.Stability <= 0 {
-					card.Stability = 0.2
-				}
-				if card.Difficulty <= 0 {
-					card.Difficulty = 7.2
-				}
-				card.DueAt = nextRefresh
-				if err := s.qv2SaveCard(ctx, profileID, qid, card); err != nil {
-					return nil, err
-				}
-			}
-			if err := s.qv2SaveState(ctx, profileID, st); err != nil {
-				return nil, err
-			}
-			return &dto.QuizAnswerResp{
-				QID:           qid,
-				Correct:       true,
-				CorrectAnswer: q.Answer,
-				UserState:     st,
-				SRS:           qv2CardDTO(qid, card, now),
-			}, nil
-		}
-
-		st.StreakCorrect = 0
-		st.IsWrongBook = true
-		switch action {
-		case "dont_know":
-			st.DontKnowCount++
-			st.Status = QuizStatusWrong
-		case "partial":
-			st.PartialCount++
-			st.Status = QuizStatusFuzzy
-		default:
-			if rating == FSRSRatingHard {
-				st.Status = QuizStatusFuzzy
-			} else {
+		if !correct {
+			st.StreakCorrect = 0
+			st.IsWrongBook = true
+			switch action {
+			case "dont_know":
+				st.DontKnowCount++
 				st.Status = QuizStatusWrong
+			case "partial":
+				st.PartialCount++
+				st.Status = QuizStatusFuzzy
+			default:
+				if grade == GradeGuess {
+					st.Status = QuizStatusFuzzy
+				} else {
+					st.Status = QuizStatusWrong
+				}
 			}
 		}
-		if card.LastReviewAt <= 0 {
-			card.LastReviewAt = now
-		}
-		if card.State == FSRSStateNew {
-			card.State = FSRSStateRelearning
-		}
-		if card.Stability <= 0 {
-			card.Stability = 0.2
-		}
-		if card.Difficulty <= 0 {
-			card.Difficulty = 7.2
-		}
-		card.DueAt = nextRefresh
-		if err := s.qv2SaveCard(ctx, profileID, qid, card); err != nil {
+		// A flashback is never a clean review: it is the same sitting, not a spaced one, so it
+		// neither extends nor resets the clean streak.
+		//
+		// 回闪永远不算干净的复习：它发生在同一次自习，不是间隔复习，因此既不延长也不清零连击。
+		nextCard, trace := s.qv2ScheduleFor(profileID, qid, card, q, grade, rating, now, nextRefresh, prefs, st, true)
+		nextCard.DayYmd = dayYmd
+		nextCard.Explain = trace.Factors
+		if err := s.qv2SaveCard(ctx, profileID, qid, nextCard); err != nil {
 			return nil, err
 		}
 		if err := s.qv2SaveState(ctx, profileID, st); err != nil {
 			return nil, err
 		}
-		if err := s.qv2SaveCheckpoint(ctx, profileID, req.ScopeKey, qid, req.Index); err != nil {
-			s.logger.Warn("quiz v2: checkpoint update failed", zap.String("profile", profileID), zap.Error(err))
+		s.qv2LogReview(ctx, profileID, qid, "flashback", card, nextCard, trace, grade,
+			cleanStreakBefore, lastCleanAtBefore, req.ElapsedMs, flags)
+		if !correct {
+			if err := s.qv2SaveCheckpoint(ctx, profileID, req.ScopeKey, qid, req.Index); err != nil {
+				s.logger.Warn("quiz v2: checkpoint update failed", zap.String("profile", profileID), zap.Error(err))
+			}
 		}
 		return &dto.QuizAnswerResp{
 			QID:           qid,
-			Correct:       false,
+			Correct:       correct,
 			CorrectAnswer: q.Answer,
 			UserState:     st,
-			SRS:           qv2CardDTO(qid, card, now),
+			SRS:           qv2CardDTO(qid, nextCard, now, nextRefresh),
 		}, nil
 	}
 
@@ -2848,51 +3171,104 @@ func (s *QuizV2Service) SubmitAnswer(ctx context.Context, profileID string, req 
 		st.PartialCount++
 	}
 	switch {
-	case correct:
+	case correct && grade >= GradeGood:
 		st.Status = QuizStatusMastered
 		st.StreakCorrect++
 		st.IsWrongBook = false
-	case rating == FSRSRatingHard:
+	case grade == GradeGuess || grade == GradePartial:
+		// A guessed or half-remembered answer stays in the wrong book and does not extend a
+		// streak — the reader has not demonstrated the recall yet.
+		//
+		// 蒙对或部分会的答案留在错题本里，也不延长连对——读者还没有证明自己记得。
 		st.Status = QuizStatusFuzzy
 		st.StreakCorrect = 0
-		st.WrongCount++
 		st.IsWrongBook = true
+		if !correct {
+			st.WrongCount++
+		}
 	default:
 		st.Status = QuizStatusWrong
 		st.StreakCorrect = 0
 		st.WrongCount++
 		st.IsWrongBook = true
 	}
-
-	graduatedByStreak := false
-	if correct && action == "" && st.WrongCount > 0 && st.StreakCorrect >= masterStreak {
-		rating = FSRSRatingMastered
-		st.Status = QuizStatusMastered
-		st.IsWrongBook = false
-		graduatedByStreak = true
+	if correct && grade >= GradeGood {
+		if st.StreakCorrect > st.BestStreak {
+			st.BestStreak = st.StreakCorrect
+		}
+		st.LastStreakDay = dayYmd
 	}
 
-	// First-learn relief: when a brand-new question (no SRS card yet) is answered right / rated
-	// Good and the linked (or active) plan enables SkipTomorrowOnFirstRight, promote the initial
-	// FSRS grade to Easy so it consolidates in 4 days instead of crowding tomorrow's queue.
+	// First-learn relief: when a brand-new question is answered right / rated Good and the
+	// linked (or active) plan enables SkipTomorrowOnFirstRight, promote the grade to Easy so the
+	// card consolidates in 6..14 days instead of crowding tomorrow's queue.
 	//
-	// 首学减负：此前无 SRS 卡片的新题首次做对 / 评 Good，且关联计划（或活跃计划）开启了
-	// 「一次做对跳过明日复习」，则自动把首学评分提升为 Easy（4 天后再巩固，不再压进明天）。
-	if correct && rating == FSRSRatingGood && s.qv2PlanSkipTomorrow(ctx, profileID, req.PlanID) {
-		if card.Stability <= 0 && card.LastReviewAt <= 0 {
-			rating = FSRSRatingEasy
+	// 首学减负：此前无记忆卡片的新题首次做对 / 评 Good，且关联计划（或活跃计划）开启了
+	// 「一次做对跳过明日复习」，则把评分提升为 Easy，使卡片在 6..14 天后巩固，不再压进明天。
+	if correct && grade == GradeGood && firstAttempt &&
+		s.qv2PlanSkipTomorrow(ctx, profileID, req.PlanID) {
+		grade = GradeEasy
+		rating = FSRSRatingEasy
+	}
+
+	// Trap 4.1: the clean streak is extended only by a genuinely clean review — correct, no
+	// action shortcut, at least Good, in a plan or chapter session, and slow enough to be a
+	// recall rather than a reflex. Extension is spaced at least two days apart, so clicking
+	// through ten cards in a minute can never build a streak.
+	//
+	// 陷阱 4.1：只有真正干净的复习才延长全对连击——答对、没有用快捷动作、至少 Good、发生在
+	// 计划或章节会话里，并且慢到像回忆而不是反射。延长至少间隔两天，因此一分钟点完十张卡片
+	// 永远攒不出连击。
+	if cleanAnswer {
+		if (mode == "plan" || mode == "chapter") && req.ElapsedMs >= qv2FastAnswerMs {
+			if st.LastCleanAt == 0 || now-st.LastCleanAt >= 2*fsrsDaySeconds {
+				st.CleanStreak++
+				st.LastCleanAt = now
+			}
+		}
+	} else {
+		st.CleanStreak = 0
+		st.LastCleanAt = 0
+	}
+
+	nextCard, trace := s.qv2ScheduleFor(profileID, qid, card, q, grade, rating, now, nextRefresh, prefs, st, false)
+
+	// Trap 4.1, second half: graduation is judged on the card the scheduler just produced. The
+	// stability floor is what stops a streak from retiring a question the algorithm still
+	// considers fragile.
+	//
+	// 陷阱 4.1 的后半：毕业依据调度器刚产出的卡片来判。stability 下限正是阻止连击让一道算法
+	// 仍认为脆弱的题目退役的那道门。
+	graduatedByStreak := false
+	if cleanAnswer && (mode == "plan" || mode == "chapter") && req.ElapsedMs >= qv2FastAnswerMs &&
+		st.CleanStreak >= prefs.MasterStreak && nextCard.Stability >= 7.0 {
+		if paused {
+			flags |= qv2FlagGraduationPaused
+		} else {
+			nextCard.Stability = fsrs5MaxS
+			nextCard.DueAt = now + int64(fsrs5MaxS)*fsrsDaySeconds
+			nextCard.State = FSRSStateReview
+			nextCard.Grade = GradeMastered
+			nextCard.LastInterval = int(fsrs5MaxS)
+			nextCard.FuzzPct = 0
+			nextCard.GraduatedReason = "streak"
+			st.GraduatedReason = "streak"
+			st.Status = QuizStatusMastered
+			st.IsWrongBook = false
+			graduatedByStreak = true
 		}
 	}
 
+	nextCard.DayYmd = dayYmd
+	nextCard.Explain = trace.Factors
 	if err := s.qv2SaveState(ctx, profileID, st); err != nil {
 		return nil, err
 	}
-
-	histAccuracy := float64(max(0, st.AttemptCount-st.WrongCount)) / float64(max(1, st.AttemptCount))
-	nextCard := FSRSScheduleForStudyDay(card, rating, now, nextRefresh, histAccuracy, st.AttemptCount)
 	if err := s.qv2SaveCard(ctx, profileID, qid, nextCard); err != nil {
 		return nil, err
 	}
+	s.qv2LogReview(ctx, profileID, qid, "answer", card, nextCard, trace, grade,
+		cleanStreakBefore, lastCleanAtBefore, req.ElapsedMs, flags)
 
 	if err := s.qv2BumpProfileDailyStats(ctx, profileID, dayYmd, 1, qv2BoolToInt(correct)); err != nil {
 		s.logger.Warn("quiz v2: profile daily stats update failed",
@@ -2926,9 +3302,9 @@ func (s *QuizV2Service) SubmitAnswer(ctx context.Context, profileID string, req 
 		s.logger.Warn("quiz v2: checkpoint update failed", zap.String("profile", profileID), zap.Error(err))
 	}
 
-	srsDTO := qv2CardDTO(qid, nextCard, now)
-	if graduatedByStreak && srsDTO != nil {
-		srsDTO.NextLabel = fmt.Sprintf("连续答对 %d 次已掌握，不再推送", st.StreakCorrect)
+	srsDTO := qv2CardDTO(qid, nextCard, now, nextRefresh)
+	if graduatedByStreak {
+		srsDTO.NextLabel = fmt.Sprintf("连续答对 %d 次已掌握，不再推送", st.CleanStreak)
 	}
 	return &dto.QuizAnswerResp{
 		QID:           qid,
@@ -2937,6 +3313,71 @@ func (s *QuizV2Service) SubmitAnswer(ctx context.Context, profileID string, req 
 		UserState:     st,
 		SRS:           srsDTO,
 	}, nil
+}
+
+// qv2ScheduleFor dispatches one review to the scheduler the site is configured to run and
+// returns the next card plus its trace. Version 1 is the emergency rollback: it keeps the
+// pre-FSRS-5 flashback rules and the study-day scheduler, including the Low-First interval
+// discount that FSRS-5 replaced with a plain ordering rule.
+//
+// qv2ScheduleFor 把一次复习分派给站点配置运行的调度器，并返回下一张卡片及其轨迹。版本 1 是
+// 紧急回滚：它保留 FSRS-5 之前的回闪规则与学习日调度器，包括 FSRS-5 已改为纯排序规则的
+// Low-First 间隔打折。
+func (s *QuizV2Service) qv2ScheduleFor(profileID, qid string, card FSRSCard,
+	q *qv2QuestionRow, grade, rating int, now, nextRefresh int64, prefs qv2SchedulePrefs,
+	st dto.QuizUserStateDTO, isFlashback bool) (FSRSCard, ScheduleTraceV2) {
+
+	if s.cfg.EffectiveQuizAlgoVersion() == 1 {
+		next := qv2ScheduleV1(card, rating, st.LastCorrect, now, nextRefresh, st, isFlashback)
+		return next, ScheduleTraceV2{
+			TPlanned: lastIntervalDays(card),
+			Days:     lastIntervalDays(next),
+			H:        fsrs5H(grade),
+			Factors:  []string{"v1 应急回滚调度"},
+		}
+	}
+	return FSRSScheduleV2(profileID, qid, card, grade, fsrs5H(grade), now, nextRefresh,
+		prefs.RTarget, q.Difficulty, isFlashback, prefs.FuzzEnabled)
+}
+
+// qv2ScheduleV1 is the rollback scheduler: the exact behaviour the site ran before FSRS-5, kept
+// so `quiz-algo-version: 1` restores it without a rebuild.
+//
+// qv2ScheduleV1 是回滚调度器：站点在 FSRS-5 之前运行的确切行为，保留它使
+// `quiz-algo-version: 1` 无需重新编译即可恢复。
+func qv2ScheduleV1(card FSRSCard, rating int, correct bool, now, nextRefresh int64,
+	st dto.QuizUserStateDTO, isFlashback bool) FSRSCard {
+
+	if isFlashback {
+		next := card
+		if next.LastReviewAt <= 0 {
+			next.LastReviewAt = now
+		}
+		if next.State == FSRSStateNew {
+			next.State = FSRSStateRelearning
+		}
+		if next.Stability <= 0 {
+			next.Stability = 0.2
+		}
+		if next.Difficulty <= 0 {
+			next.Difficulty = 7.2
+		}
+		if correct && card.DueAt >= nextRefresh {
+			// The v1 rule: a flashback never pulls a card forward, it only keeps it at the
+			// boundary it already had.
+			//
+			// v1 的规则：回闪从不把卡片提前，只把它留在原本就有的边界上。
+			return next
+		}
+		next.DueAt = nextRefresh
+		return next
+	}
+	attempts := st.AttemptCount
+	histAccuracy := 1.0
+	if attempts > 0 {
+		histAccuracy = float64(max(0, attempts-st.WrongCount)) / float64(attempts)
+	}
+	return FSRSScheduleForStudyDay(card, rating, now, nextRefresh, histAccuracy, attempts)
 }
 
 // qv2BumpDailyLog adds today's counts to a plan's log. The upsert adds rather than overwrites,
@@ -2981,9 +3422,418 @@ func (s *QuizV2Service) qv2BumpProfileDailyStats(ctx context.Context, profileID,
 	return err
 }
 
+// ── Anti-cheat window and review log ──────────────────────────────────────────────────────
+
+// The flag bits written to quiz_review_log.flags and rendered by qv2FlagsLabel.
+//
+// 写入 quiz_review_log.flags 并由 qv2FlagsLabel 渲染的位掩码。
+const (
+	qv2FlagFastAnswer       = 1  // answered faster than a human reads the stem / 比读完题干还快
+	qv2FlagVeryFast         = 2  // answered faster than a human reads the question / 比读完题目还快
+	qv2FlagAnomaly          = 4  // the 60-second window tripped / 60 秒窗口触发
+	qv2FlagGraduationPaused = 8  // graduation suppressed because the window tripped / 因窗口触发而压制毕业
+	qv2FlagClockMismatch    = 16 // elapsedMs contradicts the physical gap / elapsedMs 与物理间隔矛盾
+	qv2FlagAdjustReplay     = 32 // this row replays an earlier review (AdjustSRS) / 此行重放了一次更早的复习
+)
+
+const (
+	// qv2GuardWindowSeconds is the sliding window the anomaly counters live in.
+	// qv2GuardWindowSeconds 是异常计数所在的滑动窗口。
+	qv2GuardWindowSeconds int64 = 60
+	// qv2GuardIdleSeconds is how long a session's window survives without an answer.
+	// qv2GuardIdleSeconds 是一个会话的窗口在无作答情况下存活的时长。
+	qv2GuardIdleSeconds int64 = 30 * 60
+	// qv2GuardDirectMasterLimit and qv2GuardVeryFastLimit are the two trip wires: fifteen
+	// "I already know this" clicks or ten sub-1.5-second answers inside one minute is not
+	// studying, it is a script.
+	//
+	// qv2GuardDirectMasterLimit 与 qv2GuardVeryFastLimit 是两条绊线：一分钟内十五次
+	// 「我已经会了」或十次一秒半以内的作答不是学习，是脚本。
+	qv2GuardDirectMasterLimit = 15
+	qv2GuardVeryFastLimit     = 10
+	// qv2VeryFastMs and qv2FastAnswerMs are the two speed thresholds. Below 1.5s nothing has
+	// been read; below 3s nothing has been recalled.
+	//
+	// qv2VeryFastMs 与 qv2FastAnswerMs 是两个速度阈值。一秒半以内什么都没读；三秒以内
+	// 什么都没回忆。
+	qv2VeryFastMs   int64 = 1500
+	qv2FastAnswerMs int64 = 3000
+	// qv2ClockSlackMs is how far a client's own elapsed time may exceed the physical gap
+	// between two answers before the clock is called a liar.
+	//
+	// qv2ClockSlackMs 是客户端自报耗时可以超出两次作答物理间隔多少毫秒，超过就判定时钟在说谎。
+	qv2ClockSlackMs int64 = 5000
+)
+
+// qv2SessionGuard is one profile-and-scope anti-cheat window. It is memory only: a restart must
+// not be able to launder a paused session.
+//
+// qv2SessionGuard 是一个档案加范围的防作弊窗口。它只在内存里：重启不该能洗白一个已暂停的会话。
+type qv2SessionGuard struct {
+	windowStart  int64
+	directMaster int
+	veryFast     int
+	paused       bool
+	lastAnswerAt int64
+	lastSeen     int64
+}
+
+// qv2GuardAnswer registers one answer in the profile's 60-second window and returns the flags it
+// observed plus whether the session is paused.
+//
+// An elapsed time of zero means "not sent" (an older client, or a test): it is never counted as
+// fast, because punishing a client for a field it does not know about would break every reader
+// on an older build. Only an explicit 0 < elapsedMs < 1500 feeds the very-fast counter.
+//
+// qv2GuardAnswer 在档案的 60 秒窗口里登记一次作答，返回观察到的标记与会话是否已暂停。
+//
+// 耗时为 0 表示「未发送」（旧客户端或测试）：它绝不计为快速，因为惩罚一个不知道自己不认识的
+// 字段的客户端会让旧版本上的每位读者都受罚。只有明确的 0 < elapsedMs < 1500 才计入极快计数。
+func (s *QuizV2Service) qv2GuardAnswer(profileID, scopeKey string, now int64, grade int, elapsedMs int64) (int, bool) {
+	key := profileID + ":" + scopeKey
+	s.guardMu.Lock()
+	defer s.guardMu.Unlock()
+	if s.guards == nil {
+		s.guards = make(map[string]*qv2SessionGuard, 16)
+	}
+	for k, g := range s.guards {
+		if now-g.lastSeen > qv2GuardIdleSeconds {
+			delete(s.guards, k)
+		}
+	}
+	g := s.guards[key]
+	if g == nil {
+		g = &qv2SessionGuard{windowStart: now}
+		s.guards[key] = g
+	}
+
+	flags := 0
+	if elapsedMs > 0 {
+		if elapsedMs < qv2FastAnswerMs {
+			flags |= qv2FlagFastAnswer
+		}
+		if elapsedMs < qv2VeryFastMs {
+			flags |= qv2FlagVeryFast
+		}
+		if g.lastAnswerAt > 0 && elapsedMs > (now-g.lastAnswerAt)*1000+qv2ClockSlackMs {
+			flags |= qv2FlagClockMismatch
+		}
+	}
+
+	if now-g.windowStart > qv2GuardWindowSeconds {
+		g.windowStart = now
+		g.directMaster = 0
+		g.veryFast = 0
+	}
+	if grade == GradeMastered {
+		g.directMaster++
+	}
+	if elapsedMs > 0 && elapsedMs < qv2VeryFastMs {
+		g.veryFast++
+	}
+	if g.directMaster >= qv2GuardDirectMasterLimit || g.veryFast >= qv2GuardVeryFastLimit {
+		g.paused = true
+	}
+	if g.paused {
+		flags |= qv2FlagAnomaly
+	}
+	g.lastAnswerAt = now
+	g.lastSeen = now
+	return flags, g.paused
+}
+
+// qv2FlagsLabel renders a flag bitmask as the compact marker string the API returns.
+//
+// qv2FlagsLabel 把标记位掩码渲染成接口返回的紧凑标记串。
+func qv2FlagsLabel(flags int) string {
+	if flags == 0 {
+		return ""
+	}
+	names := make([]string, 0, 6)
+	for _, bit := range []struct {
+		flag int
+		name string
+	}{
+		{qv2FlagFastAnswer, "fast_answer"},
+		{qv2FlagVeryFast, "very_fast"},
+		{qv2FlagAnomaly, "anomaly"},
+		{qv2FlagGraduationPaused, "graduation_paused"},
+		{qv2FlagClockMismatch, "client_clock_mismatch"},
+		{qv2FlagAdjustReplay, "adjust_replay"},
+	} {
+		if flags&bit.flag != 0 {
+			names = append(names, bit.name)
+		}
+	}
+	return strings.Join(names, ",")
+}
+
+// qv2ReviewLog is one row of quiz_review_log: the full before/after snapshot of a single review
+// plus the state counters that review started from.
+//
+// The *Before copies of the state counters are what makes AdjustSRS a replay rather than a
+// second review: a re-grade can restore the card and the streak the reader actually had before
+// the answer it is replacing.
+//
+// qv2ReviewLog 是 quiz_review_log 的一行：一次复习的完整前后快照，外加该次复习起始时的状态计数。
+//
+// 状态计数的 *Before 副本正是让 AdjustSRS 成为重放而不是第二次复习的东西：重判可以恢复读者
+// 在被替换的那次作答之前真正拥有的卡片与连击。
+type qv2ReviewLog struct {
+	ID                string
+	ProfileID         string
+	QID               string
+	At                int64
+	Source            string
+	Grade             int
+	IsFlashback       bool
+	StateBefore       int
+	StabilityBefore   float64
+	DifficultyBefore  float64
+	IntervalBefore    int
+	RepsBefore        int
+	LastReviewBefore  int64
+	CleanStreakBefore int
+	LastCleanAtBefore int64
+	OverdueDays       int
+	ElapsedDays       int
+	EffectiveDays     int
+	Retention         float64
+	H                 float64
+	StateAfter        int
+	StabilityAfter    float64
+	DifficultyAfter   float64
+	IntervalAfter     int
+	FuzzPct           float64
+	ElapsedMs         int64
+	Flags             int
+	AlgoVer           int
+}
+
+// qv2AppendReviewLog writes one review-log row.
+//
+// qv2AppendReviewLog 写入一条复习日志。
+func (s *QuizV2Service) qv2AppendReviewLog(ctx context.Context, profileID, qid string, l qv2ReviewLog) error {
+	db, err := s.user()
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(l.ID) == "" {
+		l.ID = uuid.NewString()
+	}
+	_, err = db.ExecContext(ctx,
+		`INSERT INTO quiz_review_log
+		   (id, profile_id, qid, at, source, grade, is_flashback, state_before, stability_before,
+		    difficulty_before, interval_before, reps_before, last_review_before,
+		    clean_streak_before, last_clean_at_before, overdue_days, elapsed_days, effective_days,
+		    retention, h, state_after, stability_after, difficulty_after, interval_after,
+		    fuzz_pct, elapsed_ms, flags, algo_ver)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		l.ID, profileID, qid, l.At, l.Source, l.Grade, qv2BoolToInt(l.IsFlashback),
+		l.StateBefore, l.StabilityBefore, l.DifficultyBefore, l.IntervalBefore, l.RepsBefore,
+		l.LastReviewBefore, l.CleanStreakBefore, l.LastCleanAtBefore, l.OverdueDays,
+		l.ElapsedDays, l.EffectiveDays, l.Retention, l.H, l.StateAfter, l.StabilityAfter,
+		l.DifficultyAfter, l.IntervalAfter, l.FuzzPct, l.ElapsedMs, l.Flags, l.AlgoVer)
+	return err
+}
+
+// qv2LogReview snapshots one graded review. A failure is logged and swallowed: the answer has
+// already been written, and losing an audit row must never turn a successful submission into an
+// error the reader sees.
+//
+// qv2LogReview 为一次判分复习拍快照。失败只记日志并吞掉：作答已经写入，丢一条审计行绝不该
+// 把一次成功的提交变成读者看到的错误。
+func (s *QuizV2Service) qv2LogReview(ctx context.Context, profileID, qid, source string,
+	before, after FSRSCard, trace ScheduleTraceV2, grade int,
+	cleanStreakBefore int, lastCleanAtBefore int64, elapsedMs int64, flags int) {
+
+	row := qv2ReviewLog{
+		ProfileID:         profileID,
+		QID:               qid,
+		At:                after.LastReviewAt,
+		Source:            source,
+		Grade:             grade,
+		IsFlashback:       source == "flashback",
+		StateBefore:       before.State,
+		StabilityBefore:   before.Stability,
+		DifficultyBefore:  before.Difficulty,
+		IntervalBefore:    lastIntervalDays(before),
+		RepsBefore:        before.Reps,
+		LastReviewBefore:  before.LastReviewAt,
+		CleanStreakBefore: cleanStreakBefore,
+		LastCleanAtBefore: lastCleanAtBefore,
+		OverdueDays:       after.OverdueDays,
+		ElapsedDays:       trace.TActual,
+		EffectiveDays:     trace.TEff,
+		Retention:         trace.Retention,
+		H:                 trace.H,
+		StateAfter:        after.State,
+		StabilityAfter:    after.Stability,
+		DifficultyAfter:   after.Difficulty,
+		IntervalAfter:     after.LastInterval,
+		FuzzPct:           after.FuzzPct,
+		ElapsedMs:         elapsedMs,
+		Flags:             flags,
+		AlgoVer:           after.AlgoVer,
+	}
+	if err := s.qv2AppendReviewLog(ctx, profileID, qid, row); err != nil {
+		s.logger.Warn("quiz v2: review log write failed",
+			zap.String("profile", profileID), zap.String("qid", qid), zap.Error(err))
+	}
+}
+
+// qv2RecentReviewLogs reads the newest rows of one card's history.
+//
+// qv2RecentReviewLogs 读取一张卡片最新的若干条历史。
+func (s *QuizV2Service) qv2RecentReviewLogs(ctx context.Context, profileID, qid string, limit int) ([]qv2ReviewLog, error) {
+	limit = qv2ClampInt(limit, 1, 100)
+	db, err := s.user()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT id, at, source, grade, is_flashback, state_before, stability_before,
+		        difficulty_before, interval_before, reps_before, last_review_before,
+		        clean_streak_before, last_clean_at_before, overdue_days, elapsed_days,
+		        effective_days, retention, h, state_after, stability_after, difficulty_after,
+		        interval_after, fuzz_pct, elapsed_ms, flags, algo_ver
+		   FROM quiz_review_log WHERE profile_id = ? AND qid = ?
+		  ORDER BY at DESC, rowid DESC LIMIT ?`, profileID, qid, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]qv2ReviewLog, 0, limit)
+	for rows.Next() {
+		var l qv2ReviewLog
+		var flashback int
+		if err := rows.Scan(&l.ID, &l.At, &l.Source, &l.Grade, &flashback, &l.StateBefore,
+			&l.StabilityBefore, &l.DifficultyBefore, &l.IntervalBefore, &l.RepsBefore,
+			&l.LastReviewBefore, &l.CleanStreakBefore, &l.LastCleanAtBefore, &l.OverdueDays,
+			&l.ElapsedDays, &l.EffectiveDays, &l.Retention, &l.H, &l.StateAfter,
+			&l.StabilityAfter, &l.DifficultyAfter, &l.IntervalAfter, &l.FuzzPct, &l.ElapsedMs,
+			&l.Flags, &l.AlgoVer); err != nil {
+			return nil, err
+		}
+		l.ProfileID = profileID
+		l.QID = qid
+		l.IsFlashback = flashback != 0
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// qv2LastReplayableLog finds the most recent ordinary review of a card inside the replay
+// window. Adjust rows and flashbacks are excluded: replaying a replay would compound, and a
+// flashback never moved the schedule in the first place.
+//
+// qv2LastReplayableLog 在重放窗口内找到一张卡片最近一次普通复习。重判行与回闪被排除：
+// 重放一次重放会复利，而回闪本来就没有移动过调度。
+func (s *QuizV2Service) qv2LastReplayableLog(ctx context.Context, profileID, qid string, since int64) (*qv2ReviewLog, error) {
+	db, err := s.user()
+	if err != nil {
+		return nil, err
+	}
+	var l qv2ReviewLog
+	var flashback int
+	err = db.QueryRowContext(ctx,
+		`SELECT id, at, source, grade, is_flashback, state_before, stability_before,
+		        difficulty_before, interval_before, reps_before, last_review_before,
+		        clean_streak_before, last_clean_at_before, overdue_days, elapsed_days,
+		        effective_days, retention, h, state_after, stability_after, difficulty_after,
+		        interval_after, fuzz_pct, elapsed_ms, flags, algo_ver
+		   FROM quiz_review_log
+		  WHERE profile_id = ? AND qid = ? AND at >= ? AND source <> 'adjust' AND is_flashback = 0
+		  ORDER BY at DESC, rowid DESC LIMIT 1`, profileID, qid, since).
+		Scan(&l.ID, &l.At, &l.Source, &l.Grade, &flashback, &l.StateBefore,
+			&l.StabilityBefore, &l.DifficultyBefore, &l.IntervalBefore, &l.RepsBefore,
+			&l.LastReviewBefore, &l.CleanStreakBefore, &l.LastCleanAtBefore, &l.OverdueDays,
+			&l.ElapsedDays, &l.EffectiveDays, &l.Retention, &l.H, &l.StateAfter,
+			&l.StabilityAfter, &l.DifficultyAfter, &l.IntervalAfter, &l.FuzzPct, &l.ElapsedMs,
+			&l.Flags, &l.AlgoVer)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	l.ProfileID = profileID
+	l.QID = qid
+	l.IsFlashback = flashback != 0
+	return &l, nil
+}
+
+// qv2ReviewLogDTO converts a stored row to its wire form.
+//
+// qv2ReviewLogDTO 把存储行转成传输形态。
+func qv2ReviewLogDTO(l qv2ReviewLog) dto.QuizReviewLogDTO {
+	return dto.QuizReviewLogDTO{
+		ID:               l.ID,
+		At:               l.At,
+		Source:           l.Source,
+		Grade:            l.Grade,
+		IsFlashback:      l.IsFlashback,
+		StateBefore:      l.StateBefore,
+		StabilityBefore:  qv2Round2(l.StabilityBefore),
+		DifficultyBefore: qv2Round2(l.DifficultyBefore),
+		IntervalBefore:   l.IntervalBefore,
+		OverdueDays:      l.OverdueDays,
+		ElapsedDays:      l.ElapsedDays,
+		EffectiveDays:    l.EffectiveDays,
+		Retention:        qv2Round2(l.Retention),
+		H:                qv2Round2(l.H),
+		StateAfter:       l.StateAfter,
+		StabilityAfter:   qv2Round2(l.StabilityAfter),
+		DifficultyAfter:  qv2Round2(l.DifficultyAfter),
+		IntervalAfter:    l.IntervalAfter,
+		FuzzPct:          qv2Round2(l.FuzzPct),
+		ElapsedMs:        l.ElapsedMs,
+		Flags:            qv2FlagsLabel(l.Flags),
+		AlgoVer:          l.AlgoVer,
+	}
+}
+
+// qv2GradeFromAction maps the workbench's four semantic buttons onto business grades, or 0
+// when the action is not one of them. Action wins over Rating because it carries the reader's
+// intent rather than a number the client derived itself.
+//
+// qv2GradeFromAction 把工作台的四个语义按钮映射到业务评分；不是这四个之一时返回 0。
+// Action 优先于 Rating，因为它携带的是读者的意图，而不是客户端自己推导出的数字。
+func qv2GradeFromAction(action string) int {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "master":
+		return GradeMastered
+	case "partial":
+		return GradePartial
+	case "guess":
+		return GradeGuess
+	case "easy":
+		return GradeEasy
+	}
+	return 0
+}
+
 // AdjustSRS re-grades a card without answering the question again.
 //
+// Trap 3 is the whole reason this function is longer than it looks: a re-grade must *replace*
+// the review it is correcting, not add a second one. If the card was reviewed in the last ten
+// minutes, the pre-review snapshot is read back out of quiz_review_log and the new grade is
+// scheduled from there — so the repetition count does not grow, the interval is computed from
+// the interval that really preceded it, and a reader who clicks "actually I knew this" three
+// times ends up exactly where one click would have left them.
+//
+// The four buttons map to grades: master → 6 (graduate), partial → 3, guess → 2, easy → 5.
+// The legacy numeric Rating is still accepted and folded through qv2GradeFromRating.
+//
 // AdjustSRS 在不重新作答的情况下重判一张卡片。
+//
+// 陷阱 3 正是这个函数比看上去更长的全部原因：重判必须*替换*它正在纠正的那次复习，而不是
+// 再加一次。若卡片在最近十分钟内被复习过，复习前的快照会从 quiz_review_log 读回，新的评分
+// 从那里开始调度——因此重复次数不会增长，间隔由真正在它之前的那个间隔算出，而一个连点三次
+// 「其实我会」的读者最终会落在只点一次的位置。
+//
+// 四个按钮映射到评分：master → 6（毕业）、partial → 3、guess → 2、easy → 5。
+// 旧的数字 Rating 仍被接受，并经 qv2GradeFromRating 折算。
 func (s *QuizV2Service) AdjustSRS(ctx context.Context, profileID string, req dto.QuizSRSAdjustReq) (*dto.QuizSRSCardDTO, error) {
 	profileID = strings.TrimSpace(profileID)
 	if profileID == "" {
@@ -2993,9 +3843,38 @@ func (s *QuizV2Service) AdjustSRS(ctx context.Context, profileID string, req dto
 	if qid == "" {
 		return nil, errors.New("quiz v2: qid required")
 	}
-	if req.Rating < FSRSRatingAgain || req.Rating > FSRSRatingMastered {
-		return nil, fmt.Errorf("quiz v2: rating must be 1..5, got %d", req.Rating)
+
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	grade := qv2GradeFromAction(action)
+	if grade == 0 {
+		if action != "" {
+			return nil, fmt.Errorf("quiz v2: unknown action %q", req.Action)
+		}
+		if req.Rating < FSRSRatingAgain || req.Rating > FSRSRatingMastered {
+			return nil, fmt.Errorf("quiz v2: rating must be 1..5, got %d", req.Rating)
+		}
+		grade = qv2GradeFromRating(req.Rating)
 	}
+	kind := "easy"
+	switch grade {
+	case GradeMastered:
+		kind = "master"
+	case GradeGuess:
+		kind = "guess"
+	case GradePartial:
+		kind = "partial"
+	case GradeAgain:
+		kind = "again"
+	}
+
+	q, err := s.qv2BankQuestion(ctx, qid)
+	if err != nil {
+		return nil, err
+	}
+	prefs := s.qv2ProfileSchedulePrefs(ctx, profileID)
+	now := time.Now().Unix()
+	dayYmd, _, nextRefresh := qv2StudyDayBoundsInTZ(now, prefs.RefreshHour, prefs.Timezone)
+
 	card, err := s.qv2LoadCard(ctx, profileID, qid)
 	if err != nil {
 		return nil, err
@@ -3004,82 +3883,137 @@ func (s *QuizV2Service) AdjustSRS(ctx context.Context, profileID string, req dto
 	if err != nil {
 		return nil, err
 	}
-	refreshHour, _ := s.qv2ProfileSchedulePrefs(ctx, profileID)
-	now := time.Now().Unix()
-	_, _, nextRefresh := qv2StudyDayBounds(now, refreshHour)
-
-	attempts := 0
-	histAccuracy := 1.0
-	if st != nil {
-		attempts = st.AttemptCount
-		if st.AttemptCount > 0 {
-			histAccuracy = float64(max(0, st.AttemptCount-st.WrongCount)) / float64(st.AttemptCount)
-		}
+	if card.DayYmd != dayYmd {
+		card.DayReps = 0
+		card.DayRecovered = 0
+		card.DayFailed = 0
+		card.DayYmd = dayYmd
 	}
-	next := FSRSScheduleForStudyDay(card, req.Rating, now, nextRefresh, histAccuracy, attempts)
+
+	baseClean, baseCleanAt := 0, int64(0)
+	if st != nil {
+		baseClean, baseCleanAt = st.CleanStreak, st.LastCleanAt
+	}
+
+	// Trap 3: rebuild the card as it was *before* the review being corrected.
+	//
+	// 陷阱 3：把卡片重建为被纠正的那次复习*之前*的样子。
+	prevCard := card
+	replayed := false
+	if last, logErr := s.qv2LastReplayableLog(ctx, profileID, qid, now-600); logErr == nil && last != nil {
+		prevCard = FSRSCard{
+			State:        last.StateBefore,
+			Stability:    last.StabilityBefore,
+			Difficulty:   last.DifficultyBefore,
+			Reps:         last.RepsBefore,
+			LastReviewAt: last.LastReviewBefore,
+			LastInterval: last.IntervalBefore,
+			AlgoVer:      card.AlgoVer,
+		}
+		// The day counters and the lapse count are facts about the card, not scheduling
+		// inputs, so they are carried over from the live row instead of being rewound.
+		//
+		// 按日计数与遗忘次数是关于卡片的事实，不是调度输入，因此从实时行带过而不是回退。
+		prevCard.Lapses = card.Lapses
+		prevCard.DayReps = card.DayReps
+		prevCard.DayRecovered = card.DayRecovered
+		prevCard.DayFailed = card.DayFailed
+		prevCard.DayYmd = card.DayYmd
+		baseClean, baseCleanAt = last.CleanStreakBefore, last.LastCleanAtBefore
+		replayed = true
+	}
+
+	next, trace := FSRSScheduleV2(profileID, qid, prevCard, grade, fsrs5H(grade), now, nextRefresh,
+		prefs.RTarget, q.Difficulty, false, prefs.FuzzEnabled)
+	next.DayYmd = dayYmd
+	next.Explain = trace.Factors
+
+	flags := 0
+	if replayed {
+		flags |= qv2FlagAdjustReplay
+	}
+	if st == nil {
+		st = &dto.QuizUserStateDTO{QID: qid, Status: QuizStatusUndone}
+	}
+	switch kind {
+	case "master":
+		st.DirectMasterCount++
+		st.Status = QuizStatusMastered
+		st.IsWrongBook = false
+		st.GraduatedReason = "direct"
+		next.GraduatedReason = "direct"
+		if st.AttemptCount == 0 {
+			st.AttemptCount = 1
+			st.LastCorrect = true
+		}
+		// A direct mastery is exactly what a script would spam, so it feeds the same window a
+		// submitted answer does.
+		//
+		// 直接掌握正是脚本会狂点的东西，因此它与提交的作答喂同一个窗口。
+		windowFlags, paused := s.qv2GuardAnswer(profileID, "", now, GradeMastered, 0)
+		flags |= windowFlags
+		if paused {
+			flags |= qv2FlagGraduationPaused
+		}
+	case "guess", "partial":
+		if kind == "guess" {
+			st.GuessedCount++
+		} else {
+			st.PartialCount++
+		}
+		st.StreakCorrect = 0
+		st.Status = QuizStatusFuzzy
+		st.IsWrongBook = true
+		st.CleanStreak = 0
+		st.LastCleanAt = 0
+	case "again":
+		st.StreakCorrect = 0
+		st.Status = QuizStatusWrong
+		st.IsWrongBook = true
+		st.CleanStreak = 0
+		st.LastCleanAt = 0
+	default:
+		st.Status = QuizStatusMastered
+		st.IsWrongBook = false
+	}
+	st.UpdatedAt = now
+	if err := s.qv2SaveState(ctx, profileID, *st); err != nil {
+		return nil, err
+	}
 	if err := s.qv2SaveCard(ctx, profileID, qid, next); err != nil {
 		return nil, err
 	}
-
-	// Keep the status badge and behavior counters honest: "guessed" (Hard=2) marks fuzzy/wrong-book
-	// and increments guessed_count; "mastered" (5) graduates and increments direct_master_count.
-	//
-	// 保持状态角标与行为计数诚实：蒙对（Hard=2）记入 guessed_count 并留待明日复习；
-	// 直接掌握（5）记入 direct_master_count 并毕业移出复习队列。
-	if st != nil {
-		switch {
-		case req.Rating == FSRSRatingMastered:
-			st.DirectMasterCount++
-			st.Status = QuizStatusMastered
-			st.IsWrongBook = false
-			if st.AttemptCount == 0 {
-				st.AttemptCount = 1
-				st.LastCorrect = true
-			}
-		case req.Rating >= FSRSRatingGood:
-			st.Status = QuizStatusMastered
-			st.IsWrongBook = false
-		case req.Rating == FSRSRatingHard:
-			st.GuessedCount++
-			st.StreakCorrect = 0
-			st.Status = QuizStatusFuzzy
-			st.IsWrongBook = true
-		default:
-			st.StreakCorrect = 0
-			st.Status = QuizStatusWrong
-			st.IsWrongBook = true
-		}
-		st.UpdatedAt = now
-		if err := s.qv2SaveState(ctx, profileID, *st); err != nil {
-			return nil, err
-		}
-	} else if req.Rating == FSRSRatingMastered {
-		newState := dto.QuizUserStateDTO{
-			QID:               qid,
-			Status:            QuizStatusMastered,
-			LastCorrect:       true,
-			AttemptCount:      1,
-			StreakCorrect:     1,
-			DirectMasterCount: 1,
-			IsWrongBook:       false,
-			UpdatedAt:         now,
-		}
-		if err := s.qv2SaveState(ctx, profileID, newState); err != nil {
-			return nil, err
-		}
-	} else if req.Rating == FSRSRatingHard {
-		newState := dto.QuizUserStateDTO{
-			QID:          qid,
-			Status:       QuizStatusFuzzy,
-			GuessedCount: 1,
-			IsWrongBook:  true,
-			UpdatedAt:    now,
-		}
-		if err := s.qv2SaveState(ctx, profileID, newState); err != nil {
-			return nil, err
-		}
+	if err := s.qv2AppendReviewLog(ctx, profileID, qid, qv2ReviewLog{
+		ProfileID:         profileID,
+		QID:               qid,
+		At:                now,
+		Source:            "adjust",
+		Grade:             grade,
+		StateBefore:       prevCard.State,
+		StabilityBefore:   prevCard.Stability,
+		DifficultyBefore:  prevCard.Difficulty,
+		IntervalBefore:    lastIntervalDays(prevCard),
+		RepsBefore:        prevCard.Reps,
+		LastReviewBefore:  prevCard.LastReviewAt,
+		CleanStreakBefore: baseClean,
+		LastCleanAtBefore: baseCleanAt,
+		OverdueDays:       next.OverdueDays,
+		ElapsedDays:       trace.TActual,
+		EffectiveDays:     trace.TEff,
+		Retention:         trace.Retention,
+		H:                 trace.H,
+		StateAfter:        next.State,
+		StabilityAfter:    next.Stability,
+		DifficultyAfter:   next.Difficulty,
+		IntervalAfter:     next.LastInterval,
+		FuzzPct:           next.FuzzPct,
+		Flags:             flags,
+		AlgoVer:           next.AlgoVer,
+	}); err != nil {
+		s.logger.Warn("quiz v2: adjust review log write failed",
+			zap.String("profile", profileID), zap.String("qid", qid), zap.Error(err))
 	}
-	return qv2CardDTO(qid, next, now), nil
+	return qv2CardDTO(qid, next, now, nextRefresh), nil
 }
 
 // UpdateMeta edits the flags and the note of one question. Pointers mean "leave it alone" when
@@ -3121,15 +4055,60 @@ func (s *QuizV2Service) UpdateMeta(ctx context.Context, profileID string, req dt
 
 // qv2DefaultPrefs is what a reader gets before touching any setting.
 //
+// MasterStreakAfterWrong is 4 for every account: the product decision is that four clean
+// reviews in a row is the point where a question has earned its retirement. PrefsVersion 2 is
+// what marks this blob as already carrying the scheduling keys, so the one-shot migration below
+// never runs twice.
+//
 // qv2DefaultPrefs 是读者在动过任何设置之前得到的偏好。
+//
+// MasterStreakAfterWrong 对所有账号都是 4：产品决定是连续四次干净的复习才算一道题挣到了退役。
+// PrefsVersion 2 标记这份块已经带有调度键，使下面的一次性迁移永远不会跑第二次。
 func qv2DefaultPrefs() dto.QuizUserPrefs {
+	on := true
 	return dto.QuizUserPrefs{
 		AutoNext:               true,
 		ShuffleOptions:         false,
 		FontSize:               "md",
 		ReciteDefault:          false,
-		MasterStreakAfterWrong: 5,
+		MasterStreakAfterWrong: 4,
+		Timezone:               qv2DefaultTimezone,
+		RTarget:                0.90,
+		FuzzEnabled:            &on,
+		ShuffleFlashback:       &on,
+		PrefsVersion:           2,
 	}
+}
+
+const (
+	// qv2DefaultTimezone is the product default study-day zone.
+	//
+	// qv2DefaultTimezone 是学习日的产品默认时区。
+	qv2DefaultTimezone = "Asia/Shanghai"
+	// qv2PrefsVersion is the preference schema this build writes. A blob below it is migrated
+	// once, on read, so an account created by an older build gains the scheduling keys without
+	// an operator running anything.
+	//
+	// qv2PrefsVersion 是本版本写入的偏好结构版本。低于它的块会在读取时迁移一次，因此旧版本
+	// 创建的账号会自行获得调度键，运维无需做任何事。
+	qv2PrefsVersion = 2
+)
+
+// qv2NormalizeTimezone resolves a zone name to one the tzdb knows, falling back to the product
+// default. An empty name is the default, not an error: a client that has never sent the field
+// must not be punished for it.
+//
+// qv2NormalizeTimezone 把时区名解析成 tzdb 认识的名字，回退到产品默认值。空名字即默认值，
+// 不是错误：从未发过这个字段的客户端不该因此受罚。
+func qv2NormalizeTimezone(tz string) string {
+	name := strings.TrimSpace(tz)
+	if name == "" {
+		return qv2DefaultTimezone
+	}
+	if _, err := time.LoadLocation(name); err != nil {
+		return qv2DefaultTimezone
+	}
+	return name
 }
 
 // qv2SanitizeNickname makes a leaderboard nickname safe to store and to render: control
@@ -3155,7 +4134,14 @@ func qv2SanitizeNickname(raw string) string {
 // SavePrefs stores the preference blob. Unknown fields are preserved because the whole JSON is
 // replaced with what the client sent, which is what a settings panel expects.
 //
+// The scheduling keys are validated here rather than on read: a target retention outside
+// 0.80..0.95 or a zone the tzdb does not know is a client bug that must be corrected once, at
+// the door, instead of being re-interpreted on every answer.
+//
 // SavePrefs 保存偏好块。未知字段会随客户端发来的整份 JSON 一起替换，这正是设置面板的预期行为。
+//
+// 调度键在写入时而不是读取时校验：区间外的目标保持率或 tzdb 不认识的时区是客户端的 bug，
+// 必须在门口改正一次，而不是在每次作答时重新解释。
 func (s *QuizV2Service) SavePrefs(ctx context.Context, profileID string, prefs dto.QuizUserPrefs) error {
 	profileID = strings.TrimSpace(profileID)
 	if profileID == "" {
@@ -3171,7 +4157,27 @@ func (s *QuizV2Service) SavePrefs(ctx context.Context, profileID string, prefs d
 	if prefs.MasterStreakAfterWrong != 0 {
 		prefs.MasterStreakAfterWrong = qv2ClampInt(prefs.MasterStreakAfterWrong, 2, 10)
 	}
+	if prefs.RTarget != 0 {
+		// The write path clamps instead of defaulting: a client that asked for 0.99 meant
+		// "as strict as allowed", not "use the default".
+		//
+		// 写路径夹取而不是回退默认：客户端要 0.99 的意思是「尽可能严格」，不是「用默认值」。
+		prefs.RTarget = fsrsClamp(prefs.RTarget, 0.80, 0.95)
+	}
+	prefs.Timezone = qv2NormalizeTimezone(prefs.Timezone)
+	if prefs.PrefsVersion < qv2PrefsVersion {
+		prefs.PrefsVersion = qv2PrefsVersion
+	}
 	prefs.Nickname = qv2SanitizeNickname(prefs.Nickname)
+	return s.qv2StorePrefs(ctx, profileID, prefs)
+}
+
+// qv2StorePrefs writes the blob without validating it. It exists so the read path can migrate a
+// legacy blob with exactly the same statement the write path uses.
+//
+// qv2StorePrefs 不做校验地写入偏好块。它的存在是为了让读路径用与写路径完全相同的语句
+// 迁移一个旧块。
+func (s *QuizV2Service) qv2StorePrefs(ctx context.Context, profileID string, prefs dto.QuizUserPrefs) error {
 	raw, err := json.Marshal(prefs)
 	if err != nil {
 		return err
@@ -3192,7 +4198,17 @@ func (s *QuizV2Service) SavePrefs(ctx context.Context, profileID string, prefs d
 // qv2LoadPrefs reads the preference blob, filling missing fields with the defaults so a blob
 // written by an older build still yields a complete struct.
 //
+// A blob with prefsVersion 0 predates the scheduling keys entirely: it is migrated once — the
+// streak threshold becomes 4, the zone/target/fuzz/shuffle keys are filled in, the version is
+// bumped — and written back. Everything the reader had actually chosen (nickname, refresh hour,
+// active plan, option shuffling, auto-next, font size, recitation default) is carried through
+// untouched, which is the whole point of doing this as a read-time migration.
+//
 // qv2LoadPrefs 读取偏好块，缺失字段用默认值补齐，使旧版本写下的块仍得到完整结构体。
+//
+// prefsVersion 为 0 的块完全早于调度键：它被迁移一次——连对阈值改为 4、补齐时区/目标/抖动/
+// 穿插键、提升版本号——然后写回。读者真正选过的一切（昵称、刷新小时、当前计划、选项乱序、
+// 自动下一题、字号、背诵默认）都原样带过，这正是把这件事做成读取时迁移的全部意义。
 func (s *QuizV2Service) qv2LoadPrefs(ctx context.Context, profileID string) (dto.QuizUserPrefs, error) {
 	prefs := qv2DefaultPrefs()
 	db, err := s.user()
@@ -3210,6 +4226,20 @@ func (s *QuizV2Service) qv2LoadPrefs(ctx context.Context, profileID string) (dto
 	if strings.TrimSpace(raw) != "" {
 		_ = json.Unmarshal([]byte(raw), &prefs)
 	}
+	// The version must be read from the blob itself: prefs is pre-filled with the current
+	// defaults, so a missing key would otherwise look like an already-migrated blob.
+	//
+	// 版本必须从块本身读出：prefs 已预填当前默认值，否则缺失的键会看起来像已经迁移过的块。
+	var versionProbe struct {
+		PrefsVersion int `json:"prefsVersion"`
+	}
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &versionProbe)
+	}
+	migrated := versionProbe.PrefsVersion < qv2PrefsVersion
+	if migrated {
+		prefs.MasterStreakAfterWrong = 4
+	}
 	if strings.TrimSpace(prefs.FontSize) == "" {
 		prefs.FontSize = "md"
 	}
@@ -3218,38 +4248,89 @@ func (s *QuizV2Service) qv2LoadPrefs(ctx context.Context, profileID string) (dto
 		prefs.RefreshHour = &rh
 	}
 	if prefs.MasterStreakAfterWrong <= 0 {
-		prefs.MasterStreakAfterWrong = 5
+		prefs.MasterStreakAfterWrong = 4
 	} else {
 		prefs.MasterStreakAfterWrong = qv2ClampInt(prefs.MasterStreakAfterWrong, 2, 10)
+	}
+	if prefs.RTarget <= 0 {
+		prefs.RTarget = 0.90
+	} else {
+		prefs.RTarget = fsrsClamp(prefs.RTarget, 0.80, 0.95)
+	}
+	prefs.Timezone = qv2NormalizeTimezone(prefs.Timezone)
+	if prefs.FuzzEnabled == nil {
+		on := true
+		prefs.FuzzEnabled = &on
+	}
+	if prefs.ShuffleFlashback == nil {
+		on := true
+		prefs.ShuffleFlashback = &on
+	}
+	if prefs.PrefsVersion < qv2PrefsVersion {
+		prefs.PrefsVersion = qv2PrefsVersion
+	}
+	if migrated {
+		if err := s.qv2StorePrefs(ctx, profileID, prefs); err != nil {
+			s.logger.Warn("quiz v2: preference migration write failed",
+				zap.String("profile", profileID), zap.Error(err))
+		}
 	}
 	return prefs, nil
 }
 
-// qv2ProfileSchedulePrefs resolves the profile's refreshHour (default 2) and masterStreakAfterWrong (default 5).
+// qv2SchedulePrefs is the scheduling half of a profile's preferences, resolved once per request
+// so that one answer never reads two different values of the same setting.
 //
-// qv2ProfileSchedulePrefs 读取账号的每日刷新小时（默认 2）与错后连对毕业阈值（默认 5）。
-func (s *QuizV2Service) qv2ProfileSchedulePrefs(ctx context.Context, profileID string) (refreshHour int, masterStreak int) {
-	refreshHour = 2
-	masterStreak = 5
-	prefs, err := s.qv2LoadPrefs(ctx, profileID)
-	if err != nil {
-		return refreshHour, masterStreak
-	}
-	if prefs.RefreshHour != nil {
-		refreshHour = qv2ClampInt(*prefs.RefreshHour, 0, 6)
-	}
-	if prefs.MasterStreakAfterWrong != 0 {
-		masterStreak = qv2ClampInt(prefs.MasterStreakAfterWrong, 2, 10)
-	}
-	return refreshHour, masterStreak
+// qv2SchedulePrefs 是一个档案偏好里与调度有关的那一半，每请求解析一次，使一次作答不会读到
+// 同一个设置的两个不同值。
+type qv2SchedulePrefs struct {
+	RefreshHour      int
+	MasterStreak     int
+	RTarget          float64
+	FuzzEnabled      bool
+	ShuffleFlashback bool
+	Timezone         string
 }
 
-// StudyDayYmd returns the profile's active study-day YYYY-MM-DD key under its refreshHour setting.
+// qv2ProfileSchedulePrefs resolves every scheduling preference: the study-day refresh hour, the
+// graduation streak, the target retention, whether intervals are fuzzed, whether old questions
+// are interleaved, and the zone the study day is measured in.
 //
-// StudyDayYmd 按账号的刷新小时设置返回当前所属学习日（YYYY-MM-DD）。
+// qv2ProfileSchedulePrefs 读取全部调度偏好：学习日刷新小时、毕业连对阈值、目标保持率、
+// 是否对间隔抖动、是否穿插旧题，以及度量学习日的时区。
+func (s *QuizV2Service) qv2ProfileSchedulePrefs(ctx context.Context, profileID string) qv2SchedulePrefs {
+	out := qv2SchedulePrefs{
+		RefreshHour:      2,
+		MasterStreak:     4,
+		RTarget:          0.90,
+		FuzzEnabled:      true,
+		ShuffleFlashback: true,
+		Timezone:         qv2DefaultTimezone,
+	}
+	prefs, err := s.qv2LoadPrefs(ctx, profileID)
+	if err != nil {
+		return out
+	}
+	if prefs.RefreshHour != nil {
+		out.RefreshHour = qv2ClampInt(*prefs.RefreshHour, 0, 6)
+	}
+	if prefs.MasterStreakAfterWrong != 0 {
+		out.MasterStreak = qv2ClampInt(prefs.MasterStreakAfterWrong, 2, 10)
+	}
+	out.RTarget = fsrs5ClampRTarget(prefs.RTarget)
+	out.FuzzEnabled = prefs.FuzzEnabled == nil || *prefs.FuzzEnabled
+	out.ShuffleFlashback = prefs.ShuffleFlashback == nil || *prefs.ShuffleFlashback
+	out.Timezone = qv2NormalizeTimezone(prefs.Timezone)
+	return out
+}
+
+// StudyDayYmd returns the profile's active study-day YYYY-MM-DD key under its refreshHour and
+// timezone settings.
+//
+// StudyDayYmd 按账号的刷新小时与时区设置返回当前所属学习日（YYYY-MM-DD）。
 func (s *QuizV2Service) StudyDayYmd(ctx context.Context, profileID string) string {
-	refreshHour, _ := s.qv2ProfileSchedulePrefs(ctx, profileID)
-	dayYmd, _, _ := qv2StudyDayBounds(time.Now().Unix(), refreshHour)
+	prefs := s.qv2ProfileSchedulePrefs(ctx, profileID)
+	dayYmd, _, _ := qv2StudyDayBoundsInTZ(time.Now().Unix(), prefs.RefreshHour, prefs.Timezone)
 	return dayYmd
 }
 
@@ -3502,12 +4583,25 @@ func (s *QuizV2Service) qv2DeferDueCards(ctx context.Context, profileID string, 
 
 // qv2PlanStats fills in a plan's live progress against a snapshot taken once per request.
 //
+// It is a read: it never moves a due date. Overflow is reported through OverflowDueCount and
+// only POST /defer (DeferPlanOverflow) actually pushes cards to tomorrow, so a GET can be
+// retried, cached or issued by two tabs at once without changing what the reader will see.
+//
 // qv2PlanStats 用每请求取一次的快照填充计划的实时进度。
+//
+// 它是只读的：从不移动到期日。溢出通过 OverflowDueCount 报告，只有 POST /defer
+// （DeferPlanOverflow）才真正把卡片推到明天，因此一个 GET 可以被重试、缓存或由两个标签页
+// 同时发出，而不会改变读者将看到的东西。
 func (s *QuizV2Service) qv2PlanStats(ctx context.Context, profileID string, row qv2PlanRow,
 	snap *qv2UserSnapshot) (dto.QuizPlanDTO, error) {
-	return s.qv2PlanStatsInternal(ctx, profileID, row, snap, true)
+	return s.qv2PlanStatsInternal(ctx, profileID, row, snap, false)
 }
 
+// qv2PlanStatsInternal computes a plan's counters. deferOverflow is only true for the one caller
+// that has been asked to move the backlog (DeferPlanOverflow); every read path passes false.
+//
+// qv2PlanStatsInternal 计算一个计划的计数。deferOverflow 只对被要求移动积压的那一个调用方
+// （DeferPlanOverflow）为真；每条读取路径都传 false。
 func (s *QuizV2Service) qv2PlanStatsInternal(ctx context.Context, profileID string, row qv2PlanRow,
 	snap *qv2UserSnapshot, deferOverflow bool) (dto.QuizPlanDTO, error) {
 
@@ -3518,9 +4612,9 @@ func (s *QuizV2Service) qv2PlanStatsInternal(ctx context.Context, profileID stri
 	}
 	out.TotalInScope = len(scopeQIDs)
 
-	refreshHour, _ := s.qv2ProfileSchedulePrefs(ctx, profileID)
+	prefs := s.qv2ProfileSchedulePrefs(ctx, profileID)
 	now := time.Now().Unix()
-	_, _, nextRefresh := qv2StudyDayBounds(now, refreshHour)
+	_, _, nextRefresh := qv2StudyDayBoundsInTZ(now, prefs.RefreshHour, prefs.Timezone)
 
 	unlearned := 0
 	dueInScope := make([]string, 0, 32)
@@ -3535,7 +4629,7 @@ func (s *QuizV2Service) qv2PlanStatsInternal(ctx context.Context, profileID stri
 			dueInScope = append(dueInScope, qid)
 		}
 	}
-	newDone, reviewDone, correctDone, wrongDone, err := s.qv2TodayLog(ctx, profileID, row.PlanID, now, refreshHour)
+	newDone, reviewDone, correctDone, wrongDone, err := s.qv2TodayLog(ctx, profileID, row.PlanID, now, prefs.RefreshHour)
 	if err != nil {
 		return out, err
 	}
@@ -3544,10 +4638,25 @@ func (s *QuizV2Service) qv2PlanStatsInternal(ctx context.Context, profileID stri
 	out.TodayCorrect = correctDone
 	out.TodayWrong = wrongDone
 
-	remReview := max(0, row.DailyReview-reviewDone)
+	// TotalDueInScope is the whole backlog, before the daily quota truncates it. It is what lets
+	// the home screen say "还有 37 张顺延到明天" instead of hiding it.
+	//
+	// TotalDueInScope 是每日配额截断之前的全部积压。正是它让首页能说「还有 37 张顺延到明天」，
+	// 而不是把积压藏起来。
+	out.TotalDueInScope = len(dueInScope)
+
+	// A plan with DailyReview <= 0 means "no limit": the reader asked for everything that is due,
+	// so nothing is overflow and nothing is deferred.
+	//
+	// DailyReview <= 0 的计划表示「不限」：读者要的是全部到期的题，因此没有溢出，也没有顺延。
+	remReview := len(dueInScope)
+	if row.DailyReview > 0 {
+		remReview = max(0, row.DailyReview-reviewDone)
+	}
 	if len(dueInScope) > remReview {
 		qv2SortDueQIDs(dueInScope, snap, now)
 		overflow := dueInScope[remReview:]
+		out.OverflowDueCount = len(overflow)
 		if deferOverflow {
 			if err := s.qv2DeferDueCards(ctx, profileID, overflow, nextRefresh); err != nil {
 				return out, err
@@ -3564,7 +4673,7 @@ func (s *QuizV2Service) qv2PlanStatsInternal(ctx context.Context, profileID stri
 	}
 	out.DueCount = len(dueInScope)
 	out.TodayRemNew = qv2ClampInt(row.DailyNew-newDone, 0, unlearned)
-	out.TodayRemReview = qv2ClampInt(row.DailyReview-reviewDone, 0, out.DueCount)
+	out.TodayRemReview = qv2ClampInt(remReview, 0, out.DueCount)
 	return out, nil
 }
 
@@ -3585,8 +4694,12 @@ func (s *QuizV2Service) ListPlans(ctx context.Context, profileID string) ([]dto.
 		return nil, err
 	}
 	for _, row := range rows {
-		deferDB := row.IsActive != 0 || len(rows) == 1
-		d, err := s.qv2PlanStatsInternal(ctx, profileID, row, snap, deferDB)
+		// Listing plans is a read: an overflow is reported, never pushed. The reader decides
+		// with POST /defer, which is the only call that moves a due date.
+		//
+		// 列出计划是读取：溢出只被报告，从不被推走。读者用 POST /defer 做决定，它是唯一
+		// 会移动到期日的调用。
+		d, err := s.qv2PlanStatsInternal(ctx, profileID, row, snap, false)
 		if err != nil {
 			// A plan whose scope cannot be counted (bank replaced, table missing) is still a
 			// plan the reader can edit; report it with zero progress rather than failing the list.
@@ -3702,10 +4815,14 @@ func (s *QuizV2Service) UpsertPlan(ctx context.Context, profileID string, req dt
 }
 
 // DeletePlan removes a plan and its daily logs. When resetSRS is true it also deletes SRS
-// cards belonging to the plan's scope without touching quiz_user_state or the wrong book.
+// cards belonging to the plan's scope and clears the clean-run bookkeeping of the questions in
+// it, because a reset is a fresh start: a reader who relearns one question must not graduate it
+// on the first answer by inheriting a streak from before the reset. Attempts, the wrong book and
+// favourites are never touched.
 //
 // DeletePlan 删除一个计划及其每日日志。当 resetSRS 为 true 时，同时清理计划范围内题目的 SRS
-// 记忆卡片进度，但绝不触碰 quiz_user_state 与错题本。
+// 记忆卡片，并清零范围内题目的全对连击记录，因为重置就是重新开始：重学一道题的读者不该靠
+// 继承重置前的连击在第一次作答就让它毕业。作答次数、错题本与收藏绝不被触碰。
 func (s *QuizV2Service) DeletePlan(ctx context.Context, profileID, planID string, resetSRS bool) error {
 	profileID = strings.TrimSpace(profileID)
 	planID = strings.TrimSpace(planID)
@@ -3724,6 +4841,12 @@ func (s *QuizV2Service) DeletePlan(ctx context.Context, profileID, planID string
 					args := append([]any{profileID}, qv2AnyStrings(chunk)...)
 					if _, delErr := db.ExecContext(ctx, q, args...); delErr != nil {
 						return delErr
+					}
+					reset := `UPDATE quiz_user_state
+					            SET clean_streak = 0, last_clean_at = 0, graduated_reason = ''
+					          WHERE profile_id = ? AND qid IN ` + qv2In(len(chunk))
+					if _, resetErr := db.ExecContext(ctx, reset, args...); resetErr != nil {
+						return resetErr
 					}
 				}
 			}
@@ -3944,9 +5067,16 @@ func (s *QuizV2Service) GetPlanQueueByKind(ctx context.Context, profileID, planI
 		return nil, err
 	}
 
-	remReview := row.DailyReview - planDTO.TodayReviewDone
-	if remReview < 0 {
-		remReview = 0
+	// A plan with DailyReview <= 0 asked for everything that is due, so the queue is not
+	// truncated at all.
+	//
+	// DailyReview <= 0 的计划要的就是全部到期题，因此队列完全不被截断。
+	remReview := len(snap.due)
+	if row.DailyReview > 0 {
+		remReview = row.DailyReview - planDTO.TodayReviewDone
+		if remReview < 0 {
+			remReview = 0
+		}
 	}
 	remNew := row.DailyNew - planDTO.TodayNewDone
 	if remNew < 0 {
@@ -4135,6 +5265,8 @@ func (s *QuizV2Service) SubmitExam(ctx context.Context, profileID string, req dt
 	}
 
 	now := time.Now().Unix()
+	examPrefs := s.qv2ProfileSchedulePrefs(ctx, profileID)
+	examDayYmd, _, examNextRefresh := qv2StudyDayBoundsInTZ(now, examPrefs.RefreshHour, examPrefs.Timezone)
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		title = "模拟考试"
@@ -4208,6 +5340,17 @@ func (s *QuizV2Service) SubmitExam(ctx context.Context, profileID string, req dt
 		if _, err := s.qv2ApplyAnswer(ctx, profileID, row.QID, choice, correct, rating, now, false); err != nil {
 			return nil, err
 		}
+		// A question missed in a mock exam joins tomorrow's review. Its memory state is left
+		// alone — one exam answer is not a spaced review — but the card is pulled forward so
+		// the mistake is met again before it is forgotten.
+		//
+		// 模考中答错的题进入明日复习。它的记忆状态不动——一次考试作答不是间隔复习——但卡片
+		// 被提前，使错误在被遗忘之前再遇到一次。
+		if !correct {
+			if err := s.qv2SendWrongToTomorrow(ctx, profileID, &row, now, examDayYmd, examNextRefresh); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	result.TotalCount = len(rows)
@@ -4237,6 +5380,291 @@ func (s *QuizV2Service) SubmitExam(ctx context.Context, profileID string, req dt
 	}
 	result.SessionID = sessionID
 	return result, nil
+}
+
+// qv2SendWrongToTomorrow puts a question missed in a mock exam into tomorrow's review.
+//
+// The memory state is deliberately left alone: one exam answer is not a spaced review, and
+// letting an exam rewrite stability would let a reader grind a card by re-taking papers. Only the
+// due date moves, so the mistake is met again before it is forgotten. A question with no card at
+// all gets an initial learning card, because otherwise the mistake would never enter the
+// rotation in the first place.
+//
+// qv2SendWrongToTomorrow 把模考中答错的题放进明日复习。
+//
+// 记忆状态刻意不动：一次考试作答不是间隔复习，让考试改写 stability 会使读者能靠反复做卷子
+// 磨一张卡片。只有到期日移动，使错误在被遗忘之前再遇到一次。完全没有卡片的题会得到一张初始
+// 学习卡，否则这个错误从一开始就进不了轮转。
+func (s *QuizV2Service) qv2SendWrongToTomorrow(ctx context.Context, profileID string,
+	q *qv2QuestionRow, now int64, dayYmd string, nextRefresh int64) error {
+
+	card, err := s.qv2LoadCard(ctx, profileID, q.QID)
+	if err != nil {
+		return err
+	}
+	if card.Stability > 0 || card.LastReviewAt > 0 {
+		if card.DueAt != 0 && card.DueAt <= nextRefresh {
+			// Already due today or tomorrow: nothing to pull forward.
+			//
+			// 已经今天或明天到期：没有可提前的。
+			return nil
+		}
+		card.DueAt = nextRefresh
+		card.DayYmd = dayYmd
+		card.DayFailed = 1
+		return s.qv2SaveCard(ctx, profileID, q.QID, card)
+	}
+	fresh := FSRSCard{
+		State:        FSRSStateLearning,
+		Stability:    fsrs5W[0],
+		Difficulty:   fsrs5DInit(GradeAgain, q.Difficulty),
+		DueAt:        nextRefresh,
+		LastReviewAt: now,
+		LastInterval: 1,
+		AlgoVer:      2,
+		Grade:        GradeAgain,
+		DayYmd:       dayYmd,
+		DayFailed:    1,
+	}
+	return s.qv2SaveCard(ctx, profileID, q.QID, fresh)
+}
+
+// DeferPlanOverflow pushes today's overflow to tomorrow on the reader's explicit request.
+//
+// It is the only call that moves a due date in bulk, which is why GET /plans and GET /queue are
+// pure reads: a home screen that deferred on every refresh would silently reschedule a reader's
+// backlog just because they opened the page. keep is how many cards stay for today; nil means
+// "keep the plan's remaining review quota".
+//
+// DeferPlanOverflow 在读者明确要求时把今日溢出顺延到明天。
+//
+// 它是唯一批量移动到期日的调用，这正是 GET /plans 与 GET /queue 是纯读取的原因：一个每次刷新
+// 都顺延的首页会因为读者打开页面就悄悄重排他的积压。keep 是今天留下多少张；nil 表示
+// 「保留计划剩余的复习配额」。
+func (s *QuizV2Service) DeferPlanOverflow(ctx context.Context, profileID, planID string, keep *int) (*dto.QuizPlanDeferResp, error) {
+	profileID = strings.TrimSpace(profileID)
+	planID = strings.TrimSpace(planID)
+	if profileID == "" || planID == "" {
+		return nil, errors.New("quiz v2: profile id and plan id required")
+	}
+	row, err := s.qv2LoadPlanRow(ctx, profileID, planID)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil {
+		return nil, fmt.Errorf("quiz v2: plan %q not found", planID)
+	}
+	snap, err := s.qv2LoadSnapshot(ctx, profileID)
+	if err != nil {
+		return nil, err
+	}
+	planDTO, err := s.qv2PlanStatsInternal(ctx, profileID, *row, snap, false)
+	if err != nil {
+		return nil, err
+	}
+	prefs := s.qv2ProfileSchedulePrefs(ctx, profileID)
+	now := time.Now().Unix()
+	_, _, nextRefresh := qv2StudyDayBoundsInTZ(now, prefs.RefreshHour, prefs.Timezone)
+
+	scopeQIDs, err := s.qv2PlanScopeQIDs(ctx, planDTO)
+	if err != nil {
+		return nil, err
+	}
+	due := make([]string, 0, len(snap.due))
+	for _, qid := range scopeQIDs {
+		if _, ok := snap.due[qid]; ok {
+			due = append(due, qid)
+		}
+	}
+	qv2SortDueQIDs(due, snap, now)
+
+	keepN := planDTO.TodayRemReview
+	if keep != nil {
+		keepN = *keep
+	}
+	keepN = qv2ClampInt(keepN, 0, len(due))
+	overflow := due[keepN:]
+	if err := s.qv2DeferDueCards(ctx, profileID, overflow, nextRefresh); err != nil {
+		return nil, err
+	}
+
+	// Re-read so the returned plan already reflects the deferral: the home screen must be able
+	// to redraw its counters from this one response.
+	//
+	// 重新读取，使返回的计划已经反映顺延结果：首页必须能用这一个响应重绘计数。
+	after, err := s.qv2LoadSnapshot(ctx, profileID)
+	if err != nil {
+		return nil, err
+	}
+	planDTO, err = s.qv2PlanStatsInternal(ctx, profileID, *row, after, false)
+	if err != nil {
+		return nil, err
+	}
+	return &dto.QuizPlanDeferResp{
+		PlanID:        planID,
+		DeferredCount: len(overflow),
+		NextRefresh:   nextRefresh,
+		Plan:          planDTO,
+	}, nil
+}
+
+// GetPlanForecast buckets the plan's cards over the next days and reports the backlog that is
+// already late. Day 0 holds everything due today or earlier, which is why the first bar of the
+// chart is the tall one.
+//
+// GetPlanForecast 把计划的卡片按未来若干天分桶，并报告已经迟到的积压。第 0 天装着今天及更早
+// 到期的全部卡片，这正是图表第一根柱子最高的原因。
+func (s *QuizV2Service) GetPlanForecast(ctx context.Context, profileID, planID string, days int) (*dto.QuizPlanForecastResp, error) {
+	profileID = strings.TrimSpace(profileID)
+	planID = strings.TrimSpace(planID)
+	if profileID == "" || planID == "" {
+		return nil, errors.New("quiz v2: profile id and plan id required")
+	}
+	if days <= 0 {
+		days = 14
+	}
+	days = qv2ClampInt(days, 1, 30)
+	row, err := s.qv2LoadPlanRow(ctx, profileID, planID)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil {
+		return nil, fmt.Errorf("quiz v2: plan %q not found", planID)
+	}
+	snap, err := s.qv2LoadSnapshot(ctx, profileID)
+	if err != nil {
+		return nil, err
+	}
+	planDTO := row.qv2PlanDTO()
+	scopeQIDs, err := s.qv2PlanScopeQIDs(ctx, planDTO)
+	if err != nil {
+		return nil, err
+	}
+
+	prefs := s.qv2ProfileSchedulePrefs(ctx, profileID)
+	now := time.Now().Unix()
+	dayYmd, dayStart, nextRefresh := qv2StudyDayBoundsInTZ(now, prefs.RefreshHour, prefs.Timezone)
+	loc := qv2LoadLocation(prefs.Timezone)
+	base := time.Unix(dayStart, 0).In(loc)
+
+	out := &dto.QuizPlanForecastResp{
+		PlanID: planID,
+		Days:   days,
+		Items:  make([]dto.QuizPlanForecastDayDTO, 0, days),
+	}
+	for i := 0; i < days; i++ {
+		day := time.Date(base.Year(), base.Month(), base.Day()+i, 0, 0, 0, 0, loc)
+		out.Items = append(out.Items, dto.QuizPlanForecastDayDTO{DayYmd: day.Format(qv2DayLayout)})
+	}
+	out.Items[0].DayYmd = dayYmd
+
+	unlearned := 0
+	for _, qid := range scopeQIDs {
+		if _, ok := snap.cards[qid]; !ok {
+			unlearned++
+			continue
+		}
+		card, ok := snap.cardMap[qid]
+		if !ok {
+			continue
+		}
+		if card.DueAt < dayStart {
+			out.OverdueCount++
+		}
+		idx := 0
+		if card.DueAt > nextRefresh {
+			idx = int(math.Round(float64(card.DueAt-nextRefresh)/float64(fsrsDaySeconds))) + 1
+		}
+		if idx < 0 || idx >= days {
+			continue
+		}
+		out.Items[idx].DueCount++
+	}
+
+	newDone, _, _, _, err := s.qv2TodayLog(ctx, profileID, planID, now, prefs.RefreshHour)
+	if err != nil {
+		return nil, err
+	}
+	for i := 0; i < days; i++ {
+		avail := row.DailyNew
+		if i == 0 {
+			avail -= newDone
+		}
+		out.Items[i].NewAvail = qv2ClampInt(avail, 0, unlearned)
+	}
+	return out, nil
+}
+
+// GetSRSDetail returns one card with the history behind it: the retrievability the scheduler
+// would predict right now, the clean-run bookkeeping, and the last few reviews.
+//
+// CurrentR is computed per request rather than stored, because it changes with every passing
+// hour and a stored value would be wrong the moment it was written.
+//
+// GetSRSDetail 返回一张卡片及其背后的历史：调度器此刻会预测的可提取度、全对连击记账，以及
+// 最近几次复习。
+//
+// CurrentR 按请求计算而不是存储，因为它每过一小时就变，存下来的值在写下的那一刻就已经错了。
+func (s *QuizV2Service) GetSRSDetail(ctx context.Context, profileID, qid string) (*dto.QuizSRSDetailDTO, error) {
+	profileID = strings.TrimSpace(profileID)
+	qid = strings.TrimSpace(qid)
+	if profileID == "" {
+		return nil, errors.New("quiz v2: profile id required")
+	}
+	if qid == "" {
+		return nil, errors.New("quiz v2: qid required")
+	}
+	if _, err := s.qv2BankQuestion(ctx, qid); err != nil {
+		return nil, err
+	}
+	card, err := s.qv2LoadCard(ctx, profileID, qid)
+	if err != nil {
+		return nil, err
+	}
+	st, err := s.qv2LoadState(ctx, profileID, qid)
+	if err != nil {
+		return nil, err
+	}
+	logs, err := s.qv2RecentReviewLogs(ctx, profileID, qid, 5)
+	if err != nil {
+		return nil, err
+	}
+
+	prefs := s.qv2ProfileSchedulePrefs(ctx, profileID)
+	now := time.Now().Unix()
+	_, _, nextRefresh := qv2StudyDayBoundsInTZ(now, prefs.RefreshHour, prefs.Timezone)
+
+	out := &dto.QuizSRSDetailDTO{Logs: make([]dto.QuizReviewLogDTO, 0, len(logs))}
+	if card.LastReviewAt > 0 || card.Stability > 0 || card.DueAt > 0 {
+		if len(logs) > 0 {
+			newest := logs[0]
+			card.Explain = []string{
+				fmt.Sprintf("保持率 R=%.2f（t=%d天，S=%.1f天）", newest.Retention, newest.EffectiveDays, newest.StabilityAfter),
+				fmt.Sprintf("难度 D=%.1f", newest.DifficultyAfter),
+				fmt.Sprintf("间隔 %d → %d 天", newest.IntervalBefore, newest.IntervalAfter),
+			}
+			if newest.FuzzPct != 0 {
+				card.Explain = append(card.Explain, fmt.Sprintf("浮动 %+.1f%%", newest.FuzzPct*100))
+			}
+			if newest.OverdueDays > 0 {
+				card.Explain = append(card.Explain, fmt.Sprintf("逾期 %d 天", newest.OverdueDays))
+			}
+		}
+		out.Card = qv2CardDTO(qid, card, now, nextRefresh)
+		elapsed := 0.0
+		if card.LastReviewAt > 0 && now > card.LastReviewAt {
+			elapsed = float64(now-card.LastReviewAt) / float64(fsrsDaySeconds)
+		}
+		out.CurrentR = qv2Round2(fsrs5R(elapsed, card.Stability))
+	}
+	if st != nil {
+		out.CleanStreak = st.CleanStreak
+		out.GraduatedReason = st.GraduatedReason
+	}
+	for _, l := range logs {
+		out.Logs = append(out.Logs, qv2ReviewLogDTO(l))
+	}
+	return out, nil
 }
 
 // ListExamHistory returns the most recent sessions.
@@ -4644,9 +6072,9 @@ func (s *QuizV2Service) Bootstrap(ctx context.Context, profileID string) (*dto.Q
 	if err != nil {
 		return nil, err
 	}
-	refreshHour, _ := s.qv2ProfileSchedulePrefs(ctx, profileID)
+	prefs := s.qv2ProfileSchedulePrefs(ctx, profileID)
 	now := time.Now().Unix()
-	dayYmd, _, _ := qv2StudyDayBounds(now, refreshHour)
+	dayYmd, _, _ := qv2StudyDayBoundsInTZ(now, prefs.RefreshHour, prefs.Timezone)
 	if err := db.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(new_done + review_done), 0), COALESCE(SUM(correct_done), 0)
 		   FROM quiz_plan_daily_logs WHERE profile_id = ? AND day_ymd = ?`,
@@ -5145,8 +6573,8 @@ func (s *QuizV2Service) GetPlanAnalytics(ctx context.Context, profileID, planID 
 	}
 	cRows.Close()
 
-	refreshHour, _ := s.qv2ProfileSchedulePrefs(ctx, profileID)
-	todayYmd, dayStartUnix, _ := qv2StudyDayBounds(time.Now().Unix(), refreshHour)
+	prefs := s.qv2ProfileSchedulePrefs(ctx, profileID)
+	todayYmd, dayStartUnix, _ := qv2StudyDayBoundsInTZ(time.Now().Unix(), prefs.RefreshHour, prefs.Timezone)
 	dayBounds := make([]int64, 8)
 	for i := 0; i < 8; i++ {
 		dayBounds[i] = dayStartUnix + int64(i)*fsrsDaySeconds

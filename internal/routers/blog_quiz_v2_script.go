@@ -28,7 +28,7 @@ package routers
 // blogQuizV2AssetVer 是脚本 URL 上的版本令牌。手工递增而不是用进程启动时刻：
 // 这份脚本编译在二进制里，但它那一年的 immutable 缓存只在字节真的变化时才值得打破，
 // 一个每次重启都变的令牌会让读者在「根本没碰它」的部署后重新下载一遍。
-const blogQuizV2AssetVer = "q11"
+const blogQuizV2AssetVer = "q12"
 
 // blogQuizV2Script 是工作台的全部交互。
 //
@@ -272,7 +272,10 @@ const blogQuizV2Script = `
     prefs: {
       autoNext: false, shuffleOptions: false, fontSize: 'md',
       reciteDefault: false, activePlanID: '', themeHint: 'system', nickname: '',
-      refreshHour: 2, masterStreakAfterWrong: 5
+      refreshHour: 2, masterStreakAfterWrong: 4,
+      /* 记忆相关的四个偏好。布尔值用「不等于 false」读，因此一个缺字段的旧偏好块
+         仍然读作开启——默认值才是多数读者想要的行为，省略该键不该静默关掉它。 */
+      rTarget: 0.90, fuzzEnabled: true, shuffleFlashback: true, timezone: 'Asia/Shanghai'
     },
     recite: false,
     bank: 'kaoyan',
@@ -391,7 +394,11 @@ const blogQuizV2Script = `
     S.prefs.themeHint = String(pick(p, ['themeHint'], 'system'));
     S.prefs.nickname = String(pick(p, ['nickname'], ''));
     S.prefs.refreshHour = num(pick(p, ['refreshHour'], 2), 2);
-    S.prefs.masterStreakAfterWrong = num(pick(p, ['masterStreakAfterWrong'], 5), 5);
+    S.prefs.masterStreakAfterWrong = num(pick(p, ['masterStreakAfterWrong'], 4), 4);
+    S.prefs.rTarget = num(pick(p, ['rTarget'], 0.90), 0.90);
+    S.prefs.fuzzEnabled = pick(p, ['fuzzEnabled'], undefined) !== false;
+    S.prefs.shuffleFlashback = pick(p, ['shuffleFlashback'], undefined) !== false;
+    S.prefs.timezone = String(pick(p, ['timezone'], 'Asia/Shanghai'));
   }
 
   function savePrefs() {
@@ -404,7 +411,11 @@ const blogQuizV2Script = `
       themeHint: S.prefs.themeHint || 'system',
       nickname: String(S.prefs.nickname || ''),
       refreshHour: num(S.prefs.refreshHour, 2),
-      masterStreakAfterWrong: num(S.prefs.masterStreakAfterWrong, 5)
+      masterStreakAfterWrong: num(S.prefs.masterStreakAfterWrong, 4),
+      rTarget: num(S.prefs.rTarget, 0.90),
+      fuzzEnabled: S.prefs.fuzzEnabled !== false,
+      shuffleFlashback: S.prefs.shuffleFlashback !== false,
+      timezone: String(S.prefs.timezone || 'Asia/Shanghai')
     }).catch(function () {
       toast('设置没能同步到云端，本次仍然生效', true);
     });
@@ -768,6 +779,21 @@ const blogQuizV2Script = `
       function () { startQueue(plan, 'review'); }));
     box.appendChild(cta);
 
+    /* 溢出顺延：今日到期的卡片多于每日配额时，把积压如实说出来，并给一个出口。
+       把积压藏在配额后面，读者看到的是「今天只有 20 张」，第二天却发现多了 40 张。 */
+    var overflow = num(pick(plan, ['overflowDueCount'], 0), 0);
+    if (overflow > 0) {
+      var deferBar = el('div', 'qz-defer-bar');
+      deferBar.appendChild(el('span', null,
+        '今日到期 ' + num(pick(plan, ['totalDueInScope'], 0), 0) + ' 张，超出每日配额 ' + overflow + ' 张'));
+      var deferBtn = el('button', 'qz-btn is-soft', '延后到明日');
+      deferBtn.type = 'button';
+      deferBtn.id = 'qz-defer-btn';
+      on(deferBtn, 'click', function () { deferPlanOverflow(plan, deferBtn); });
+      deferBar.appendChild(deferBtn);
+      box.appendChild(deferBar);
+    }
+
     if (!newN && !revN) {
       var done = el('div', 'qz-done');
       done.appendChild(el('b', null, '今日已完成'));
@@ -780,6 +806,25 @@ const blogQuizV2Script = `
       box.appendChild(done);
     }
     return box;
+  }
+
+  /* deferPlanOverflow 把今日溢出的复习顺延到明天。
+     服务端在同一次往返里返回刷新后的计划，但首页其它数字来自 bootstrap，所以这里仍然重取一次
+     再重绘：只改一个数字会让「今日已做 / 待复习」互相矛盾。 */
+  function deferPlanOverflow(plan, btn) {
+    var id = planID(plan);
+    if (!id) { return; }
+    if (btn) { btn.disabled = true; }
+    apiPost(API + '/plans/' + encodeURIComponent(id) + '/defer', {}).then(function (r) {
+      var deferred = num(r && r.deferredCount, 0);
+      return refreshBoot().then(function () { return deferred; });
+    }).then(function (deferred) {
+      paintView();
+      toast(deferred > 0 ? '已把 ' + deferred + ' 张顺延到明日' : '今天没有需要顺延的卡片');
+    }).catch(function (err) {
+      if (btn) { btn.disabled = false; }
+      toast('顺延失败：' + (err.message || '未知错误'), true);
+    });
   }
 
   function summaryCard() {
@@ -983,10 +1028,11 @@ const blogQuizV2Script = `
   function openSettings(onClose) {
     var body = el('div');
 
-    function toggleRow(label, hint, get, set) {
+    function toggleRow(label, hint, get, set, id) {
       var row = el('label', 'qz-check');
       var cb = el('input');
       cb.type = 'checkbox';
+      if (id) { cb.id = id; }
       cb.checked = !!get();
       on(cb, 'change', function () { set(cb.checked); savePrefs(); });
       row.appendChild(cb);
@@ -999,6 +1045,37 @@ const blogQuizV2Script = `
       }
       row.appendChild(t);
       return row;
+    }
+
+    /* selectRow 是「一个下拉框」的通用写法：标签、id、选项、读值、写值，外加一个改完之后的动作。
+       刷新时间、毕业次数、目标保持率与时区共用它——四段几乎逐字相同的建 DOM 代码没有理由存在四份。 */
+    function selectRow(label, id, opts, get, set, after) {
+      var field = el('div', 'qz-field');
+      field.appendChild(el('span', 'qz-label', label));
+      var sel = el('select', 'qz-select');
+      sel.id = id;
+      opts.forEach(function (o) {
+        var opt = el('option');
+        opt.value = String(o[0]);
+        opt.textContent = String(o[1]);
+        sel.appendChild(opt);
+      });
+      sel.value = String(get());
+      on(sel, 'change', function () {
+        set(sel.value);
+        var p = savePrefs();
+        if (after) { p.then(after); }
+      });
+      field.appendChild(sel);
+      return field;
+    }
+
+    /* 刷新时间、毕业次数、目标保持率都会改变「今天还剩多少」，所以改完要重取 bootstrap 并重绘。 */
+    function afterPlanPref() {
+      if (S.tab !== 'plan') { return; }
+      return refreshBoot().then(function () {
+        if (!S.wb && S.tab === 'plan') { paintView(); }
+      });
     }
 
     body.appendChild(toggleRow('自动跳题', '答对后 0.6 秒进入下一题',
@@ -1046,58 +1123,64 @@ const blogQuizV2Script = `
     nickField.appendChild(nickIn);
     body.appendChild(nickField);
 
-    var rhField = el('div', 'qz-field');
-    rhField.appendChild(el('span', 'qz-label', '每日刷新时间'));
-    var rhSel = el('select', 'qz-select');
-    rhSel.id = 'qz-refresh-hour';
-    for (var rh = 0; rh <= 6; rh++) {
-      var rhOpt = el('option');
-      rhOpt.value = String(rh);
-      rhOpt.textContent = pad2(rh) + ':00';
-      rhSel.appendChild(rhOpt);
-    }
-    rhSel.value = String(num(S.prefs.refreshHour, 2));
-    on(rhSel, 'change', function () {
-      S.prefs.refreshHour = num(rhSel.value, 2);
-      savePrefs().then(function () {
-        if (S.tab === 'plan') {
-          return refreshBoot().then(function () {
-            if (!S.wb && S.tab === 'plan') { paintView(); }
-          });
-        }
-      });
-    });
-    rhField.appendChild(rhSel);
-    body.appendChild(rhField);
+    var rhOpts = [];
+    for (var rh = 0; rh <= 6; rh++) { rhOpts.push([rh, pad2(rh) + ':00']); }
+    body.appendChild(selectRow('每日刷新时间', 'qz-refresh-hour', rhOpts,
+      function () { return num(S.prefs.refreshHour, 2); },
+      function (v) { S.prefs.refreshHour = num(v, 2); },
+      afterPlanPref));
 
-    var msField = el('div', 'qz-field');
-    msField.appendChild(el('span', 'qz-label', '错后连对自动掌握'));
-    var msSel = el('select', 'qz-select');
-    msSel.id = 'qz-master-streak';
-    [3, 5, 7, 10].forEach(function (cnt) {
-      var msOpt = el('option');
-      msOpt.value = String(cnt);
-      msOpt.textContent = cnt + ' 次';
-      msSel.appendChild(msOpt);
-    });
-    msSel.value = String(num(S.prefs.masterStreakAfterWrong, 5));
-    on(msSel, 'change', function () {
-      S.prefs.masterStreakAfterWrong = num(msSel.value, 5);
-      savePrefs().then(function () {
-        if (S.tab === 'plan') {
-          return refreshBoot().then(function () {
-            if (!S.wb && S.tab === 'plan') { paintView(); }
-          });
-        }
-      });
-    });
-    msField.appendChild(msSel);
-    body.appendChild(msField);
+    /* 这里量的是「干净连对」：做错之后连续多少次全对才算真正掌握。标签说清楚它数的是
+       什么，读者才知道把它调大意味着更长的巩固期。 */
+    body.appendChild(selectRow('干净连对毕业次数', 'qz-master-streak',
+      [[2, '2 次'], [3, '3 次'], [4, '4 次'], [5, '5 次'], [7, '7 次'], [10, '10 次']],
+      function () { return num(S.prefs.masterStreakAfterWrong, 4); },
+      function (v) { S.prefs.masterStreakAfterWrong = num(v, 4); },
+      afterPlanPref));
+
+    /* 目标保持率：调度器瞄准的可提取度。越高间隔越短、复习越多，这是读者唯一能直接
+       权衡「记得牢」与「每天花多少时间」的旋钮。 */
+    body.appendChild(selectRow('目标保持率', 'qz-r-target',
+      [['0.80', '80%（间隔最长）'], ['0.85', '85%'], ['0.90', '90%（推荐）'], ['0.95', '95%（最稳）']],
+      function () { return num(S.prefs.rTarget, 0.90).toFixed(2); },
+      function (v) { S.prefs.rTarget = num(v, 0.90); },
+      afterPlanPref));
+
+    /* 学习日的起止由时区决定，不由设备时钟决定：换手机、换时区不该让「今天」跳一天。 */
+    body.appendChild(selectRow('学习日时区', 'qz-timezone',
+      [['Asia/Shanghai', 'Asia/Shanghai · 北京时间'],
+        ['Asia/Tokyo', 'Asia/Tokyo · 东京'],
+        ['UTC', 'UTC'],
+        ['America/New_York', 'America/New_York · 纽约'],
+        ['America/Los_Angeles', 'America/Los_Angeles · 洛杉矶'],
+        ['Europe/London', 'Europe/London · 伦敦']],
+      function () { return String(S.prefs.timezone || 'Asia/Shanghai'); },
+      function (v) { S.prefs.timezone = String(v || 'Asia/Shanghai'); },
+      afterPlanPref));
+
+    body.appendChild(toggleRow('复习间隔浮动', '±8% 随机抖动，避免同一天的卡片挤在一起',
+      function () { return S.prefs.fuzzEnabled !== false; },
+      function (v) { S.prefs.fuzzEnabled = v; }, 'qz-fuzz-enabled'));
+
+    /* 回闪重练时重新排列选项：第二次看到同一道题，读者记住的往往是「第二个是牙釉质」，
+       而不是牙釉质本身。关掉它，回闪就只剩位置记忆。 */
+    body.appendChild(toggleRow('回闪选项乱序', '回闪重练时重新排列选项，防止记住位置',
+      function () { return S.prefs.shuffleFlashback !== false; },
+      function (v) {
+        S.prefs.shuffleFlashback = v;
+        if (S.wb) { S.wb.optPerm = {}; }
+      }, 'qz-shuffle-flashback'));
 
     var hint = el('p', 'qz-sub');
     hint.textContent = '快捷键：1–5 / A–E 选项，Enter 确认或下一题，左右方向键切题，' +
       '空格 展开解析，S 收藏，G 答题卡，Esc 退出。';
     body.appendChild(hint);
+
+    /* 这句话是给「把手机时间调快就能跳过复习」这个念头的一句实话：耗时由服务端记录，
+       客户端时钟只影响它自己。 */
+    var clockHint = el('p', 'qz-sub');
+    clockHint.textContent = '作答时间由服务器记录，修改手机时间无效。';
+    body.appendChild(clockHint);
 
     var foot = footRow();
     var out = el('button', 'qz-btn is-danger', '退出切换口令');
@@ -2054,6 +2137,9 @@ const blogQuizV2Script = `
     var g = o.group || null;
     q.group = String(g ? pick(g, ['sharedStem'], '') : pick(o, ['groupStem', 'caseStem'], ''));
     q.groupType = String(g ? pick(g, ['groupType'], '') : pick(o, ['groupType'], ''));
+    /* groupKey 是选项排列的种子之一：同一组的几道题必须共用同一套排列，
+       否则 B1 的共用备选答案与下面的按钮会各自洗牌、互相错位。 */
+    q.groupKey = String(g ? pick(g, ['groupKey'], '') : pick(o, ['groupKey'], ''));
     q.groupIndex = num(pick(o, ['groupSeq', 'groupIndex'], 0), 0);
     q.groupTotal = num(g ? pick(g, ['totalInGroup'], 0) : pick(o, ['groupTotal'], 0), 0);
     q.groupOptions = arr(g ? pick(g, ['sharedOptions'], []) : pick(o, ['groupOptions'], [])).map(normOption);
@@ -2202,6 +2288,11 @@ const blogQuizV2Script = `
       reviewCount: num(opts.reviewCount, 0),
       newCount: num(opts.newCount, 0),
       requeue: {}, autoTimer: 0, busy: false, loadingMore: false,
+      /* sessionSeed 每次开场生成一次：同一个读者在同一天连开两场，选项排列不该一模一样，
+         但在同一场里必须完全稳定（重绘、回包、展开解析都不能让选项跳位置）。
+         optPerm 按 permKey#round 缓存排列，回闪的每一轮各有自己的顺序。 */
+      sessionSeed: String(Date.now()) + '-' + String(Math.random()).slice(2, 10),
+      optPerm: {},
       exam: opts.exam || null,
       filter: 'all',
       error: '',
@@ -2402,6 +2493,9 @@ const blogQuizV2Script = `
       return;
     }
     var q = wb.list[wb.idx];
+    /* 出题时刻：/answer 的 elapsedMs 由它与提交时刻相减得到，
+       服务端据此把「比读完题干还快」的提交当作蒙对。 */
+    q._shownAt = Date.now();
     var wrap = el('div', 'qz-qwrap' + (dir === 'prev' ? ' is-prev' : ''));
     wrap.appendChild(questionCard(q));
     imm.cardHost.appendChild(wrap);
@@ -2533,22 +2627,18 @@ const blogQuizV2Script = `
     row.appendChild(next);
 
     /* 计划模式答对后，这一行是「这道题下次什么时候再见」的唯一出口。
-       读者对间隔的直觉比算法准——「蒙对」与「太简单」正是算法看不见的两种信息。 */
+       读者对间隔的直觉比算法准——「没把握」与「运气好」正是算法看不见的两种信息。 */
     if (wb.mode === 'plan' && q.answered && q.correct) {
       row.appendChild(srsBar(q));
     }
   }
 
+  /* srsIsMastered 认三种「这道题不再排队」的说法：状态 4、已掌握/不再推送，以及服务端在
+     FSRS-5 下用的「已毕业，约 N 年后复习」。措辞属于服务端，这里只认语义。 */
   function srsIsMastered(s) {
     if (!s) { return false; }
     var lbl = String(pick(s, ['nextLabel', 'label', 'next'], ''));
-    return num(s.state, 0) === 4 || /已掌握|不再推送/.test(lbl);
-  }
-
-  function srsIsTomorrow(s) {
-    if (!s || srsIsMastered(s)) { return false; }
-    var lbl = String(pick(s, ['nextLabel', 'label', 'next'], ''));
-    return /明天|1\s*天/.test(lbl);
+    return num(s.state, 0) === 4 || /已掌握|不再推送|已毕业/.test(lbl);
   }
 
   function srsNextLabel(s) {
@@ -2558,69 +2648,106 @@ const blogQuizV2Script = `
     return label + ' 复习';
   }
 
+  /* srsBar 是「这道题下次什么时候再见」的唯一出口。
+     三个键是读者对间隔的直觉，而算法看不见它：
+       · 已掌握 —— 真会，直接毕业不再推送；
+       · 没把握 —— 会一半，重排间隔并把题拉回来再看一次；
+       · 运气好 —— 蒙对的，同样重排并回闪。
+     已掌握的卡片只剩后两个：一道毕业的题不该再出现「已掌握」这个键。
+     服务端把最近一次复习的调度因子写在 explain 里，点整块或「依据」就地展开，
+     读者因此能看到下次日期为何移动，而不是只看到一个数字。 */
   function srsBar(q) {
     var wb = S.wb;
     var row = el('div', 'qz-srsbar');
     var cur = wb.srs[q.qid] || q.srs;
-    var text = el('span');
+    var text = el('span', 'qz-srs-next');
     var b = el('b', null, srsNextLabel(cur));
     var suf = el('span', null, srsIsMastered(cur) ? '' : ' · 下次复习');
     text.appendChild(b);
     text.appendChild(suf);
     row.appendChild(text);
 
+    var explain = el('div', 'qz-srs-explain');
+    explain.hidden = true;
+    row.appendChild(explain);
+
+    function factors(s) {
+      var list = arr(s && s.explain);
+      clear(explain);
+      for (var i = 0; i < list.length; i++) {
+        explain.appendChild(el('span', null, String(list[i])));
+      }
+      if (!list.length) { explain.hidden = true; }
+      return list.length > 0;
+    }
+    function toggleFactors() {
+      if (!explain.firstChild) { return; }
+      explain.hidden = !explain.hidden;
+      text.setAttribute('aria-expanded', explain.hidden ? 'false' : 'true');
+    }
+    on(text, 'click', toggleFactors);
+
     var sp = el('span', 'qz-sp');
     row.appendChild(sp);
+
+    var why = el('button', 'qz-btn is-sm is-soft', '依据');
+    why.type = 'button';
+    why.hidden = true;
+    on(why, 'click', toggleFactors);
+    sp.appendChild(why);
 
     function syncLabel(s) {
       b.textContent = srsNextLabel(s);
       suf.textContent = srsIsMastered(s) ? '' : ' · 下次复习';
+      why.hidden = !factors(s);
       refreshSrs(q);
     }
 
-    function renderActs(s) {
-      clear(sp);
-      var acts;
-      if (srsIsMastered(s)) {
-        acts = [['蒙对', 2, '已缩短间隔', 'is-guess']];
-      } else if (srsIsTomorrow(s)) {
-        acts = [
-          ['4 天后再看', 4, '4 天后复习', ''],
-          ['直接掌握', 5, '已掌握，不再推送', 'is-master'],
-          ['蒙对', 2, '已缩短间隔', 'is-guess']
-        ];
-      } else {
-        acts = [
-          ['直接掌握', 5, '已掌握，不再推送', 'is-master'],
-          ['蒙对', 2, '已缩短间隔', 'is-guess']
-        ];
+    /* 三个键的顺序是刻意的：最左边永远是读者最可能点的那个（真会，即已掌握）。 */
+    function actList(s) {
+      var acts = [
+        { label: '没把握', action: 'partial', rating: 2, cls: 'is-warn', hint: '已重排复习' },
+        { label: '运气好', action: 'guess', rating: 2, cls: 'is-guess', hint: '已重排复习' }
+      ];
+      if (!srsIsMastered(s)) {
+        acts.unshift({ label: '已掌握', action: 'master', rating: 5, cls: 'is-master', hint: '已掌握，不再推送' });
       }
-      acts.forEach(function (a) {
-        var btn = el('button', 'qz-srs-act' + (a[3] ? ' ' + a[3] : ''), a[0]);
+      return acts;
+    }
+
+    function renderActs(s) {
+      qsa('.qz-srs-act', sp).forEach(function (x) {
+        if (x.parentNode) { x.parentNode.removeChild(x); }
+      });
+      actList(s).forEach(function (a) {
+        var btn = el('button', 'qz-srs-act ' + a.cls, a.label);
         btn.type = 'button';
         on(btn, 'click', function () {
           var prev = wb.srs[q.qid] || q.srs;
           /* 乐观：先改文案、先取消自动跳题，零等待不重建题卡。 */
           if (wb.autoTimer) { clearTimeout(wb.autoTimer); wb.autoTimer = 0; }
-          var optSrs = { nextLabel: a[2], state: a[1] === 5 ? 4 : 2 };
+          var optSrs = { nextLabel: a.hint, state: a.action === 'master' ? 4 : 2 };
           wb.srs[q.qid] = optSrs;
           q.srs = optSrs;
           syncLabel(optSrs);
           qsa('.qz-srs-act', sp).forEach(function (x) { x.disabled = true; });
-          apiPost(API + '/srs/adjust', { qid: q.qid, planId: wb.planID, rating: a[1] })
+          apiPost(API + '/srs/adjust',
+            { qid: q.qid, planId: wb.planID, action: a.action, rating: a.rating })
             .then(function (resp) {
               var nextSrs = resp || optSrs;
               wb.srs[q.qid] = nextSrs;
               q.srs = nextSrs;
               syncLabel(nextSrs);
               renderActs(nextSrs);
-              if (a[1] === 2) {
-                if (S.wb === wb && !q._guessedRequeued) {
-                  q._guessedRequeued = true;
-                  requeueFlashback(q, 2);
-                }
-              } else {
-                toast(a[1] === 5 ? '已标记直接掌握，不再推送' : '下次复习时间已调整');
+              if (a.action === 'master') {
+                toast('已标记直接掌握，不再推送');
+                return;
+              }
+              /* 没把握与运气好都要把这道题拉回来再看一次：间隔已由后端重排，但「今天还不会」
+                 这件事只有会话内回闪能解决。每题只回闪一次，避免读者在同一个键上被反复打扰。 */
+              if (S.wb === wb && wb.mode === 'plan' && !q._guessedRequeued) {
+                q._guessedRequeued = true;
+                requeueFlashback(q, a.action === 'partial' ? 3 : 2);
               }
             }).catch(function (err) {
               wb.srs[q.qid] = prev;
@@ -2634,6 +2761,7 @@ const blogQuizV2Script = `
       });
     }
 
+    syncLabel(cur);
     renderActs(cur);
     return row;
   }
@@ -2752,6 +2880,10 @@ const blogQuizV2Script = `
       card.appendChild(dupBox);
     }
 
+    /* 排列必须先于任何选项渲染算出来：B1 的共用备选答案与普通题的选项行共用同一套
+       (permKey, round) 排列，而解析里的答案字母也要靠这两张映射表换算。 */
+    applyDispMaps(q, optionRows(q));
+
     if (q.groupType === 'a3a4' && q.group) { card.appendChild(caseBlock(q)); }
     if (q.groupType === 'b1' && q.groupOptions.length) { card.appendChild(poolBlock(q)); }
 
@@ -2810,33 +2942,105 @@ const blogQuizV2Script = `
     var box = el('div', 'qz-pool');
     box.appendChild(el('span', 'qz-pool-h', '共用备选答案'));
     var ol = el('ol');
-    for (var i = 0; i < q.groupOptions.length; i++) {
+    var rows = optionRows(q);
+    for (var i = 0; i < rows.length; i++) {
       var li = el('li');
-      var gop = q.groupOptions[i] || {};
-      li.appendChild(el('span', 'qz-k', (gop.key || String.fromCharCode(65 + i)) + '. '));
-      li.appendChild(document.createTextNode(String(gop.text == null ? '' : gop.text)));
+      li.appendChild(el('span', 'qz-k', rows[i].dispKey + '. '));
+      li.appendChild(document.createTextNode(rows[i].text));
       ol.appendChild(li);
     }
     box.appendChild(ol);
     return box;
   }
 
-  function optionOrder(q) {
-    var src = q.optionList && q.optionList.length ? q.optionList : q.groupOptions;
-    var out = [];
-    for (var i = 0; i < src.length; i++) {
-      var op = src[i] || {};
-      out.push({ letter: op.key || String.fromCharCode(65 + i), text: String(op.text == null ? '' : op.text) });
+  /* ── 选项排列：真正重排字母 ────────────────────────────────────────
+     上一版打乱的是数组顺序，却把每个选项原来的字母一起搬走，于是画面上出现
+     「C. 牙釉质 / A. 牙本质」这种顺序——字母成了标签而不是位置。这一版反过来：
+     画面上第 i 行永远显示字母 A+i，文本来自洗牌后的选项，字母跟着位置走。
+
+     排列必须确定：同一道题在同一次会话的同一轮里永远得到同一个顺序，否则收起再展开
+     解析、服务端回包后重绘，选项都会跳一次位置。种子是
+     permKey + 会话种子 + 回闪轮次，经 FNV-1a 后驱动一个线性同余发生器。 */
+  function fnv1a(str) {
+    var h = 0x811c9dc5;
+    var s = String(str == null ? '' : str);
+    for (var i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
     }
-    /* 共用备选答案池不参与乱序：B 型题的选项是「A–E 五个备选答案」，
-       打乱它们等于把题干里的字母指向换掉，题目直接失去意义。 */
-    if (S.prefs.shuffleOptions && q.groupType !== 'b1') {
-      for (var j = out.length - 1; j > 0; j--) {
-        var k = Math.floor(Math.random() * (j + 1));
-        var t = out[j];
-        out[j] = out[k];
-        out[k] = t;
-      }
+    return h >>> 0;
+  }
+
+  /* permOn：背诵模式下选项就是答案，重排只会让人找不到；判断题只有「对 / 错」两项，
+     换位置没有任何意义。除此之外，回闪题由「回闪选项乱序」控制，首次作答由「选项乱序」控制。 */
+  function permOn(q) {
+    if (S.recite) { return false; }
+    if (String(q.typeStr || '').indexOf('判断') >= 0) { return false; }
+    if (q._isFlashback) { return S.prefs.shuffleFlashback !== false; }
+    return !!S.prefs.shuffleOptions;
+  }
+
+  function permIndexes(q, n) {
+    var idx = [];
+    for (var i = 0; i < n; i++) { idx.push(i); }
+    if (!permOn(q) || n < 2) { return idx; }
+    var wb = S.wb;
+    var permKey = String((q.group && q.group.groupKey) || q.groupKey || q.qid);
+    var round = num(q._flashRound, 0);
+    var cacheKey = permKey + '#' + round;
+    if (wb && wb.optPerm && wb.optPerm[cacheKey]) { return wb.optPerm[cacheKey]; }
+    var seed = permKey + '|' + (wb && wb.sessionSeed ? wb.sessionSeed : '') + '|' + round;
+    var state = fnv1a(seed) || 1;
+    for (var j = n - 1; j > 0; j--) {
+      state = (state * 1664525 + 1013904223) >>> 0;
+      var k = state % (j + 1);
+      var t = idx[j];
+      idx[j] = idx[k];
+      idx[k] = t;
+    }
+    if (wb && wb.optPerm) { wb.optPerm[cacheKey] = idx; }
+    return idx;
+  }
+
+  /* optionRows 返回画面上从上到下的选项行：dispKey 是这一行显示的字母，
+     origKey 是题库里的原始字母，text 是选项文本。B1 的共用备选答案与普通题的选项
+     走同一套排列，因此「A–E 五个备选答案」与下面的按钮永远对得上。 */
+  function optionRows(q) {
+    var src = (q.groupType === 'b1' && q.groupOptions.length) ? q.groupOptions : arr(q.optionList);
+    var idx = permIndexes(q, src.length);
+    var rows = [];
+    for (var i = 0; i < idx.length; i++) {
+      var op = src[idx[i]] || {};
+      rows.push({
+        dispKey: String.fromCharCode(65 + i),
+        origKey: String(op.key || String.fromCharCode(65 + idx[i])),
+        text: String(op.text == null ? '' : op.text)
+      });
+    }
+    return rows;
+  }
+
+  /* applyDispMaps 把「显示字母」与「原始字母」两张对照表记在题上。
+     判分、高亮与解析里的答案字母全部经由它们换算，读者因此不会看到
+     「选项是 C，答案却写 A」这种错位。未启用重排时两张表都是恒等映射。 */
+  function applyDispMaps(q, rows) {
+    var toOrig = {}, toDisp = {};
+    for (var i = 0; i < rows.length; i++) {
+      toOrig[rows[i].dispKey] = rows[i].origKey;
+      toDisp[rows[i].origKey] = rows[i].dispKey;
+    }
+    q._dispToOrig = toOrig;
+    q._origToDisp = toDisp;
+  }
+
+  /* dispLetters 把题库里的原始答案字母翻译成屏幕上当前显示的字母。 */
+  function dispLetters(q, orig) {
+    var map = q._origToDisp || {};
+    var t = String(orig == null ? '' : orig);
+    var out = '';
+    for (var i = 0; i < t.length; i++) {
+      var c = t.charAt(i);
+      out += (map[c] || c);
     }
     return out;
   }
@@ -2860,21 +3064,24 @@ const blogQuizV2Script = `
 
   function optionsBlock(q) {
     var opts = el('div', 'qz-opts');
-    var order = optionOrder(q);
-    if (!order.length) {
+    var rows = optionRows(q);
+    if (!rows.length) {
       opts.appendChild(el('div', 'qz-note', '这道题没有选项。'));
       return opts;
     }
-    order.forEach(function (op) {
+    rows.forEach(function (row) {
       var b = el('button', 'qz-opt');
       b.type = 'button';
-      b.setAttribute('data-letter', op.letter);
-      var st = optionState(q, op.letter);
+      /* data-letter 是这一行显示的字母，data-orig 是它对应的题库原始字母：
+         前者只用于显示与键盘快捷键，后者才是判分与提交的依据。 */
+      b.setAttribute('data-letter', row.dispKey);
+      b.setAttribute('data-orig', row.origKey);
+      var st = optionState(q, row.origKey);
       if (st) { b.setAttribute('data-state', st); }
       if (q.answered || S.recite) { b.disabled = true; }
-      b.appendChild(el('span', 'qz-k', op.letter + '.'));
-      b.appendChild(el('span', 'qz-ot', op.text));
-      on(b, 'click', function () { pickOption(q, op.letter, b); });
+      b.appendChild(el('span', 'qz-k', row.dispKey + '.'));
+      b.appendChild(el('span', 'qz-ot', row.text));
+      on(b, 'click', function () { pickOption(q, row.dispKey, b); });
       opts.appendChild(b);
     });
     return opts;
@@ -2885,8 +3092,8 @@ const blogQuizV2Script = `
   function applyOptionStates(q) {
     var nodes = qsa('.qz-opt');
     for (var i = 0; i < nodes.length; i++) {
-      var letter = nodes[i].getAttribute('data-letter') || '';
-      var st = optionState(q, letter);
+      var orig = nodes[i].getAttribute('data-orig') || nodes[i].getAttribute('data-letter') || '';
+      var st = optionState(q, orig);
       if (st) { nodes[i].setAttribute('data-state', st); }
       else { nodes[i].removeAttribute('data-state'); }
       if (q.answered || S.recite) { nodes[i].disabled = true; }
@@ -2973,8 +3180,10 @@ const blogQuizV2Script = `
     } else {
       var want = letters(q.correctAnswer || q.answer);
       if (want) {
+        /* 答案字母必须换算成屏幕上当前显示的字母：选项被重排后，原始答案 AB 在画面上
+           可能是 CD，直接印原始字母会让读者在选项里找不到它。 */
         var line = el('p', 'qz-ansline' +
-          (q.answered ? (q.correct ? ' is-ok' : ' is-bad') : ''), '答案：' + want);
+          (q.answered ? (q.correct ? ' is-ok' : ' is-bad') : ''), '答案：' + dispLetters(q, want));
         sec.appendChild(line);
       }
       if (q._selfAction === 'dont_know') {
@@ -2983,7 +3192,7 @@ const blogQuizV2Script = `
         sec.appendChild(el('p', 'qz-dim', '已标记为部分会'));
       } else if (q.answered && q.userChoice) {
         var mine = letters(q.userChoice);
-        if (mine && mine !== want) { sec.appendChild(el('p', 'qz-dim', '你的选择：' + mine)); }
+        if (mine && mine !== want) { sec.appendChild(el('p', 'qz-dim', '你的选择：' + dispLetters(q, mine))); }
       }
       if (q.explain) {
         var body = el('div');
@@ -3249,9 +3458,12 @@ const blogQuizV2Script = `
     return got !== '' && got === want;
   }
 
-  function pickOption(q, letter, btn) {
+  /* pickOption 拿到的是屏幕上那一行的显示字母，提交给服务端的必须是题库原始字母：
+     选项被重排后，画面上第三个按钮可能对应原始答案 B。 */
+  function pickOption(q, dispKey, btn) {
     var wb = S.wb;
     if (!wb || q.answered || S.recite) { return; }
+    var letter = (q._dispToOrig && q._dispToOrig[dispKey]) || dispKey;
 
     /* 考场不判分、不展开解析：只记下选择，交卷后统一判。
        在考场里把对错画出来，等于把一场模考变成一次练习。 */
@@ -3365,7 +3577,12 @@ const blogQuizV2Script = `
          一道题有没有记忆卡片，才是它属于复习堆还是新题堆的唯一依据；
          整个计划模式都传 true 会让每日新学配额永远不减少。 */
       isSrs: !!q.srs,
-      isFlashback: !!q._isFlashback
+      isFlashback: !!q._isFlashback,
+      /* flashbackSeq 是这道题在服务端下发的穿插队列中的位置，只用于校验；
+         elapsedMs 是从出题到提交的耗时，服务端把「比读完题干还快」的提交当作蒙对。
+         没有出题时刻（例如直接提交的旧路径）时发 0，而不是一个纪元以来的毫秒数。 */
+      flashbackSeq: num(q._flashRound, 0),
+      elapsedMs: q._shownAt ? Math.max(0, Date.now() - num(q._shownAt, 0)) : 0
     };
     if (action) { payload.action = action; }
     apiPost(API + '/answer', payload).then(function (r) {
@@ -3385,6 +3602,26 @@ const blogQuizV2Script = `
   function applyResult(q, r, choice, rating, action) {
     var wb = S.wb;
     if (!wb) { return; }
+    /* 服务端拒绝一次回闪（序号不符，或耗时不可能）时丢弃这次判定：不判分、不计数，
+       并如实告诉读者今天已经回闪够三次，而不是让他对着一个没有反馈的按钮反复点。 */
+    if (r && r.flashbackRejected) {
+      q._sending = false;
+      q.answered = false;
+      q.pending = [];
+      toast('本题今日已回闪 3 次，明天继续巩固');
+      paintBar();
+      return;
+    }
+    /* 主观题无法自动判分，服务端要求显式自评：把题退回未答状态并说清楚要做什么，
+       而不是留在「已提交」的样子里。 */
+    if (r && r.needsRating) {
+      q._sending = false;
+      q.answered = false;
+      q.pending = [];
+      toast('请先选择自评档位');
+      paintBar();
+      return;
+    }
     var correct = action ? false : (r ? !!r.correct : localJudge(q, choice, rating));
     var want = r && r.correctAnswer ? String(r.correctAnswer) : q.answer;
     q.correctAnswer = want;
@@ -3421,25 +3658,34 @@ const blogQuizV2Script = `
     if (correct && S.prefs.autoNext && wb.mode !== 'exam') { scheduleNext(600); }
   }
 
-  /* 间隔 2/3 插队回闪。
-     计划模式里不会/部分会/答错/蒙对的题会被克隆一份插在 gapN 张之后，直到本轮答对过关。
+  /* 会话内回闪的阶梯：第 1/2/3 次的题距是 2/2/1，时间阈值是 10/5/3 分钟。
+     距上一次失败已经超过阈值时立刻出列（下一题就是它），否则按题距插队：
+     刚答错就马上重问一遍，读者只会凭短期记忆点对，那不是巩固。
+     计划模式里不会/部分会/答错/蒙对的题都会克隆一份插进队列，直到本轮答对过关。
      每题每轮上限 3 次。 */
+  var FLASH_GAPS = [2, 2, 1];
+  var FLASH_WAIT_MS = [10 * 60 * 1000, 5 * 60 * 1000, 3 * 60 * 1000];
+
   function requeueFlashback(q, gap) {
     var wb = S.wb;
     if (!wb) { return; }
-    var gapN = gap >= 3 ? 3 : 2;
-    var n = wb.requeue[q.qid] || 0;
-    if (n >= 3) {
-      toast('本题本轮已回闪 3 次，明天继续巩固');
+    var round = num(wb.requeue[q.qid], 0) + 1;
+    if (round > FLASH_GAPS.length) {
+      toast('本题今日已回闪 3 次，明天继续巩固');
       return;
     }
-    wb.requeue[q.qid] = n + 1;
+    wb.requeue[q.qid] = round;
+    /* 调用方给的题距是「这一次错得有多重」的提示，阶梯是它的上限。 */
+    var gapN = Math.min(gap >= 3 ? 3 : 2, FLASH_GAPS[round - 1]);
     var clone = {};
     for (var k in q) {
       if (Object.prototype.hasOwnProperty.call(q, k)) { clone[k] = q[k]; }
     }
-    clone._iid = q._iid + 'r' + (n + 1);
+    clone._iid = q._iid + 'r' + round;
     clone._isFlashback = true;
+    clone._flashRound = round;
+    clone._failedAt = Date.now();
+    clone._shownAt = 0;
     clone.answered = false;
     clone.picked = '';
     clone.userChoice = '';
@@ -3452,14 +3698,20 @@ const blogQuizV2Script = `
     clone._relBusy = false;
     clone._selfAction = '';
     clone._guessedRequeued = false;
-    var insertAt = Math.min(wb.list.length, wb.idx + 1 + gapN);
+    /* 距上次失败已经很久，说明这不是「刚问过又错」，而是真的忘了：立刻出列。 */
+    var waited = num(q._failedAt, 0) ? (Date.now() - num(q._failedAt, 0)) : 0;
+    var insertAt = waited > FLASH_WAIT_MS[round - 1]
+      ? Math.min(wb.list.length, wb.idx + 1)
+      : Math.min(wb.list.length, wb.idx + 1 + gapN);
     var isMid = insertAt < wb.list.length;
     wb.list.splice(insertAt, 0, clone);
     /* 队列变长了，顶栏计数与进度条必须当场重算：它们读的是 list.length，
        而这次并没有换题（paintCard 不会被调用）。 */
     paintProg();
     paintCount();
-    toast(isMid ? '将在 ' + gapN + ' 题后回闪重练' : '已排入本轮末回闪');
+    toast(isMid
+      ? '将在 ' + gapN + ' 题后回闪（今日第 ' + round + '/3 次）'
+      : '已排入本轮末回闪');
   }
 
   function scheduleNext(delay) {
@@ -4697,12 +4949,38 @@ const blogQuizV2Script = `
       S.detail.data = r || {};
       if (r && r.plan) { S.detail.plan = r.plan; }
       paintView();
+      /* 分析载荷里没有预测序列时，用专门的 /forecast 端点补上：
+         两张图读的是同一份数据形状，因此这里只做一次形状转换，不另建一套图表。 */
+      if (!arr(S.detail.data.forecast7d).length) { loadPlanForecast(id); }
     }).catch(function (err) {
       if (S.tab !== 'plan-detail' || S.detail.planID !== id) { return; }
       S.detail.loading = false;
       S.detail.error = (err && err.message) || '分析数据没能加载';
       paintView();
     });
+  }
+
+  /* loadPlanForecast 把 GET /plans/:id/forecast 的逐日结果转成 forecast7d 的形状。
+     标签沿用图表既有的措辞，读者在两处看到的是同一套说法。 */
+  function loadPlanForecast(id) {
+    apiGet(API + '/plans/' + encodeURIComponent(id) + '/forecast?days=7').then(function (r) {
+      var items = arr(r && r.items);
+      if (!items.length) { return; }
+      if (S.tab !== 'plan-detail' || S.detail.planID !== id || !S.detail.data) { return; }
+      var out = [];
+      for (var i = 0; i < items.length; i++) {
+        out.push({ dayOffset: i, label: forecastDayLabel(i), dueCount: num(items[i].dueCount, 0) });
+      }
+      S.detail.data.forecast7d = out;
+      paintView();
+    }).catch(function () {});
+  }
+
+  function forecastDayLabel(i) {
+    if (i === 0) { return '今日'; }
+    if (i === 1) { return '明天'; }
+    if (i === 2) { return '后天'; }
+    return '第' + (i + 1) + '天';
   }
 
   function paintPlanDetail(host) {

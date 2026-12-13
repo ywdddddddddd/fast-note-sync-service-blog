@@ -5,21 +5,29 @@ import (
 	"math"
 )
 
-// Simplified FSRS-4.5 scheduler.
+// The v1 scheduler: the emergency rollback path.
 //
-// The real algorithm has 17+ parameters fitted on millions of reviews. This build keeps its
-// shape — a stability that grows with each successful recall, a difficulty that drifts with
-// each grade, and a forgetting curve R = 0.9^(elapsed/stability) — but fixes the parameters to
-// round numbers so the behaviour is explainable in one sentence per grade and can be asserted
-// exactly in a test. Nothing here is random: the same card, grade and clock always produce the
-// same next card.
+// Production runs FSRS-5 in quiz_v2_fsrs5.go; this file is what `quiz-algo-version: 1` falls
+// back to when a deployment has to be rescued without a code change. It is kept — not deleted —
+// because a rollback that needs a rebuild is not a rollback, and because the two schedulers
+// must stay readable side by side while the FSRS-5 numbers are still being tuned.
 //
-// 简化版 FSRS-4.5 调度器。
+// The algorithm here is a simplified FSRS-4.5: it keeps the shape — a stability that grows with
+// each successful recall, a difficulty that drifts with each grade, and a forgetting curve
+// R = 0.9^(elapsed/stability) — but fixes the parameters to round numbers so the behaviour is
+// explainable in one sentence per grade and can be asserted exactly in a test. Nothing here is
+// random: the same card, grade and clock always produce the same next card.
 //
-// 真正的算法有 17 个以上、在数百万次复习上拟合出来的参数。这里保留它的形状——随每次成功回忆
-// 增长的 stability、随每次评分漂移的 difficulty、以及遗忘曲线 R = 0.9^(elapsed/stability)——
-// 但把参数固定成整数，使每一档的行为都能一句话说清、也能在测试里精确断言。这里没有任何随机：
-// 同一张卡片、同一档评分、同一个时钟，永远得到同一张新卡片。
+// v1 调度器：紧急回滚路径。
+//
+// 生产环境运行的是 quiz_v2_fsrs5.go 里的 FSRS-5；本文件是 `quiz-algo-version: 1` 在不改代码的
+// 前提下抢救部署时的回退目标。它被保留而不是删除，因为需要重新编译的回滚不算回滚，也因为
+// FSRS-5 的数字还在调，两套调度器必须能并排读。
+//
+// 这里的算法是简化版 FSRS-4.5：保留形状——随每次成功回忆增长的 stability、随每次评分漂移的
+// difficulty、以及遗忘曲线 R = 0.9^(elapsed/stability)——但把参数固定成整数，使每一档的行为
+// 都能一句话说清、也能在测试里精确断言。这里没有任何随机：同一张卡片、同一档评分、同一个时钟，
+// 永远得到同一张新卡片。
 
 // FSRS grades. The numbers are the ones the browser sends, so they must not be renumbered.
 //
@@ -44,7 +52,14 @@ const (
 
 // FSRSCard is one profile's memory state for one question. Times are unix seconds.
 //
+// The fields after LastReviewAt are the FSRS-5 bookkeeping columns added by the incremental
+// migration: they are persisted with the card (except Explain, which is reconstructed from
+// quiz_review_log) so the workbench can explain a due date without replaying history.
+//
 // FSRSCard 是一个档案在一道题上的记忆状态。时间均为 Unix 秒。
+//
+// LastReviewAt 之后的字段是增量迁移加入的 FSRS-5 记账列：它们随卡片一起落库（Explain 除外，
+// 它由 quiz_review_log 重建），使工作台无需重放历史就能解释一个到期日。
 type FSRSCard struct {
 	State        int     `json:"state"`
 	Stability    float64 `json:"stability"`
@@ -53,15 +68,72 @@ type FSRSCard struct {
 	Lapses       int     `json:"lapses"`
 	DueAt        int64   `json:"dueAt"`
 	LastReviewAt int64   `json:"lastReviewAt"`
+
+	// Grade is the last business grade (1..6). DayReps/DayRecovered/DayFailed are the
+	// per-study-day counters, and DayYmd is the day they belong to: a stale day is reset by
+	// SubmitAnswer rather than added to, which is what keeps "3 flashbacks a day" honest
+	// across a midnight rollover.
+	//
+	// Grade 是最近一次业务评分（1..6）。DayReps/DayRecovered/DayFailed 是按学习日的计数，
+	// DayYmd 是它们所属的那一天：SubmitAnswer 会重置过期的一天而不是累加，这正是「一天三次
+	// 回闪」在跨过刷新点后仍然诚实的原因。
+	Grade        int    `json:"grade"`
+	DayReps      int    `json:"dayReps"`
+	DayRecovered int    `json:"dayRecovered"`
+	DayYmd       string `json:"dayYmd"`
+	DayFailed    int    `json:"dayFailed"`
+
+	// LastInterval is the interval this card was given at its last review, in days. OverdueDays
+	// is how late that review was. LastInterval is the scheduler's own memory of what it
+	// promised, so a deferral that moves due_at cannot rewrite it.
+	//
+	// LastInterval 是这张卡片上次复习得到的间隔（天）；OverdueDays 是那次复习迟了多久。
+	// LastInterval 是调度器对自己承诺的记忆，因此移动 due_at 的顺延无法改写它。
+	LastInterval int `json:"lastInterval"`
+	OverdueDays  int `json:"overdueDays"`
+
+	// FuzzPct, LastR and LastH are the jitter applied, the retrievability predicted at review
+	// time and the hazard multiplier used. They exist for the explain panel only.
+	//
+	// FuzzPct、LastR 与 LastH 分别是施加的抖动、复习时预测的可提取度与所用的风险乘数。
+	// 它们只为可解释面板而存在。
+	FuzzPct float64 `json:"fuzzPct"`
+	LastR   float64 `json:"lastR"`
+	LastH   float64 `json:"lastH"`
+
+	// AlgoVer is the scheduler that produced this card (2 = FSRS-5, 1 = the v1 rollback).
+	//
+	// AlgoVer 是产出这张卡片的调度器（2 = FSRS-5，1 = v1 回滚）。
+	AlgoVer int `json:"algoVer"`
+
+	// GraduatedReason mirrors the question state's reason so a card list can explain why a card
+	// stopped being scheduled without loading the state row.
+	//
+	// GraduatedReason 与题目状态的同名字段一致，使卡片列表无需加载状态行就能解释一张卡片为何
+	// 不再被调度。
+	GraduatedReason string `json:"graduatedReason,omitempty"`
+
+	// Explain holds the human-readable scheduling factors of the last review, newest first. It
+	// is reconstructed from quiz_review_log and never written to quiz_srs_cards.
+	//
+	// Explain 保存最近一次复习的可读调度因子（新的在前）。它由 quiz_review_log 重建，
+	// 从不写入 quiz_srs_cards。
+	Explain []string `json:"explain,omitempty"`
 }
 
 const (
-	// fsrsRelearnSeconds is the ten-minute requeue of an "Again" grade. Ten minutes is short
-	// enough to still be in the same sitting and long enough that the answer is not simply
-	// echoed back from short-term memory.
+	// fsrsRelearnSeconds is the ten-minute requeue of an "Again" grade in the v1 scheduler.
+	// Ten minutes is short enough to still be in the same sitting and long enough that the
+	// answer is not simply echoed back from short-term memory.
 	//
-	// fsrsRelearnSeconds 是「重来」档的十分钟回炉间隔。十分钟足够短，还在同一次自习里；
-	// 又足够长，使答案不是刚从短期记忆里回声出来的。
+	// It is a v1 constant only: FSRS-5 (the production path) never requeues inside a sitting —
+	// a lapse lands on nextRefresh and the same-sitting reinforcement is the flashback queue.
+	//
+	// fsrsRelearnSeconds 是 v1 调度器里「重来」档的十分钟回炉间隔。十分钟足够短，还在同一次
+	// 自习里；又足够长，使答案不是刚从短期记忆里回声出来的。
+	//
+	// 它只是 v1 的常量：FSRS-5（生产路径）从不在一次自习内重排——遗忘落到 nextRefresh，
+	// 而当轮强化由回闪队列负责。
 	fsrsRelearnSeconds int64 = 600
 
 	fsrsDaySeconds int64 = 86400

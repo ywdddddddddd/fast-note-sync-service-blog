@@ -93,6 +93,31 @@ type QuizUserStateDTO struct {
 	IsFavorite        bool   `json:"isFavorite"`
 	NoteText          string `json:"noteText"`
 	UpdatedAt         int64  `json:"updatedAt"`
+
+	// BestStreak is the longest run of consecutive correct answers this question ever had;
+	// LastStreakDay is the study day (YYYY-MM-DD) that run was last extended on, so a new day
+	// starts a fresh run instead of carrying yesterday's streak into today.
+	//
+	// BestStreak 是这道题历史上最长的连续答对次数；LastStreakDay 是这条连续记录最后一次被延长的
+	// 学习日（YYYY-MM-DD），因此新的一天从头计数，而不是把昨天的连对带进今天。
+	BestStreak    int    `json:"bestStreak"`
+	LastStreakDay string `json:"lastStreakDay,omitempty"`
+
+	// GraduatedReason records why the question left the review rotation ("mastered" after the
+	// configured streak, "easy" after a manual easy grade, …). Empty means still in rotation.
+	//
+	// GraduatedReason 记录这道题为何退出复习轮转（连续答对达标后的 "mastered"、手动判易后的
+	// "easy" 等）。为空表示仍在轮转中。
+	GraduatedReason string `json:"graduatedReason,omitempty"`
+
+	// CleanStreak counts consecutive reviews answered correctly without a single lapse, and
+	// LastCleanAt is when that run was last extended. Together they drive the "clean run" badge
+	// and the automatic graduation rule.
+	//
+	// CleanStreak 统计连续多少次复习全对、中途未失误；LastCleanAt 是这条记录最后一次被延长的时间。
+	// 两者共同驱动「全对连击」徽标与自动毕业规则。
+	CleanStreak int   `json:"cleanStreak"`
+	LastCleanAt int64 `json:"lastCleanAt"`
 }
 
 // QuizSRSCardDTO is one profile's memory card. NextLabel is a human sentence ("明天复习")
@@ -110,6 +135,58 @@ type QuizSRSCardDTO struct {
 	DueAt        int64   `json:"dueAt"`
 	LastReviewAt int64   `json:"lastReviewAt"`
 	NextLabel    string  `json:"nextLabel"`
+
+	// Grade is the last FSRS rating (1 again … 4 easy). DayReps, DayRecovered, DayFailed and
+	// DayYmd are the per-study-day counters the daily cap and the "recovered today" rule read;
+	// DayYmd is the day those counters belong to, so a stale day is reset rather than added to.
+	//
+	// Grade 是最近一次 FSRS 评分（1 again … 4 easy）。DayReps、DayRecovered、DayFailed 与
+	// DayYmd 是每日上限与「今日已找回」规则所读的按学习日计数；DayYmd 是这些计数所属的日子，
+	// 因此过期的一天会被重置而不是累加。
+	Grade        int    `json:"grade,omitempty"`
+	DayReps      int    `json:"dayReps,omitempty"`
+	DayRecovered int    `json:"dayRecovered,omitempty"`
+	DayYmd       string `json:"dayYmd,omitempty"`
+	DayFailed    int    `json:"dayFailed,omitempty"`
+
+	// LastInterval is the previous interval in days, kept so an interval can be compared with
+	// the one before it. OverdueDays is how late this review was when it happened.
+	//
+	// LastInterval 是上一次的间隔天数，保留它以便与更早的间隔对比；OverdueDays 是这次复习发生时
+	// 已经逾期了多久。
+	LastInterval int `json:"lastInterval,omitempty"`
+	OverdueDays  int `json:"overdueDays,omitempty"`
+
+	// FuzzPct is the random jitter applied to the interval (a fraction of it), LastR the
+	// retrievability the scheduler predicted at review time and LastH the resulting hazard.
+	// They are exposed for the explain panel, not for scheduling decisions on the client.
+	//
+	// FuzzPct 是施加在间隔上的随机抖动（占间隔的比例），LastR 是调度器在复习时预测的可提取度，
+	// LastH 是对应的风险值。它们只为可解释面板而暴露，客户端不得据此做调度决策。
+	FuzzPct float64 `json:"fuzzPct,omitempty"`
+	LastR   float64 `json:"lastR,omitempty"`
+	LastH   float64 `json:"lastH,omitempty"`
+
+	// AlgoVer is the algorithm version that produced this card's schedule (2 = FSRS-5, 1 = the
+	// v1 rollback), so a card written by one scheduler is never silently re-read by another.
+	//
+	// AlgoVer 是产出这张卡调度结果的算法版本（2 = FSRS-5，1 = v1 回滚），因此由某个调度器写入的
+	// 卡片不会被另一个调度器静默误读。
+	AlgoVer int `json:"algoVer,omitempty"`
+
+	// GraduatedReason mirrors the question state's reason, so the card list can show why a card
+	// stopped being scheduled without loading the state row.
+	//
+	// GraduatedReason 与题目状态的同名字段一致，使卡片列表无需加载状态行就能显示这张卡为何
+	// 不再被调度。
+	GraduatedReason string `json:"graduatedReason,omitempty"`
+
+	// Explain holds the human-readable scheduling factors of the last review, newest first. The
+	// workbench shows them behind a click, so the reader can see why the next date moved.
+	//
+	// Explain 保存最近一次复习的可读调度因子（新的在前）。工作台把它们放在点击展开之后，
+	// 读者因此能看到下次日期为何移动。
+	Explain []string `json:"explain,omitempty"`
 }
 
 // QuizQuestionDTO is one question as the browser receives it.
@@ -190,6 +267,36 @@ type QuizUserPrefs struct {
 	// MasterStreakAfterWrong 是做错后连续答对多少次自动毕业不再推送（2..10，0 表示默认 5）。
 	RefreshHour            *int `json:"refreshHour,omitempty"`
 	MasterStreakAfterWrong int  `json:"masterStreakAfterWrong,omitempty"`
+
+	// PrefsVersion lets the server migrate the blob when a preference changes meaning. It is
+	// written by the server, not by the browser.
+	//
+	// PrefsVersion 使服务端在某个偏好语义变化时能迁移这份 JSON；它由服务端写入，浏览器不写。
+	PrefsVersion int `json:"prefsVersion,omitempty"`
+
+	// RTarget is the desired retention the FSRS-5 scheduler aims at (0.80..0.95, default 0.90).
+	// A higher target means shorter intervals and more reviews.
+	//
+	// RTarget 是 FSRS-5 调度器瞄准的目标可提取度（0.80..0.95，默认 0.90）。目标越高，间隔越短、
+	// 复习次数越多。
+	RTarget float64 `json:"rTarget,omitempty"`
+
+	// FuzzEnabled and ShuffleFlashback are pointers so "unset" reads as on: the default is the
+	// behaviour most readers want, and an omitted key must not silently turn it off.
+	// FuzzEnabled adds random jitter to intervals; ShuffleFlashback interleaves old questions
+	// into the queue.
+	//
+	// FuzzEnabled 与 ShuffleFlashback 用指针，使「未设置」读作开启：默认值才是多数读者想要的行为，
+	// 省略该键不该静默关掉它。FuzzEnabled 给间隔加随机抖动；ShuffleFlashback 把旧题穿插进队列。
+	FuzzEnabled      *bool `json:"fuzzEnabled,omitempty"`
+	ShuffleFlashback *bool `json:"shuffleFlashback,omitempty"`
+
+	// Timezone is the IANA zone that decides where a study day starts and ends (default
+	// "Asia/Shanghai"). It is a name, not an offset, so daylight saving is handled by the tzdb.
+	//
+	// Timezone 是决定学习日起止的 IANA 时区名（默认 "Asia/Shanghai"）。它是名字而不是偏移量，
+	// 夏令时因此交给时区数据库处理。
+	Timezone string `json:"timezone,omitempty"`
 }
 
 // QuizRandomConfig is the cloud-remembered scope and sampling settings for quick random drills.
@@ -252,6 +359,16 @@ type QuizPlanDTO struct {
 	TodayRemReview int   `json:"todayRemReview"`
 	CreatedAt      int64 `json:"createdAt"`
 	UpdatedAt      int64 `json:"updatedAt"`
+
+	// TotalDueInScope is every card due in the scope, before DailyReview truncates the queue;
+	// OverflowDueCount is what is left over for tomorrow, i.e. max(0, TotalDueInScope - remReview).
+	// The pair is what lets the home screen say "还有 37 张顺延到明天" instead of hiding the backlog.
+	//
+	// TotalDueInScope 是范围内全部到期卡片，未经过 DailyReview 截断；OverflowDueCount 是顺延到
+	// 明天的数量，即 max(0, TotalDueInScope - remReview)。这一对数字让首页能说「还有 37 张顺延到
+	// 明天」，而不是把积压藏起来。
+	TotalDueInScope  int `json:"totalDueInScope"`
+	OverflowDueCount int `json:"overflowDueCount"`
 }
 
 // QuizPlanUpsertReq creates or updates a plan. SetActive makes it the profile's active plan
@@ -348,6 +465,21 @@ type QuizAnswerReq struct {
 	IsSRS       bool   `json:"isSrs"`
 	Action      string `json:"action,omitempty"`
 	IsFlashback bool   `json:"isFlashback,omitempty"`
+
+	// FlashbackSeq is the position of this question in the flashback queue the server handed
+	// out. It is only validated: a submission whose sequence does not match the issued queue is
+	// rejected, which stops a replayed or forged flashback from grading a card.
+	//
+	// FlashbackSeq 是这道题在服务端下发的穿插队列中的位置。它只用于校验：序号与服务端下发的队列
+	// 不符的提交会被拒绝，重放或伪造的穿插题因此无法给卡片判分。
+	FlashbackSeq int `json:"flashbackSeq,omitempty"`
+
+	// ElapsedMs is the time from showing the question to submitting it. It is a safety net, not
+	// a metric: a submission faster than a human can read the stem is treated as a guess.
+	//
+	// ElapsedMs 是从出题到提交的耗时。它是安全网而不是指标：比人读完题干还快的提交会被当作
+	// 蒙对处理。
+	ElapsedMs int64 `json:"elapsedMs,omitempty"`
 }
 
 // QuizAnswerResp is the authoritative verdict plus the refreshed state and card.
@@ -359,6 +491,20 @@ type QuizAnswerResp struct {
 	CorrectAnswer string           `json:"correctAnswer"`
 	UserState     QuizUserStateDTO `json:"userState"`
 	SRS           *QuizSRSCardDTO  `json:"srs,omitempty"`
+
+	// FlashbackRejected reports that the flashback submission was refused (sequence mismatch or
+	// an impossible elapsed time), so the workbench can drop it silently instead of showing a
+	// verdict the reader never earned.
+	//
+	// FlashbackRejected 表示这次穿插题提交被拒绝（序号不符或耗时不可能），工作台因此可以静默
+	// 丢弃它，而不是展示一个读者并未真正得到的判定。
+	FlashbackRejected bool `json:"flashbackRejected,omitempty"`
+
+	// NeedsRating asks the client to send an explicit FSRS rating for a subjective question
+	// whose answer cannot be judged automatically.
+	//
+	// NeedsRating 要求客户端为主观题显式给出 FSRS 评分——这类题的答案无法自动判定。
+	NeedsRating bool `json:"needsRating,omitempty"`
 }
 
 // QuizSRSAdjustReq re-grades one card without answering it again ("I actually knew this").
@@ -368,6 +514,15 @@ type QuizSRSAdjustReq struct {
 	QID    string `json:"qid"`
 	PlanID string `json:"planId"`
 	Rating int    `json:"rating"`
+
+	// Action is the semantic shortcut the workbench's buttons send: "master", "partial",
+	// "guess" or "easy". Rating stays for older clients; when both arrive, Action wins because
+	// it carries the reader's intent rather than a number the client derived itself.
+	//
+	// Action 是工作台按钮发出的语义快捷方式："master"、"partial"、"guess" 或 "easy"。
+	// Rating 为旧客户端保留；两者同时到达时以 Action 为准，因为它携带的是读者的意图，
+	// 而不是客户端自己推导出的数字。
+	Action string `json:"action,omitempty"`
 }
 
 // QuizMetaReq updates the flags and the note of one question. Pointers distinguish "leave it
@@ -662,4 +817,98 @@ type QuizLeaderboardResp struct {
 	TotalActive     int                       `json:"totalActive"`
 	Me              *QuizLeaderboardEntryDTO  `json:"me"`
 	Items           []QuizLeaderboardEntryDTO `json:"items"`
+}
+
+// ── SRS detail, defer and forecast ─────────────────────────────────────────────────────────
+
+// QuizReviewLogDTO is one row of a card's review history, as GET /api/blog/quiz/srs/:qid
+// returns it. The *Before / *After pairs bracket that single review, so the client can show the
+// exact movement of every scheduling variable without recomputing anything itself.
+//
+// Flags is a compact marker string (e.g. "fuzz,overdue") rather than a list: it is written once
+// per review and read only for display.
+//
+// QuizReviewLogDTO 是卡片复习历史的一行，由 GET /api/blog/quiz/srs/:qid 返回。
+// *Before / *After 成对地夹住这一次复习，客户端因此无需自己重算就能展示每个调度变量的确切变化。
+//
+// Flags 是紧凑的标记串（如 "fuzz,overdue"）而不是列表：它每次复习只写一次，且只用于展示。
+type QuizReviewLogDTO struct {
+	ID               string  `json:"id"`
+	At               int64   `json:"at"`
+	Source           string  `json:"source"`
+	Grade            int     `json:"grade"`
+	IsFlashback      bool    `json:"isFlashback"`
+	StateBefore      int     `json:"stateBefore"`
+	StabilityBefore  float64 `json:"stabilityBefore"`
+	DifficultyBefore float64 `json:"difficultyBefore"`
+	IntervalBefore   int     `json:"intervalBefore"`
+	OverdueDays      int     `json:"overdueDays"`
+	ElapsedDays      int     `json:"elapsedDays"`
+	EffectiveDays    int     `json:"effectiveDays"`
+	Retention        float64 `json:"retention"`
+	H                float64 `json:"h"`
+	StateAfter       int     `json:"stateAfter"`
+	StabilityAfter   float64 `json:"stabilityAfter"`
+	DifficultyAfter  float64 `json:"difficultyAfter"`
+	IntervalAfter    int     `json:"intervalAfter"`
+	FuzzPct          float64 `json:"fuzzPct"`
+	ElapsedMs        int64   `json:"elapsedMs"`
+	Flags            string  `json:"flags"`
+	AlgoVer          int     `json:"algoVer"`
+}
+
+// QuizSRSDetailDTO is one card plus the history behind it. CurrentR is the retrievability the
+// scheduler would predict right now, which is why it is computed per request and not stored.
+//
+// QuizSRSDetailDTO 是一张卡片及其背后的历史。CurrentR 是调度器此刻会预测的可提取度，
+// 因此它按请求计算而不落库。
+type QuizSRSDetailDTO struct {
+	Card            *QuizSRSCardDTO    `json:"card"`
+	CurrentR        float64            `json:"currentR"`
+	CleanStreak     int                `json:"cleanStreak"`
+	GraduatedReason string             `json:"graduatedReason,omitempty"`
+	Logs            []QuizReviewLogDTO `json:"logs"`
+}
+
+// QuizPlanDeferReq pushes today's overflow to tomorrow. Keep is how many cards the reader wants
+// to keep for today; nil means "keep the plan's daily review quota".
+//
+// QuizPlanDeferReq 把今日溢出的复习顺延到明天。Keep 是读者想留在今天处理的张数；
+// 为 nil 表示「保留计划里的每日复习配额」。
+type QuizPlanDeferReq struct {
+	Keep *int `json:"keep,omitempty"`
+}
+
+// QuizPlanDeferResp reports the deferral and returns the refreshed plan in the same round trip,
+// so the home screen never has to re-fetch to redraw its counters.
+//
+// QuizPlanDeferResp 报告顺延结果，并在同一次往返里返回刷新后的计划，
+// 首页因此无需再请求一次就能重绘计数。
+type QuizPlanDeferResp struct {
+	PlanID        string      `json:"planId"`
+	DeferredCount int         `json:"deferredCount"`
+	NextRefresh   int64       `json:"nextRefresh"`
+	Plan          QuizPlanDTO `json:"plan"`
+}
+
+// QuizPlanForecastDayDTO is one day of the plan forecast: how many cards fall due that day and
+// how many new questions the scope could still offer.
+//
+// QuizPlanForecastDayDTO 是计划预测中的一天：当天到期多少张卡片，以及范围内还能提供多少新题。
+type QuizPlanForecastDayDTO struct {
+	DayYmd   string `json:"dayYmd"`
+	DueCount int    `json:"dueCount"`
+	NewAvail int    `json:"newAvail,omitempty"`
+}
+
+// QuizPlanForecastResp is the whole horizon plus the backlog already overdue today, which is
+// what makes the first bar of the chart taller than the rest.
+//
+// QuizPlanForecastResp 是整个预测区间，外加今天已经逾期的积压量——正是它使图表第一根柱子
+// 比其余的高。
+type QuizPlanForecastResp struct {
+	PlanID       string                   `json:"planId"`
+	Days         int                      `json:"days"`
+	OverdueCount int                      `json:"overdueCount"`
+	Items        []QuizPlanForecastDayDTO `json:"items"`
 }

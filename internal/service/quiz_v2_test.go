@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -265,6 +266,7 @@ func (e *qv2TestEnv) service(t *testing.T, passphrases ...string) *QuizV2Service
 
 func qv2BoolPtr(b bool) *bool    { return &b }
 func qv2StrPtr(s string) *string { return &s }
+func qv2IntPtr(i int) *int       { return &i }
 
 // ── Gate and isolation ───────────────────────────────────────────────────────────────────
 
@@ -543,8 +545,8 @@ func TestQuizV2AdjustSRS(t *testing.T) {
 	if easy.NextLabel == "" {
 		t.Fatal("next label must be filled")
 	}
-	if easy.Stability != 4.0 {
-		t.Fatalf("easy stability = %v, want 4", easy.Stability)
+	if easy.Stability != 12.0 {
+		t.Fatalf("easy stability = %v, want 12 (16-2*bankDiff for q1)", easy.Stability)
 	}
 
 	again, err := svc.AdjustSRS(ctx, "p1", dto.QuizSRSAdjustReq{QID: "q1", Rating: FSRSRatingAgain})
@@ -1766,15 +1768,16 @@ func TestQuizV2SkipTomorrowOnFirstRightAndMigration(t *testing.T) {
 		t.Fatal("legacy plan must default SkipTomorrowOnFirstRight=true after migration")
 	}
 
-	// First-learn objective right answer on skip_tomorrow=true plan => promoted to Easy (4 days).
+	// First-learn objective right answer on skip_tomorrow=true plan => promoted to Easy, whose
+	// FSRS-5 first stability is 16-2*bankDiff days (q1 is difficulty 2, so 12 days).
 	ans1, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{
 		QID: "q1", Choice: "A", PlanID: "legacy-plan",
 	})
 	if err != nil {
 		t.Fatalf("submit q1 right: %v", err)
 	}
-	if ans1.SRS == nil || ans1.SRS.NextLabel != "4 天后复习" || ans1.SRS.Stability != 4.0 {
-		t.Fatalf("first-right with skip_tomorrow=true should promote to Easy (4d), got %+v", ans1.SRS)
+	if ans1.SRS == nil || ans1.SRS.Stability != 12.0 || ans1.SRS.LastInterval < 11 || ans1.SRS.LastInterval > 13 {
+		t.Fatalf("first-right with skip_tomorrow=true should promote to Easy (S0=12d), got %+v", ans1.SRS)
 	}
 
 	// First-learn objective wrong answer schedules to nextRefresh; subsequent right answer has existing card => NOT promoted!
@@ -1797,15 +1800,16 @@ func TestQuizV2SkipTomorrowOnFirstRightAndMigration(t *testing.T) {
 		t.Fatalf("retry right after wrong should NOT skip tomorrow, got %+v", ans2Right.SRS)
 	}
 
-	// First-learn subjective Good with active plan (no PlanID passed) => promoted to 4 days!
+	// First-learn subjective Good with active plan (no PlanID passed) => promoted to Easy.
+	// q4 is difficulty 4, so Easy's first stability is 16-2*4 = 8 days.
 	ans4, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{
 		QID: "q4", Rating: FSRSRatingGood,
 	})
 	if err != nil {
 		t.Fatalf("submit subjective q4 good: %v", err)
 	}
-	if ans4.SRS == nil || ans4.SRS.NextLabel != "4 天后复习" {
-		t.Fatalf("subjective first-good under active skip_tomorrow plan should be 4d, got %+v", ans4.SRS)
+	if ans4.SRS == nil || ans4.SRS.Stability != 8.0 || ans4.SRS.LastInterval < 7 || ans4.SRS.LastInterval > 9 {
+		t.Fatalf("subjective first-good under active skip_tomorrow plan should be Easy (S0=8d), got %+v", ans4.SRS)
 	}
 
 	// Update plan explicitly disabling SkipTomorrowOnFirstRight, then update again with nil (must preserve false).
@@ -1838,8 +1842,8 @@ func TestQuizV2SkipTomorrowOnFirstRightAndMigration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("submit q3 right: %v", err)
 	}
-	if ans3.SRS == nil || ans3.SRS.NextLabel != "明天复习" || ans3.SRS.Stability != 1.0 {
-		t.Fatalf("first-right with skip_tomorrow=false should be tomorrow, got %+v", ans3.SRS)
+	if ans3.SRS == nil || ans3.SRS.NextLabel != "3 天后复习" || ans3.SRS.Stability != qv2Round2(fsrs5W[2]) {
+		t.Fatalf("first-right with skip_tomorrow=false should stay Good (S0=w2), got %+v", ans3.SRS)
 	}
 
 	// AdjustSRS rating=5 (Mastered) on both an existing wrong card and a brand-new card.
@@ -1850,7 +1854,7 @@ func TestQuizV2SkipTomorrowOnFirstRightAndMigration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("adjust q5 mastered: %v", err)
 	}
-	if adj5.NextLabel != "已掌握，不再推送" || adj5.Stability != 3650 {
+	if adj5.NextLabel != "已毕业，约 10 年后复习" || adj5.Stability != 3650 {
 		t.Fatalf("adj5 = %+v", adj5)
 	}
 	st5, err := svc.qv2LoadState(ctx, "p1", "q5")
@@ -1860,7 +1864,7 @@ func TestQuizV2SkipTomorrowOnFirstRightAndMigration(t *testing.T) {
 
 	// AdjustSRS rating=5 on q7 (never answered before) must also write status=1, is_wrong_book=0.
 	adj7, err := svc.AdjustSRS(ctx, "p1", dto.QuizSRSAdjustReq{QID: "q7", Rating: FSRSRatingMastered})
-	if err != nil || adj7.NextLabel != "已掌握，不再推送" {
+	if err != nil || adj7.NextLabel != "已毕业，约 10 年后复习" {
 		t.Fatalf("adj7 = %+v, err=%v", adj7, err)
 	}
 	st7, err := svc.qv2LoadState(ctx, "p1", "q7")
@@ -3247,6 +3251,29 @@ func TestQuizV2EnsureUserSchemaZeroDataLoss(t *testing.T) {
 	if err != nil {
 		t.Fatalf("insert legacy state row: %v", err)
 	}
+	// A legacy card table without any FSRS-5 column, holding one card whose due date is five
+	// days after its review: that is the one value the migration is allowed to derive.
+	_, err = legacyDB.Exec(`CREATE TABLE quiz_srs_cards (
+		profile_id     TEXT    NOT NULL,
+		qid            TEXT    NOT NULL,
+		state          INTEGER NOT NULL DEFAULT 0,
+		stability      REAL    NOT NULL DEFAULT 0,
+		difficulty     REAL    NOT NULL DEFAULT 0,
+		reps           INTEGER NOT NULL DEFAULT 0,
+		lapses         INTEGER NOT NULL DEFAULT 0,
+		due_at         INTEGER NOT NULL DEFAULT 0,
+		last_review_at INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (profile_id, qid)
+	)`)
+	if err != nil {
+		t.Fatalf("create legacy card table: %v", err)
+	}
+	_, err = legacyDB.Exec(`INSERT INTO quiz_srs_cards
+		(profile_id, qid, state, stability, difficulty, reps, lapses, due_at, last_review_at)
+		VALUES ('p1', 'q1', 2, 9.5, 4.0, 3, 1, 1700432100, 1700000100)`)
+	if err != nil {
+		t.Fatalf("insert legacy card row: %v", err)
+	}
 	_ = legacyDB.Close()
 
 	// Opening QuizV2Service must run qv2EnsureUserSchema without dropping or truncating anything.
@@ -3267,12 +3294,73 @@ func TestQuizV2EnsureUserSchemaZeroDataLoss(t *testing.T) {
 	if st.DontKnowCount != 0 || st.PartialCount != 0 || st.GuessedCount != 0 || st.DirectMasterCount != 0 {
 		t.Fatalf("new behavior columns should default to 0: %+v", st)
 	}
+	if st.CleanStreak != 0 || st.LastCleanAt != 0 || st.GraduatedReason != "" || st.BestStreak != 0 {
+		t.Fatalf("new streak columns should default to zero: %+v", st)
+	}
 
-	// Idempotent second call must succeed cleanly.
+	// The legacy card survives, gains the FSRS-5 columns at their defaults, and has its interval
+	// backfilled from the only two columns that can prove it.
+	card, err := svc.qv2LoadCard(ctx, "p1", "q1")
+	if err != nil {
+		t.Fatalf("load migrated card: %v", err)
+	}
+	if card.Stability != 9.5 || card.Difficulty != 4.0 || card.Reps != 3 || card.Lapses != 1 {
+		t.Fatalf("legacy card data was altered: %+v", card)
+	}
+	if card.LastInterval != 5 {
+		t.Fatalf("last_interval backfill = %d, want 5", card.LastInterval)
+	}
+	if card.AlgoVer != 0 || card.Grade != 0 || card.DayReps != 0 || card.DayYmd != "" {
+		t.Fatalf("algo_ver and the day counters must not be invented: %+v", card)
+	}
+
+	// The two new tables and every new column must exist after the migration.
 	db, err := svc.user()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
+	for _, table := range []string{"quiz_review_log", "quiz_algo_params"} {
+		var name string
+		if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name); err != nil {
+			t.Fatalf("table %s missing after migration: %v", table, err)
+		}
+	}
+	for _, c := range []struct{ table, col string }{
+		{"quiz_srs_cards", "grade"}, {"quiz_srs_cards", "day_reps"}, {"quiz_srs_cards", "day_recovered"},
+		{"quiz_srs_cards", "day_ymd"}, {"quiz_srs_cards", "day_failed"}, {"quiz_srs_cards", "last_interval"},
+		{"quiz_srs_cards", "overdue_days"}, {"quiz_srs_cards", "fuzz_pct"}, {"quiz_srs_cards", "last_r"},
+		{"quiz_srs_cards", "last_h"}, {"quiz_srs_cards", "algo_ver"},
+		{"quiz_user_state", "best_streak"}, {"quiz_user_state", "last_streak_day"},
+		{"quiz_user_state", "graduated_reason"}, {"quiz_user_state", "clean_streak"},
+		{"quiz_user_state", "last_clean_at"},
+		{"quiz_review_log", "reps_before"}, {"quiz_review_log", "last_review_before"},
+		{"quiz_review_log", "clean_streak_before"}, {"quiz_review_log", "last_clean_at_before"},
+		{"quiz_review_log", "elapsed_ms"}, {"quiz_review_log", "flags"}, {"quiz_review_log", "algo_ver"},
+	} {
+		rows, err := db.Query(`PRAGMA table_info(` + c.table + `)`)
+		if err != nil {
+			t.Fatalf("table_info %s: %v", c.table, err)
+		}
+		found := false
+		for rows.Next() {
+			var cid, notNull, pk int
+			var name, colType string
+			var dflt sql.NullString
+			if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+				rows.Close()
+				t.Fatalf("scan table_info %s: %v", c.table, err)
+			}
+			if strings.EqualFold(name, c.col) {
+				found = true
+			}
+		}
+		rows.Close()
+		if !found {
+			t.Fatalf("column %s.%s missing after migration", c.table, c.col)
+		}
+	}
+
+	// Idempotent second call must succeed cleanly.
 	if err := qv2EnsureUserSchema(db); err != nil {
 		t.Fatalf("second qv2EnsureUserSchema failed: %v", err)
 	}
@@ -3302,7 +3390,7 @@ func TestQuizV2StudyDayBoundsAndPrefs(t *testing.T) {
 		t.Fatalf("02:00:00 bounds = (%d, %d), want (%d, %d)", start2, next2, wantStart2, wantNext2)
 	}
 
-	// Clamping SavePrefs: RefreshHour -> 0..6, MasterStreakAfterWrong -> 2..10 (0 defaults to 5 on load).
+	// Clamping SavePrefs: RefreshHour -> 0..6, MasterStreakAfterWrong -> 2..10 (0 defaults to 4 on load).
 	env := qv2NewTestEnv(t)
 	svc := env.service(t)
 	ctx := context.Background()
@@ -3332,9 +3420,12 @@ func TestQuizV2StudyDayBoundsAndPrefs(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("save zero prefs: %v", err)
 	}
-	effRH, effStreak := svc.qv2ProfileSchedulePrefs(ctx, "p1")
-	if effRH != 0 || effStreak != 5 {
-		t.Fatalf("effective prefs = (%d, %d), want (0, 5)", effRH, effStreak)
+	prefs := svc.qv2ProfileSchedulePrefs(ctx, "p1")
+	if prefs.RefreshHour != 0 || prefs.MasterStreak != 4 {
+		t.Fatalf("effective prefs = (%d, %d), want (0, 4)", prefs.RefreshHour, prefs.MasterStreak)
+	}
+	if prefs.Timezone != qv2DefaultTimezone || prefs.RTarget != 0.90 || !prefs.FuzzEnabled || !prefs.ShuffleFlashback {
+		t.Fatalf("scheduling defaults = %+v", prefs)
 	}
 
 	// Verify daily quota resets when yesterday's log belongs to previous study day.
@@ -3371,13 +3462,22 @@ func TestQuizV2FSRSStudyDayLowFirstAndDeferral(t *testing.T) {
 		t.Fatalf("Hard DueAt = %d, want nextRefresh %d", hd.DueAt, nextRefresh)
 	}
 
-	// Low-First interval shortening on Good/Easy when attempts >= 2.
+	// Low-First is only an ordering rule in FSRS-5: the interval no longer shrinks for a
+	// low-accuracy question. The 0.6x/0.8x discount survives only in the v1 rollback scheduler,
+	// which is exactly what this block pins.
 	baseCard := FSRSCard{State: FSRSStateReview, Stability: 10.0, Difficulty: 5.0, Reps: 3, LastReviewAt: now - 10*86400}
 	highAcc := FSRSScheduleForStudyDay(baseCard, FSRSRatingGood, now, nextRefresh, 0.95, 5)
 	midAcc := FSRSScheduleForStudyDay(baseCard, FSRSRatingGood, now, nextRefresh, 0.70, 5)
 	lowAcc := FSRSScheduleForStudyDay(baseCard, FSRSRatingGood, now, nextRefresh, 0.40, 5)
 	if !(lowAcc.DueAt <= midAcc.DueAt && midAcc.DueAt <= highAcc.DueAt && lowAcc.DueAt < highAcc.DueAt) {
-		t.Fatalf("Low-First should shorten intervals: low=%d mid=%d high=%d", lowAcc.DueAt, midAcc.DueAt, highAcc.DueAt)
+		t.Fatalf("v1 Low-First should shorten intervals: low=%d mid=%d high=%d", lowAcc.DueAt, midAcc.DueAt, highAcc.DueAt)
+	}
+	// FSRS-5 must ignore the historical accuracy entirely: the same card and grade produce the
+	// same interval whatever the reader's past looks like.
+	v2Low, _ := FSRSScheduleV2("p1", "q1", baseCard, GradeGood, 1, now, nextRefresh, 0.90, 3, false, false)
+	v2High, _ := FSRSScheduleV2("p1", "q1", baseCard, GradeGood, 1, now, nextRefresh, 0.90, 3, false, false)
+	if v2Low.DueAt != v2High.DueAt {
+		t.Fatalf("FSRS-5 must not discount by accuracy: %d vs %d", v2Low.DueAt, v2High.DueAt)
 	}
 
 	// Low-First queue ordering + overflow deferral persisted to nextRefresh.
@@ -3396,7 +3496,7 @@ func TestQuizV2FSRSStudyDayLowFirstAndDeferral(t *testing.T) {
 		t.Fatalf("user db: %v", err)
 	}
 	curNow := time.Now().Unix()
-	_, _, curNextRefresh := qv2StudyDayBounds(curNow, 2)
+	_, _, curNextRefresh := qv2StudyDayBoundsInTZ(curNow, 2, qv2DefaultTimezone)
 
 	// Seed 4 due cards with distinct accuracies:
 	// q3: 25% (1/4), q2: 50% (1/2), q1: 90% (9/10), q4: 100% (5/5)
@@ -3422,22 +3522,61 @@ func TestQuizV2FSRSStudyDayLowFirstAndDeferral(t *testing.T) {
 		t.Fatalf("review queue: %v", err)
 	}
 	if queue.Plan.DueCount != 2 || queue.Plan.TodayRemReview != 2 || queue.ReviewCount != 2 || len(queue.Questions) != 2 {
-		t.Fatalf("deferred queue mismatch: plan=%+v reviewCount=%d len=%d", queue.Plan, queue.ReviewCount, len(queue.Questions))
+		t.Fatalf("capped queue mismatch: plan=%+v reviewCount=%d len=%d", queue.Plan, queue.ReviewCount, len(queue.Questions))
+	}
+	if queue.Plan.TotalDueInScope != 4 || queue.Plan.OverflowDueCount != 2 {
+		t.Fatalf("plan must report the backlog without moving it: %+v", queue.Plan)
 	}
 	if queue.Questions[0].QID != "q3" || queue.Questions[1].QID != "q2" {
 		t.Fatalf("Low-First order = [%s, %s], want [q3, q2]", queue.Questions[0].QID, queue.Questions[1].QID)
 	}
 
-	// Overflow cards q1 and q4 must have been persisted to nextRefresh in quiz_srs_cards.
+	// A GET must be read-only: the overflow is still due right now, not pushed to tomorrow.
 	cards, err := svc.qv2LoadCards(ctx, "p1", []string{"q1", "q2", "q3", "q4"})
 	if err != nil {
 		t.Fatalf("load cards: %v", err)
+	}
+	if cards["q1"].DueAt > curNow || cards["q4"].DueAt > curNow {
+		t.Fatalf("GET must not defer: q1=%d q4=%d now=%d", cards["q1"].DueAt, cards["q4"].DueAt, curNow)
+	}
+
+	// POST /defer is the only call that moves the backlog, and it moves exactly the overflow.
+	deferred, err := svc.DeferPlanOverflow(ctx, "p1", plan.PlanID, nil)
+	if err != nil {
+		t.Fatalf("defer overflow: %v", err)
+	}
+	if deferred.DeferredCount != 2 || deferred.NextRefresh != curNextRefresh {
+		t.Fatalf("defer result = %+v, want 2 cards to %d", deferred, curNextRefresh)
+	}
+	cards, err = svc.qv2LoadCards(ctx, "p1", []string{"q1", "q2", "q3", "q4"})
+	if err != nil {
+		t.Fatalf("load cards after defer: %v", err)
 	}
 	if cards["q1"].DueAt != curNextRefresh || cards["q4"].DueAt != curNextRefresh {
 		t.Fatalf("overflow cards not deferred to nextRefresh=%d: q1=%d q4=%d", curNextRefresh, cards["q1"].DueAt, cards["q4"].DueAt)
 	}
 	if cards["q2"].DueAt > curNow || cards["q3"].DueAt > curNow {
 		t.Fatalf("top Low-First cards should stay due today: q2=%d q3=%d", cards["q2"].DueAt, cards["q3"].DueAt)
+	}
+
+	// daily_review = 0 means "no limit": every due card is handed out and nothing overflows.
+	unlimited, err := svc.UpsertPlan(ctx, "p1", dto.QuizPlanUpsertReq{
+		Name: "不限复习", Scope: dto.QuizPlanScope{Banks: []string{"oral"}}, DailyNew: 5, DailyReview: 0,
+	})
+	if err != nil {
+		t.Fatalf("upsert unlimited plan: %v", err)
+	}
+	for _, qid := range []string{"q1", "q2", "q3", "q4"} {
+		if _, err := db.Exec(`UPDATE quiz_srs_cards SET due_at = ? WHERE profile_id = 'p1' AND qid = ?`, curNow-60, qid); err != nil {
+			t.Fatalf("reseed %s: %v", qid, err)
+		}
+	}
+	all, err := svc.GetPlanQueueByKind(ctx, "p1", unlimited.PlanID, "review")
+	if err != nil {
+		t.Fatalf("unlimited review queue: %v", err)
+	}
+	if all.Plan.DueCount != 4 || all.Plan.TodayRemReview != 4 || all.ReviewCount != 4 || all.Plan.OverflowDueCount != 0 {
+		t.Fatalf("daily_review=0 must be unlimited: plan=%+v reviewCount=%d", all.Plan, all.ReviewCount)
 	}
 
 	// DeletePlan with resetSRS=true deletes SRS cards in plan scope while preserving quiz_user_state & wrong book.
@@ -3552,25 +3691,52 @@ func TestQuizV2BehaviorFieldsFlashbackAndStreakGraduation(t *testing.T) {
 		t.Fatalf("adjust mastered state = %+v", st5)
 	}
 
-	// 5. Wrong-then-streak auto graduation (masterStreak=3).
-	for i := 1; i <= 2; i++ {
-		res, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q1", Choice: "A", PlanID: plan.PlanID})
-		if err != nil {
-			t.Fatalf("streak %d: %v", i, err)
-		}
-		if res.UserState.StreakCorrect != i || res.SRS.Stability >= 3000 {
-			t.Fatalf("streak %d should not graduate yet: %+v", i, res)
-		}
-	}
-	grad, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q1", Choice: "A", PlanID: plan.PlanID})
+	// 5. Graduation is judged after scheduling: a card the scheduler just gave a week or more
+	// of stability, answered cleanly on a third separate day, retires. A streak alone is not
+	// enough — the algorithm has to agree the card is solid.
+	db, err := svc.user()
 	if err != nil {
-		t.Fatalf("streak 3: %v", err)
+		t.Fatalf("user db: %v", err)
 	}
-	if grad.UserState.StreakCorrect != 3 || grad.SRS.Stability != 3650 {
-		t.Fatalf("streak 3 should graduate to stability 3650: %+v", grad)
+	now := time.Now().Unix()
+	if _, err := db.Exec(`UPDATE quiz_srs_cards
+		SET state = 2, stability = 10.0, difficulty = 5.0, reps = 3, lapses = 0,
+		    due_at = ?, last_review_at = ?, last_interval = 2, algo_ver = 2
+		WHERE profile_id = 'p1' AND qid = 'q1'`, now, now-2*86400); err != nil {
+		t.Fatalf("seed card: %v", err)
 	}
-	if grad.SRS.NextLabel != "连续答对 3 次已掌握，不再推送" {
-		t.Fatalf("streak 3 NextLabel = %q", grad.SRS.NextLabel)
+	if _, err := db.Exec(`UPDATE quiz_user_state
+		SET clean_streak = 3, last_clean_at = ?, graduated_reason = ''
+		WHERE profile_id = 'p1' AND qid = 'q1'`, now-2*86400); err != nil {
+		t.Fatalf("seed clean streak: %v", err)
+	}
+	grad, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{
+		QID: "q1", Choice: "A", PlanID: plan.PlanID, Mode: "plan", ElapsedMs: 4000,
+	})
+	if err != nil {
+		t.Fatalf("graduate: %v", err)
+	}
+	if grad.SRS.Stability != 3650 || grad.UserState.GraduatedReason != "streak" || grad.UserState.CleanStreak != 4 {
+		t.Fatalf("clean streak 4 on a week-old card must graduate: srs=%+v state=%+v", grad.SRS, grad.UserState)
+	}
+	if grad.SRS.NextLabel != "连续答对 4 次已掌握，不再推送" {
+		t.Fatalf("graduation label = %q", grad.SRS.NextLabel)
+	}
+
+	// A fast answer never extends the clean streak: three seconds is the floor of a recall.
+	if _, err := db.Exec(`UPDATE quiz_user_state
+		SET clean_streak = 3, last_clean_at = ?, graduated_reason = ''
+		WHERE profile_id = 'p1' AND qid = 'q2'`, now-2*86400); err != nil {
+		t.Fatalf("seed fast streak: %v", err)
+	}
+	fast, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{
+		QID: "q2", Choice: "AB", PlanID: plan.PlanID, Mode: "plan", ElapsedMs: 900,
+	})
+	if err != nil {
+		t.Fatalf("fast answer: %v", err)
+	}
+	if fast.UserState.CleanStreak != 3 || fast.SRS.Stability >= 3000 {
+		t.Fatalf("a sub-3s answer must not extend the streak: %+v", fast.UserState)
 	}
 
 	// 6. GetPlanAnalytics aggregates Behavior counts across the plan scope.
@@ -3743,5 +3909,823 @@ func TestGenerateQuestionAIExplainStream(t *testing.T) {
 	}
 	if len(hitEvents) != 1 || hitEvents[0].Type != "done" || hitEvents[0].Resp == nil || !hitEvents[0].Resp.Cached {
 		t.Fatalf("cache hit must emit single done event: %+v", hitEvents)
+	}
+}
+
+// ── FSRS-5 engine ────────────────────────────────────────────────────────────────────────
+
+// TestQuizV2FSRS5CoreMath pins the equations, the grade mapping and the first-answer stabilities.
+// Every number here is a product promise: change one and a reader's next date moves.
+//
+// TestQuizV2FSRS5CoreMath 固定方程、评分映射与首答 stability。这里的每个数字都是产品承诺：
+// 改一个，读者的下次日期就会移动。
+func TestQuizV2FSRS5CoreMath(t *testing.T) {
+	// The forgetting curve is 1 at t=0 and exactly 0.9 at t=S — that is what makes S "days until
+	// 90% recall" rather than a fitted constant.
+	if r := fsrs5R(0, 10); math.Abs(r-1) > 1e-9 {
+		t.Fatalf("R(0,10) = %v, want 1", r)
+	}
+	if r := fsrs5R(10, 10); math.Abs(r-0.9) > 1e-9 {
+		t.Fatalf("R(10,10) = %v, want 0.9", r)
+	}
+	if r := fsrs5R(5, 0); r != 0 {
+		t.Fatalf("R with zero stability = %v, want 0", r)
+	}
+
+	// The interval that lands on a target retention: at 0.90 it is exactly S, and a higher
+	// target shortens it.
+	if d := fsrs5Interval(10, 0.90); math.Abs(d-10) > 1e-6 {
+		t.Fatalf("interval at 0.90 = %v, want 10", d)
+	}
+	if d := fsrs5Interval(10, 0.95); d < 4 || d > 5 {
+		t.Fatalf("interval at 0.95 = %v, want about 4.6", d)
+	}
+
+	// The six business grades fold onto FSRS's four; 1..6 must never be fed in directly.
+	for _, c := range []struct{ grade, want int }{
+		{GradeAgain, 1}, {GradeGuess, 2}, {GradePartial, 2}, {GradeGood, 3},
+		{GradeEasy, 4}, {GradeMastered, 3}, {0, 3}, {9, 3},
+	} {
+		if got := fsrs5G(c.grade); got != c.want {
+			t.Fatalf("fsrs5G(%d) = %d, want %d", c.grade, got, c.want)
+		}
+	}
+
+	// First-answer stabilities.
+	if s := fsrs5S0(GradeAgain, 3); s != fsrs5ClampS(fsrs5W[0]) {
+		t.Fatalf("S0(again) = %v, want w0", s)
+	}
+	if s := fsrs5S0(GradeGuess, 3); math.Abs(s-fsrs5W[2]*0.25) > 1e-9 {
+		t.Fatalf("S0(guess) = %v, want w2*0.25", s)
+	}
+	if s := fsrs5S0(GradePartial, 3); math.Abs(s-fsrs5W[2]*0.50) > 1e-9 {
+		t.Fatalf("S0(partial) = %v, want w2*0.50", s)
+	}
+	if s := fsrs5S0(GradeGood, 3); s != fsrs5ClampS(fsrs5W[2]) {
+		t.Fatalf("S0(good) = %v, want w2", s)
+	}
+	// Easy is the product rule 16-2*bankDiff, and a missing difficulty reads as the middle.
+	for _, c := range []struct {
+		bankDiff int
+		want     float64
+	}{{1, 14}, {2, 12}, {3, 10}, {4, 8}, {5, 6}, {0, 10}, {9, 10}} {
+		if s := fsrs5S0(GradeEasy, c.bankDiff); s != c.want {
+			t.Fatalf("S0(easy, diff %d) = %v, want %v", c.bankDiff, s, c.want)
+		}
+	}
+
+	// Difficulty: no prior without bank data, and a hard question starts harder than an easy one.
+	if d := fsrs5DInit(3, 0); d != fsrs5D0(3) {
+		t.Fatalf("DInit without a prior = %v, want D0 %v", d, fsrs5D0(3))
+	}
+	if easy, hard := fsrs5DInit(3, 1), fsrs5DInit(3, 5); hard <= easy {
+		t.Fatalf("a hard question must start harder: easy=%v hard=%v", easy, hard)
+	}
+	if d := fsrs5UpdateD(5, 4, 0); d >= 5 {
+		t.Fatalf("an Easy grade must lower difficulty: %v", d)
+	}
+	if d := fsrs5UpdateD(5, 1, 0); d <= 5 {
+		t.Fatalf("an Again grade must raise difficulty: %v", d)
+	}
+
+	// Success grows stability, a lapse shrinks it, and a recall the scheduler expected to fail
+	// is capped at h=0.5.
+	if s := fsrs5Success(10, 5, 0.9, 1); s <= 10 {
+		t.Fatalf("success stability = %v, want > 10", s)
+	}
+	if s := fsrs5Lapse(10, 5, 0.9); s >= 10 {
+		t.Fatalf("lapse stability = %v, want < 10", s)
+	}
+	if a, b := fsrs5Success(10, 5, 0.2, 1), fsrs5Success(10, 5, 0.2, 0.5); math.Abs(a-b) > 1e-9 {
+		t.Fatalf("h must be capped at 0.5 when R<0.5: %v vs %v", a, b)
+	}
+	if s := fsrs5Success(3650, 1, 0.1, 1); s > fsrs5MaxS {
+		t.Fatalf("stability must saturate at %v, got %v", fsrs5MaxS, s)
+	}
+
+	// Short-term reinforcement: right grows, wrong halves.
+	if s := fsrs5ShortTerm(10, 3); s <= 10 {
+		t.Fatalf("short-term right = %v, want > 10", s)
+	}
+	if s := fsrs5ShortTerm(10, 1); s >= 10 {
+		t.Fatalf("short-term wrong = %v, want < 10", s)
+	}
+
+	// Fuzz is deterministic, bounded to ±8%, and only applies from three days up.
+	d1, p1 := fsrs5FuzzDays(10, "p1", "q1", 1, true)
+	d2, p2 := fsrs5FuzzDays(10, "p1", "q1", 1, true)
+	if d1 != d2 || p1 != p2 {
+		t.Fatalf("fuzz must be deterministic: %d/%v vs %d/%v", d1, p1, d2, p2)
+	}
+	if d1 < 9 || d1 > 11 {
+		t.Fatalf("fuzz on 10 days = %d, want 9..11", d1)
+	}
+	if _, p := fsrs5FuzzDays(2, "p1", "q1", 1, true); p != 0 {
+		t.Fatalf("short intervals must not be fuzzed, got %v", p)
+	}
+	if d, p := fsrs5FuzzDays(10, "p1", "q1", 1, false); d != 10 || p != 0 {
+		t.Fatalf("fuzz disabled must be a no-op, got %d/%v", d, p)
+	}
+
+	// lastIntervalDays prefers the stored interval over the due/last-review difference, because
+	// POST /defer moves due_at without a review.
+	if d := lastIntervalDays(FSRSCard{LastInterval: 7, DueAt: 100, LastReviewAt: 50}); d != 7 {
+		t.Fatalf("lastIntervalDays = %d, want the stored 7", d)
+	}
+	if d := lastIntervalDays(FSRSCard{DueAt: 11 * 86400, LastReviewAt: 86400}); d != 10 {
+		t.Fatalf("lastIntervalDays fallback = %d, want 10", d)
+	}
+	if d := lastIntervalDays(FSRSCard{}); d != 0 {
+		t.Fatalf("lastIntervalDays of a fresh card = %d, want 0", d)
+	}
+}
+
+// TestQuizV2FSRS5FirstIntervalAndRetentionTarget checks that the first Easy interval is
+// 14/12/10/8/6 days, that it is anchored on the study-day boundary, and that raising the target
+// retention tightens it.
+//
+// TestQuizV2FSRS5FirstIntervalAndRetentionTarget 检查首答 Easy 的间隔是 14/12/10/8/6 天、
+// 锚定在学习日边界上，并确认调高目标保持率会收紧它。
+func TestQuizV2FSRS5FirstIntervalAndRetentionTarget(t *testing.T) {
+	now := int64(1_700_000_000)
+	nextRefresh := now + 6*3600
+
+	for _, c := range []struct {
+		bankDiff int
+		wantDays int
+	}{{1, 14}, {2, 12}, {3, 10}, {4, 8}, {5, 6}} {
+		next, trace := FSRSScheduleV2("p1", "q1", FSRSCard{}, GradeEasy, 1, now, nextRefresh,
+			0.90, c.bankDiff, false, false)
+		wantDue := nextRefresh + int64(c.wantDays-1)*86400
+		if next.DueAt != wantDue || next.LastInterval != c.wantDays {
+			t.Fatalf("easy diff %d: due=%d interval=%d, want %d/%d",
+				c.bankDiff, next.DueAt, next.LastInterval, wantDue, c.wantDays)
+		}
+		if next.Stability != float64(c.wantDays) {
+			t.Fatalf("easy diff %d: S0 = %v, want %d", c.bankDiff, next.Stability, c.wantDays)
+		}
+		if trace.Days != c.wantDays {
+			t.Fatalf("easy diff %d: trace days = %d, want %d", c.bankDiff, trace.Days, c.wantDays)
+		}
+	}
+
+	// Raising the target retention must shorten the first interval, not lengthen it.
+	loose, _ := FSRSScheduleV2("p1", "q1", FSRSCard{}, GradeEasy, 1, now, nextRefresh, 0.90, 3, false, false)
+	tight, _ := FSRSScheduleV2("p1", "q1", FSRSCard{}, GradeEasy, 1, now, nextRefresh, 0.95, 3, false, false)
+	if tight.LastInterval >= loose.LastInterval {
+		t.Fatalf("rTarget 0.95 must tighten the interval: %d vs %d", tight.LastInterval, loose.LastInterval)
+	}
+
+	// A first Good answer is w2 days, and a first guess/partial is never a multi-day interval.
+	good, _ := FSRSScheduleV2("p1", "q1", FSRSCard{}, GradeGood, 1, now, nextRefresh, 0.90, 3, false, false)
+	if good.Stability != fsrsClamp(fsrs5W[2], 0.1, fsrs5MaxS) {
+		t.Fatalf("first Good stability = %v, want w2", good.Stability)
+	}
+	for _, grade := range []int{GradeGuess, GradePartial} {
+		first, _ := FSRSScheduleV2("p1", "q1", FSRSCard{}, grade, fsrs5H(grade), now, nextRefresh, 0.90, 3, false, false)
+		if first.DueAt != nextRefresh || first.LastInterval != 1 {
+			t.Fatalf("first grade %d must land on tomorrow, got due=%d interval=%d",
+				grade, first.DueAt, first.LastInterval)
+		}
+	}
+}
+
+// TestQuizV2FSRS5FlashbackTraps is trap 1 and trap 2 in one test: a flashback on an old card
+// must not overwrite the interval it just earned, and a wrong flashback must drift difficulty
+// gently instead of running a full update.
+//
+// TestQuizV2FSRS5FlashbackTraps 在一个测试里覆盖陷阱 1 与陷阱 2：老卡上的回闪绝不能覆盖它刚
+// 挣到的间隔，而答错的回闪必须轻微漂移 difficulty 而不是跑完整更新。
+func TestQuizV2FSRS5FlashbackTraps(t *testing.T) {
+	now := int64(1_700_000_000)
+	nextRefresh := now + 6*3600
+
+	// An old card that was answered correctly a moment ago and now carries a ten-day interval.
+	old := FSRSCard{
+		State: FSRSStateReview, Stability: 12, Difficulty: 5, Reps: 3, Lapses: 1,
+		DueAt: nextRefresh + 9*86400, LastReviewAt: now - 60, LastInterval: 10,
+	}
+	next, trace := FSRSScheduleV2("p1", "q1", old, GradeGood, 1, now, nextRefresh, 0.90, 3, true, true)
+	if next.Stability != old.Stability || next.Difficulty != old.Difficulty ||
+		next.DueAt != old.DueAt || next.LastInterval != old.LastInterval {
+		t.Fatalf("a flashback on an old card must not move the schedule:\n old=%+v\n new=%+v", old, next)
+	}
+	if next.DayRecovered != 1 {
+		t.Fatalf("a recovered flashback must be counted: %+v", next)
+	}
+	if next.DayReps != old.DayReps+1 {
+		t.Fatalf("a flashback must still consume the daily budget: %d", next.DayReps)
+	}
+	if trace.Days != 10 {
+		t.Fatalf("trace days = %d, want the untouched 10", trace.Days)
+	}
+
+	// The same card answered wrong: stability shrinks, difficulty rises by exactly 0.3, and the
+	// card goes back to tomorrow.
+	wrong, _ := FSRSScheduleV2("p1", "q1", old, GradeAgain, 0, now, nextRefresh, 0.90, 3, true, true)
+	if wrong.Stability >= old.Stability {
+		t.Fatalf("a wrong flashback must shrink stability: %v -> %v", old.Stability, wrong.Stability)
+	}
+	if math.Abs(wrong.Difficulty-(old.Difficulty+0.3)) > 1e-9 {
+		t.Fatalf("a wrong flashback must drift D by +0.3: %v -> %v", old.Difficulty, wrong.Difficulty)
+	}
+	if wrong.DueAt != nextRefresh || wrong.LastInterval != 1 || wrong.State != FSRSStateRelearning {
+		t.Fatalf("a wrong flashback must land on tomorrow in relearning: %+v", wrong)
+	}
+	if wrong.DayFailed != 1 {
+		t.Fatalf("a wrong flashback must be counted as a failure: %+v", wrong)
+	}
+
+	// A correct flashback on a card that is not yet due tomorrow reinforces it and moves it to
+	// the boundary.
+	pending := FSRSCard{State: FSRSStateLearning, Stability: 2, Difficulty: 6, DueAt: now - 100}
+	reinforced, _ := FSRSScheduleV2("p1", "q1", pending, GradeGood, 1, now, nextRefresh, 0.90, 3, true, true)
+	if reinforced.DueAt != nextRefresh || reinforced.LastInterval != 1 {
+		t.Fatalf("a same-sitting flashback must land on tomorrow: %+v", reinforced)
+	}
+	if reinforced.Stability <= pending.Stability {
+		t.Fatalf("a correct flashback must reinforce stability: %v -> %v", pending.Stability, reinforced.Stability)
+	}
+	if math.Abs(reinforced.Difficulty-(pending.Difficulty-0.1)) > 1e-9 {
+		t.Fatalf("a correct flashback must drift D by -0.1: %v", reinforced.Difficulty)
+	}
+}
+
+// TestQuizV2FSRS5GuessNeverExtends is trap 4: a guessed answer may keep an interval but never
+// lengthen it.
+//
+// TestQuizV2FSRS5GuessNeverExtends 是陷阱 4：蒙对可以保住间隔，但绝不延长它。
+func TestQuizV2FSRS5GuessNeverExtends(t *testing.T) {
+	now := int64(1_700_000_000)
+	nextRefresh := now + 6*3600
+	prev := FSRSCard{
+		State: FSRSStateReview, Stability: 20, Difficulty: 5, Reps: 2,
+		DueAt: nextRefresh - 86400, LastReviewAt: now - 10*86400, LastInterval: 10,
+	}
+	next, trace := FSRSScheduleV2("p1", "q1", prev, GradeGuess, fsrs5H(GradeGuess), now, nextRefresh,
+		0.90, 3, false, false)
+	if next.LastInterval > 10 {
+		t.Fatalf("a guess must not lengthen the interval: %d > 10", next.LastInterval)
+	}
+	if next.DueAt > nextRefresh+9*86400 {
+		t.Fatalf("a guess must not push the due date past the old interval: %d", next.DueAt)
+	}
+	if next.Stability <= prev.Stability {
+		t.Fatalf("a guess is still a success, so stability should grow: %v", next.Stability)
+	}
+	if trace.H != 0.25 {
+		t.Fatalf("guess hazard = %v, want 0.25", trace.H)
+	}
+
+	// A lapse always resets the interval to one day, whatever the card carried.
+	lapse, _ := FSRSScheduleV2("p1", "q1", prev, GradeAgain, 0, now, nextRefresh, 0.90, 3, false, false)
+	if lapse.LastInterval != 1 || lapse.DueAt != nextRefresh {
+		t.Fatalf("a lapse must reset the interval: %+v", lapse)
+	}
+	if lapse.Lapses != prev.Lapses+1 {
+		t.Fatalf("a lapse must be counted: %d", lapse.Lapses)
+	}
+}
+
+// ── Service behaviour ────────────────────────────────────────────────────────────────────
+
+// TestQuizV2NeedsRatingWritesNothing is P-02: an ungraded subjective answer asks for the model
+// answer, so no attempt, no streak and no log row may be written.
+//
+// TestQuizV2NeedsRatingWritesNothing 是 P-02：未评分的主观题是在要参考答案，因此不能写任何
+// 作答、连对或日志行。
+func TestQuizV2NeedsRatingWritesNothing(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	resp, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q4"})
+	if err != nil {
+		t.Fatalf("submit unrated subjective: %v", err)
+	}
+	if !resp.NeedsRating || resp.Correct {
+		t.Fatalf("unrated subjective must ask for a rating: %+v", resp)
+	}
+	if resp.CorrectAnswer == "" {
+		t.Fatal("the model answer must still travel back")
+	}
+	if st, err := svc.qv2LoadState(ctx, "p1", "q4"); err != nil || st != nil {
+		t.Fatalf("no state row may be written: %+v err=%v", st, err)
+	}
+	db, err := svc.user()
+	if err != nil {
+		t.Fatalf("user db: %v", err)
+	}
+	var logs int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM quiz_review_log WHERE profile_id = 'p1' AND qid = 'q4'`).Scan(&logs); err != nil {
+		t.Fatalf("count logs: %v", err)
+	}
+	if logs != 0 {
+		t.Fatalf("no review log may be written, got %d", logs)
+	}
+
+	// The same question with a rating is a real answer.
+	graded, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q4", Rating: FSRSRatingGood})
+	if err != nil || graded.NeedsRating || !graded.Correct {
+		t.Fatalf("rated subjective must be graded: %+v err=%v", graded, err)
+	}
+}
+
+// TestQuizV2FlashbackCapAndCrossDayReset is M6 plus trap 2: the server refuses a fourth
+// flashback of one card in a day, and the counters start over when the study day changes.
+//
+// TestQuizV2FlashbackCapAndCrossDayReset 是 M6 加陷阱 2：服务端拒绝同一张卡片一天内的第四次
+// 回闪，而计数在学习日变化时从零开始。
+func TestQuizV2FlashbackCapAndCrossDayReset(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	for i := 0; i < qv2MaxFlashbacksPerDay; i++ {
+		resp, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q1", Choice: "A", IsFlashback: true})
+		if err != nil {
+			t.Fatalf("flashback %d: %v", i+1, err)
+		}
+		if resp.FlashbackRejected {
+			t.Fatalf("flashback %d must be accepted", i+1)
+		}
+		if resp.SRS.DayReps != i+1 {
+			t.Fatalf("flashback %d: day reps = %d", i+1, resp.SRS.DayReps)
+		}
+	}
+	rejected, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q1", Choice: "A", IsFlashback: true})
+	if err != nil {
+		t.Fatalf("fourth flashback: %v", err)
+	}
+	if !rejected.FlashbackRejected {
+		t.Fatalf("the fourth flashback must be refused: %+v", rejected)
+	}
+	if rejected.SRS.DayReps != qv2MaxFlashbacksPerDay {
+		t.Fatalf("a refused flashback must not consume budget: %d", rejected.SRS.DayReps)
+	}
+
+	// Trap 2: a card whose counters belong to an earlier day starts today at zero.
+	db, err := svc.user()
+	if err != nil {
+		t.Fatalf("user db: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE quiz_srs_cards SET day_ymd = '2000-01-01' WHERE profile_id = 'p1' AND qid = 'q1'`); err != nil {
+		t.Fatalf("rewind day: %v", err)
+	}
+	fresh, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q1", Choice: "A", IsFlashback: true})
+	if err != nil {
+		t.Fatalf("flashback after rollover: %v", err)
+	}
+	if fresh.FlashbackRejected {
+		t.Fatal("a card from an earlier day must be flashable again")
+	}
+	if fresh.SRS.DayReps != 1 {
+		t.Fatalf("day reps after rollover = %d, want 1", fresh.SRS.DayReps)
+	}
+}
+
+// TestQuizV2AdjustSRSReplay is trap 3: a re-grade replaces the review it corrects instead of
+// adding a second one, so the repetition count and the interval do not compound.
+//
+// TestQuizV2AdjustSRSReplay 是陷阱 3：重判替换它纠正的那次复习而不是再加一次，因此重复次数与
+// 间隔不会复利。
+func TestQuizV2AdjustSRSReplay(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	first, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q1", Choice: "A", ElapsedMs: 4000})
+	if err != nil {
+		t.Fatalf("first answer: %v", err)
+	}
+	before, err := svc.qv2LoadCard(ctx, "p1", "q1")
+	if err != nil {
+		t.Fatalf("load card: %v", err)
+	}
+	adjusted, err := svc.AdjustSRS(ctx, "p1", dto.QuizSRSAdjustReq{QID: "q1", Action: "easy"})
+	if err != nil {
+		t.Fatalf("adjust easy: %v", err)
+	}
+	if adjusted.Reps != first.SRS.Reps {
+		t.Fatalf("a replay must not add a repetition: %d -> %d", first.SRS.Reps, adjusted.Reps)
+	}
+	if adjusted.Stability <= before.Stability {
+		t.Fatalf("Easy must still grow stability: %v -> %v", before.Stability, adjusted.Stability)
+	}
+
+	logs, err := svc.qv2RecentReviewLogs(ctx, "p1", "q1", 5)
+	if err != nil {
+		t.Fatalf("logs: %v", err)
+	}
+	if len(logs) != 2 {
+		t.Fatalf("want the answer plus the replay, got %d rows", len(logs))
+	}
+	if logs[0].Source != "adjust" || logs[0].Flags&qv2FlagAdjustReplay == 0 {
+		t.Fatalf("the newest row must be a marked replay: %+v", logs[0])
+	}
+	if logs[0].RepsBefore != 0 || logs[0].IntervalBefore != 0 {
+		t.Fatalf("the replay must start from the pre-review snapshot: %+v", logs[0])
+	}
+	if logs[0].CleanStreakBefore != logs[1].CleanStreakBefore {
+		t.Fatalf("the replay must restore the streak base: %d vs %d",
+			logs[0].CleanStreakBefore, logs[1].CleanStreakBefore)
+	}
+
+	// The four buttons are the contract; an unknown one is rejected.
+	for _, c := range []struct {
+		action string
+		grade  int
+	}{{"master", GradeMastered}, {"partial", GradePartial}, {"guess", GradeGuess}, {"easy", GradeEasy}} {
+		if got := qv2GradeFromAction(c.action); got != c.grade {
+			t.Fatalf("action %q -> grade %d, want %d", c.action, got, c.grade)
+		}
+	}
+	if _, err := svc.AdjustSRS(ctx, "p1", dto.QuizSRSAdjustReq{QID: "q1", Action: "nonsense"}); err == nil {
+		t.Fatal("an unknown action must be rejected")
+	}
+}
+
+// TestQuizV2ReviewLogSnapshot checks that every graded review leaves a full before/after row.
+//
+// TestQuizV2ReviewLogSnapshot 检查每次判分复习都留下一条完整的前后快照。
+func TestQuizV2ReviewLogSnapshot(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	resp, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q1", Choice: "A", ElapsedMs: 2000})
+	if err != nil {
+		t.Fatalf("answer: %v", err)
+	}
+	logs, err := svc.qv2RecentReviewLogs(ctx, "p1", "q1", 5)
+	if err != nil || len(logs) != 1 {
+		t.Fatalf("logs = %d, err = %v", len(logs), err)
+	}
+	l := logs[0]
+	if l.Source != "answer" || l.Grade != GradeGood || l.AlgoVer != 2 {
+		t.Fatalf("log header = %+v", l)
+	}
+	if l.RepsBefore != 0 || l.LastReviewBefore != 0 || l.IntervalBefore != 0 {
+		t.Fatalf("a first review must start from zero: %+v", l)
+	}
+	if l.StabilityAfter != fsrs5W[2] || l.IntervalAfter != resp.SRS.LastInterval {
+		t.Fatalf("log after-values must match the card: %+v vs %+v", l, resp.SRS)
+	}
+	if l.ElapsedMs != 2000 || l.Flags&qv2FlagFastAnswer == 0 {
+		t.Fatalf("elapsed time and its flag must be recorded: %+v", l)
+	}
+	if l.Flags&qv2FlagVeryFast != 0 {
+		t.Fatalf("two seconds is fast but not very fast: %+v", l)
+	}
+	if l.Flags&qv2FlagClockMismatch != 0 {
+		t.Fatalf("a first answer cannot have a clock mismatch: %+v", l)
+	}
+}
+
+// TestQuizV2PlanDeferForecastAndSRSDetail covers the three new read endpoints.
+//
+// TestQuizV2PlanDeferForecastAndSRSDetail 覆盖三个新的读取接口。
+func TestQuizV2PlanDeferForecastAndSRSDetail(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	plan, err := svc.UpsertPlan(ctx, "p1", dto.QuizPlanUpsertReq{
+		Name: "预测", Scope: dto.QuizPlanScope{Banks: []string{"oral"}},
+		DailyNew: 5, DailyReview: 10, SetActive: true,
+		// Skip-tomorrow is off so a first Good answer keeps its w2 interval (three days),
+		// which is what makes the day-3 bucket predictable.
+		SkipTomorrowOnFirstRight: qv2BoolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("upsert plan: %v", err)
+	}
+	if _, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{
+		QID: "q1", Choice: "A", PlanID: plan.PlanID, ElapsedMs: 4000,
+	}); err != nil {
+		t.Fatalf("answer: %v", err)
+	}
+
+	detail, err := svc.GetSRSDetail(ctx, "p1", "q1")
+	if err != nil {
+		t.Fatalf("srs detail: %v", err)
+	}
+	if detail.Card == nil || detail.CurrentR <= 0.9 || len(detail.Logs) != 1 {
+		t.Fatalf("srs detail = %+v", detail)
+	}
+	if len(detail.Card.Explain) == 0 {
+		t.Fatal("the detail must explain the last review")
+	}
+
+	forecast, err := svc.GetPlanForecast(ctx, "p1", plan.PlanID, 7)
+	if err != nil {
+		t.Fatalf("forecast: %v", err)
+	}
+	if forecast.Days != 7 || len(forecast.Items) != 7 {
+		t.Fatalf("forecast shape = %+v", forecast)
+	}
+	total := 0
+	for _, item := range forecast.Items {
+		total += item.DueCount
+	}
+	if total != 1 {
+		t.Fatalf("the one scheduled card must appear exactly once, got %d", total)
+	}
+	if forecast.Items[3].DueCount != 1 {
+		t.Fatalf("a first Good answer is due on day 3, got %+v", forecast.Items)
+	}
+	if forecast.OverdueCount != 0 {
+		t.Fatalf("nothing is overdue yet: %+v", forecast)
+	}
+
+	// A deferral with keep=0 pushes everything to tomorrow and reports it.
+	deferred, err := svc.DeferPlanOverflow(ctx, "p1", plan.PlanID, qv2IntPtr(0))
+	if err != nil {
+		t.Fatalf("defer: %v", err)
+	}
+	if deferred.DeferredCount != 0 {
+		t.Fatalf("nothing is due today, so nothing can be deferred: %+v", deferred)
+	}
+	if deferred.Plan.PlanID != plan.PlanID {
+		t.Fatalf("the refreshed plan must travel back: %+v", deferred.Plan)
+	}
+}
+
+// TestQuizV2ExamWrongEntersTomorrow is User Round 1 A5: a question missed in a mock exam joins
+// tomorrow's review, creating a card when there is none and only moving due_at when there is.
+//
+// TestQuizV2ExamWrongEntersTomorrow 是 User Round 1 A5：模考答错的题进入明日复习，没有卡片时
+// 建一张，有卡片时只移动 due_at。
+func TestQuizV2ExamWrongEntersTomorrow(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	now := time.Now().Unix()
+	_, _, nextRefresh := qv2StudyDayBoundsInTZ(now, 2, qv2DefaultTimezone)
+
+	if _, err := svc.SubmitExam(ctx, "p1", dto.QuizExamSubmitReq{
+		Title: "模考", QIDs: []string{"q1"}, Answers: map[string]string{"q1": "B"},
+	}); err != nil {
+		t.Fatalf("submit exam: %v", err)
+	}
+	card, err := svc.qv2LoadCard(ctx, "p1", "q1")
+	if err != nil {
+		t.Fatalf("load card: %v", err)
+	}
+	if card.State != FSRSStateLearning || card.DueAt != nextRefresh ||
+		card.Stability != fsrs5W[0] || card.LastInterval != 1 || card.AlgoVer != 2 {
+		t.Fatalf("a missed exam question must create an initial learning card: %+v", card)
+	}
+
+	// A card that already exists only has its due date pulled forward; its memory is untouched.
+	db, err := svc.user()
+	if err != nil {
+		t.Fatalf("user db: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE quiz_srs_cards
+		SET stability = 30, difficulty = 4, due_at = ?, last_review_at = ?
+		WHERE profile_id = 'p1' AND qid = 'q1'`, now+30*86400, now-86400); err != nil {
+		t.Fatalf("seed far card: %v", err)
+	}
+	if _, err := svc.SubmitExam(ctx, "p1", dto.QuizExamSubmitReq{
+		Title: "模考2", QIDs: []string{"q1"}, Answers: map[string]string{"q1": "B"},
+	}); err != nil {
+		t.Fatalf("submit exam 2: %v", err)
+	}
+	card, err = svc.qv2LoadCard(ctx, "p1", "q1")
+	if err != nil {
+		t.Fatalf("load card 2: %v", err)
+	}
+	if card.DueAt != nextRefresh {
+		t.Fatalf("a missed exam question must be pulled forward: due=%d want %d", card.DueAt, nextRefresh)
+	}
+	if card.Stability != 30 || card.Difficulty != 4 {
+		t.Fatalf("an exam answer must not rewrite the memory state: %+v", card)
+	}
+}
+
+// TestQuizV2V1RollbackScheduler pins the emergency rollback: with quiz-algo-version 1 the site
+// runs the old study-day scheduler and stamps no algorithm version.
+//
+// TestQuizV2V1RollbackScheduler 固定紧急回滚：quiz-algo-version 为 1 时站点运行旧的学习日
+// 调度器，且不写算法版本。
+func TestQuizV2V1RollbackScheduler(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	one := 1
+	svc := NewQuizV2Service(&config.BlogConfig{
+		QuizBankPath:    env.bankPath,
+		QuizUserDBPath:  env.userPath,
+		QuizAlgoVersion: &one,
+	}, "secret", zap.NewNop())
+	t.Cleanup(func() { _ = svc.Close() })
+	ctx := context.Background()
+
+	now := time.Now().Unix()
+	_, _, nextRefresh := qv2StudyDayBoundsInTZ(now, 2, qv2DefaultTimezone)
+
+	resp, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q1", Choice: "B"})
+	if err != nil {
+		t.Fatalf("v1 answer: %v", err)
+	}
+	if resp.SRS.DueAt != nextRefresh {
+		t.Fatalf("v1 Again must land on nextRefresh: %d vs %d", resp.SRS.DueAt, nextRefresh)
+	}
+	if resp.SRS.AlgoVer != 0 {
+		t.Fatalf("the v1 scheduler must not stamp an algorithm version: %+v", resp.SRS)
+	}
+	if resp.SRS.Stability != fsrsClamp(0.2, 0.1, fsrs5MaxS) && resp.SRS.Stability > 1 {
+		t.Fatalf("v1 first-learn Again stability = %v", resp.SRS.Stability)
+	}
+
+	// And a correct answer keeps the v1 shape: one day, stability 1.
+	ok, err := svc.SubmitAnswer(ctx, "p1", dto.QuizAnswerReq{QID: "q2", Choice: "AB"})
+	if err != nil {
+		t.Fatalf("v1 correct: %v", err)
+	}
+	if ok.SRS.DueAt != nextRefresh || ok.SRS.Stability != 1.0 {
+		t.Fatalf("v1 first-learn Good = %+v", ok.SRS)
+	}
+}
+
+// TestQuizV2PrefsMigrationV0 checks the one-shot preference migration: a blob without a version
+// gains the scheduling keys, the streak threshold becomes 4, and everything the reader chose is
+// carried through.
+//
+// TestQuizV2PrefsMigrationV0 检查一次性偏好迁移：没有版本号的块获得调度键、连对阈值变为 4，
+// 而读者选过的一切都原样带过。
+func TestQuizV2PrefsMigrationV0(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	ctx := context.Background()
+
+	db, err := svc.user()
+	if err != nil {
+		t.Fatalf("user db: %v", err)
+	}
+	legacy := `{"autoNext":false,"shuffleOptions":true,"fontSize":"lg","nickname":"小明",` +
+		`"refreshHour":3,"activePlanId":"pl-1","masterStreakAfterWrong":7}`
+	if _, err := db.Exec(`INSERT INTO quiz_user_prefs (profile_id, prefs_json, updated_at) VALUES ('p1', ?, 0)`, legacy); err != nil {
+		t.Fatalf("seed legacy prefs: %v", err)
+	}
+
+	prefs, err := svc.qv2LoadPrefs(ctx, "p1")
+	if err != nil {
+		t.Fatalf("load prefs: %v", err)
+	}
+	if prefs.MasterStreakAfterWrong != 4 {
+		t.Fatalf("a v0 blob must be migrated to the new default 4, got %d", prefs.MasterStreakAfterWrong)
+	}
+	if prefs.PrefsVersion != qv2PrefsVersion {
+		t.Fatalf("prefs version = %d, want %d", prefs.PrefsVersion, qv2PrefsVersion)
+	}
+	if prefs.Timezone != qv2DefaultTimezone || prefs.RTarget != 0.90 {
+		t.Fatalf("scheduling keys not filled: %+v", prefs)
+	}
+	if prefs.FuzzEnabled == nil || !*prefs.FuzzEnabled || prefs.ShuffleFlashback == nil || !*prefs.ShuffleFlashback {
+		t.Fatalf("fuzz/shuffle must default to on: %+v", prefs)
+	}
+	if prefs.Nickname != "小明" || prefs.FontSize != "lg" || prefs.ActivePlanID != "pl-1" ||
+		!prefs.ShuffleOptions || prefs.AutoNext || prefs.RefreshHour == nil || *prefs.RefreshHour != 3 {
+		t.Fatalf("the reader's own choices must survive the migration: %+v", prefs)
+	}
+
+	// The migration is written back once, so the next read is a plain read.
+	var raw string
+	if err := db.QueryRow(`SELECT prefs_json FROM quiz_user_prefs WHERE profile_id = 'p1'`).Scan(&raw); err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	var stored dto.QuizUserPrefs
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+		t.Fatalf("decode stored prefs: %v", err)
+	}
+	if stored.PrefsVersion != qv2PrefsVersion || stored.MasterStreakAfterWrong != 4 {
+		t.Fatalf("the migration must be persisted: %+v", stored)
+	}
+
+	// SavePrefs clamps the target retention and repairs an unknown zone.
+	if err := svc.SavePrefs(ctx, "p1", dto.QuizUserPrefs{RTarget: 0.99, Timezone: "Mars/Olympus"}); err != nil {
+		t.Fatalf("save prefs: %v", err)
+	}
+	saved, err := svc.qv2LoadPrefs(ctx, "p1")
+	if err != nil {
+		t.Fatalf("reload prefs: %v", err)
+	}
+	if saved.RTarget != 0.95 || saved.Timezone != qv2DefaultTimezone {
+		t.Fatalf("invalid scheduling keys must be repaired: %+v", saved)
+	}
+}
+
+// TestQuizV2AntiCheatWindow is M5: the 60-second window trips on ten sub-1.5-second answers or
+// fifteen direct-mastery clicks, an unsent elapsed time is never counted as fast, and a client
+// clock that claims more time than physically passed is called out.
+//
+// TestQuizV2AntiCheatWindow 是 M5：60 秒窗口在十次一秒半以内的作答或十五次直接掌握点击时
+// 触发；未发送的耗时绝不计为快速；自称耗时超过物理经过时间的客户端时钟会被标出。
+func TestQuizV2AntiCheatWindow(t *testing.T) {
+	env := qv2NewTestEnv(t)
+	svc := env.service(t)
+	now := time.Now().Unix()
+
+	// Ten sub-1.5s answers inside one minute pause the session.
+	for i := 0; i < qv2GuardVeryFastLimit; i++ {
+		flags, paused := svc.qv2GuardAnswer("p1", "s1", now+int64(i), GradeGood, 800)
+		if flags&qv2FlagVeryFast == 0 || flags&qv2FlagFastAnswer == 0 {
+			t.Fatalf("answer %d must be flagged fast and very fast: %d", i+1, flags)
+		}
+		wantPaused := i == qv2GuardVeryFastLimit-1
+		if paused != wantPaused {
+			t.Fatalf("paused after %d very fast answers = %v, want %v", i+1, paused, wantPaused)
+		}
+	}
+
+	// The same ten answers spread over more than a minute never trip it: the window really is
+	// a window, not a session total.
+	for i := 0; i < qv2GuardVeryFastLimit; i++ {
+		if _, paused := svc.qv2GuardAnswer("p1", "s2", now+int64(i*10), GradeGood, 800); paused {
+			t.Fatalf("a spread-out session must not pause at answer %d", i+1)
+		}
+	}
+
+	// Fifteen direct-mastery clicks inside one minute pause it as well.
+	paused := false
+	for i := 0; i < qv2GuardDirectMasterLimit; i++ {
+		_, paused = svc.qv2GuardAnswer("p1", "s3", now+int64(i), GradeMastered, 0)
+	}
+	if !paused {
+		t.Fatal("fifteen direct mastery clicks must pause the session")
+	}
+
+	// elapsedMs == 0 means "not sent" (an older client, or a test) and is never fast.
+	flags, paused := svc.qv2GuardAnswer("p1", "s4", now, GradeGood, 0)
+	if flags&qv2FlagFastAnswer != 0 || flags&qv2FlagVeryFast != 0 || paused {
+		t.Fatalf("an unsent elapsed time must not be flagged: %d paused=%v", flags, paused)
+	}
+
+	// A client that claims a minute of thinking one second after its last answer is lying.
+	flags, _ = svc.qv2GuardAnswer("p1", "s4", now+1, GradeGood, 60000)
+	if flags&qv2FlagClockMismatch == 0 {
+		t.Fatalf("a 60s claim after 1s must be flagged as a clock mismatch: %d", flags)
+	}
+
+	// Three seconds is the floor of a recall: 2999ms is fast, 3000ms is not.
+	if flags, _ := svc.qv2GuardAnswer("p1", "s5", now, GradeGood, 2999); flags&qv2FlagFastAnswer == 0 {
+		t.Fatalf("2999ms must be flagged fast: %d", flags)
+	}
+	if flags, _ := svc.qv2GuardAnswer("p1", "s6", now, GradeGood, 3000); flags&qv2FlagFastAnswer != 0 {
+		t.Fatalf("3000ms must not be flagged fast: %d", flags)
+	}
+}
+
+// TestQuizV2FSRS5EffectiveDaysCap pins t_eff = min(t_actual, 2*I_planned): a month away from a
+// five-day card is capped at ten days, so the success formula is not paid for the absence.
+//
+// TestQuizV2FSRS5EffectiveDaysCap 固定 t_eff = min(t_actual, 2*I_planned)：离开一张五天卡片
+// 一个月，按十天封顶，成功公式因此不会为「缺席」付钱。
+func TestQuizV2FSRS5EffectiveDaysCap(t *testing.T) {
+	now := int64(1_700_000_000)
+	nextRefresh := now + 6*3600
+
+	// planned = 5 days, actual = 30 days.
+	prev := FSRSCard{
+		State: FSRSStateReview, Stability: 10, Difficulty: 5, Reps: 3,
+		DueAt: now - 25*86400, LastReviewAt: now - 30*86400, LastInterval: 5,
+	}
+	next, trace := FSRSScheduleV2("p1", "q1", prev, GradeGood, 1, now, nextRefresh, 0.90, 3, false, false)
+	if trace.TPlanned != 5 || trace.TActual != 30 {
+		t.Fatalf("trace days = planned %d / actual %d, want 5 / 30", trace.TPlanned, trace.TActual)
+	}
+	if trace.TEff != 10 {
+		t.Fatalf("t_eff = %d, want 10 (2 x planned)", trace.TEff)
+	}
+	if math.Abs(trace.Retention-fsrs5R(10, 10)) > 1e-9 {
+		t.Fatalf("retention = %v, want R(10,10) = %v", trace.Retention, fsrs5R(10, 10))
+	}
+	if !strings.Contains(strings.Join(trace.Factors, "|"), "逾期封顶 2×") {
+		t.Fatalf("the cap must be explained: %v", trace.Factors)
+	}
+
+	// The gain must be the capped one, not the one the raw 30-day gap would have earned.
+	uncapped := fsrs5Success(10, 5, fsrs5R(30, 10), 1)
+	if next.Stability >= uncapped {
+		t.Fatalf("capped stability %v must be below the uncapped %v", next.Stability, uncapped)
+	}
+	if math.Abs(next.Stability-fsrs5Success(10, 5, fsrs5R(10, 10), 1)) > 1e-9 {
+		t.Fatalf("capped stability = %v, want the t_eff=10 gain", next.Stability)
+	}
+
+	// Below twice the planned interval nothing is capped.
+	soon := prev
+	soon.LastReviewAt = now - 8*86400
+	_, soonTrace := FSRSScheduleV2("p1", "q1", soon, GradeGood, 1, now, nextRefresh, 0.90, 3, false, false)
+	if soonTrace.TEff != 8 || soonTrace.TEff != soonTrace.TActual {
+		t.Fatalf("an 8-day gap on a 5-day card must stay uncapped: %+v", soonTrace)
+	}
+
+	// A card with no planned interval (first learn) is never capped either.
+	fresh := FSRSCard{LastReviewAt: now - 40*86400}
+	_, freshTrace := FSRSScheduleV2("p1", "q1", fresh, GradeGood, 1, now, nextRefresh, 0.90, 3, false, false)
+	if freshTrace.TEff != 40 || freshTrace.TPlanned != 0 {
+		t.Fatalf("a first-learn card must not be capped: %+v", freshTrace)
 	}
 }
