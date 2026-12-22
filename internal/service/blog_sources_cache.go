@@ -1,4 +1,4 @@
-﻿package service
+package service
 
 import (
 	"context"
@@ -62,18 +62,20 @@ func (e *blogSourceEntry) snapshot() ([]*blogHomeSource, map[string]int) {
 //
 // 零值不可用；用 newBlogSourceCache 取一个。没有它的服务（所有单元测试）会直接读穿。
 type blogSourceCache struct {
-	ttl   time.Duration
-	now   func() time.Time
-	mu    sync.RWMutex
-	byUID map[int64]*blogSourceEntry
-	group singleflight.Group
+	ttl      time.Duration
+	now      func() time.Time
+	mu       sync.RWMutex
+	byUID    map[int64]*blogSourceEntry
+	genByUID map[int64]uint64
+	group    singleflight.Group
 }
 
 func newBlogSourceCache(ttl time.Duration) *blogSourceCache {
 	c := &blogSourceCache{
-		ttl:   ttl,
-		now:   time.Now,
-		byUID: make(map[int64]*blogSourceEntry),
+		ttl:      ttl,
+		now:      time.Now,
+		byUID:    make(map[int64]*blogSourceEntry),
+		genByUID: make(map[int64]uint64),
 	}
 	registerBlogSourceCache(c)
 	return c
@@ -142,13 +144,18 @@ func (c *blogSourceCache) get(ctx context.Context, uid int64, load func(context.
 		if e := c.fresh(uid); e != nil {
 			return e, nil
 		}
+		c.mu.RLock()
+		gen := c.genByUID[uid]
+		c.mu.RUnlock()
 		sources, tagCount, err := load(context.WithoutCancel(ctx))
 		if err != nil {
 			return nil, err
 		}
 		e := &blogSourceEntry{sources: sources, tagCount: tagCount, loadedAt: c.now()}
 		c.mu.Lock()
-		c.byUID[uid] = e
+		if c.genByUID[uid] == gen {
+			c.byUID[uid] = e
+		}
 		c.mu.Unlock()
 		return e, nil
 	})
@@ -171,6 +178,10 @@ func (c *blogSourceCache) get(ctx context.Context, uid int64, load func(context.
 // InvalidateBlogCaches，它触达每一份已注册的来源缓存并只删除这个用户的条目。
 func (c *blogSourceCache) Invalidate(uid int64) {
 	c.mu.Lock()
+	if c.genByUID == nil {
+		c.genByUID = make(map[int64]uint64)
+	}
+	c.genByUID[uid]++
 	delete(c.byUID, uid)
 	c.mu.Unlock()
 }
@@ -178,10 +189,24 @@ func (c *blogSourceCache) Invalidate(uid int64) {
 // fresh returns the entry for uid while it is still within the TTL, else nil.
 // fresh 返回 uid 的条目（若仍在有效期内），否则返回 nil。
 func (c *blogSourceCache) fresh(uid int64) *blogSourceEntry {
+	now := c.now()
 	c.mu.RLock()
 	e := c.byUID[uid]
 	c.mu.RUnlock()
-	if e == nil || c.now().Sub(e.loadedAt) >= c.ttl {
+	if e == nil {
+		return nil
+	}
+	if now.Sub(e.loadedAt) >= c.ttl {
+		c.mu.Lock()
+		if cur := c.byUID[uid]; cur == e {
+			delete(c.byUID, uid)
+		}
+		for id, entry := range c.byUID {
+			if now.Sub(entry.loadedAt) >= c.ttl {
+				delete(c.byUID, id)
+			}
+		}
+		c.mu.Unlock()
 		return nil
 	}
 	return e

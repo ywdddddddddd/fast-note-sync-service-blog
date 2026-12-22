@@ -1,9 +1,10 @@
-﻿package routers
+package routers
 
 import (
 	"bytes"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"math/big"
@@ -75,7 +76,36 @@ func sortedDepths(m map[int]template.JS) []int {
 const (
 	blogLocalDepthMin = 1
 	blogLocalDepthMax = 3
+
+	// blogPublicMaxBodyBytes caps unauthenticated JSON write bodies on /blog/visit and /blog/react.
+	// Both endpoints accept only a tiny JSON object; anything larger is abusive.
+	//
+	// blogPublicMaxBodyBytes 限制 /blog/visit 与 /blog/react 匿名 JSON 写请求体大小。
+	// 这两个接口只接受很小一段 JSON 对象，更大载荷属于滥用。
+	blogPublicMaxBodyBytes = 16 << 10
 )
+
+// blogMaxBodyMiddleware wraps the request body with http.MaxBytesReader so oversized payloads fail
+// with *http.MaxBytesError instead of being read unbounded into memory, and rejects known oversized
+// Content-Length requests immediately with HTTP 413.
+//
+// blogMaxBodyMiddleware 用 http.MaxBytesReader 包装请求体，使超大载荷返回 *http.MaxBytesError
+// 而不是被无界读入内存；已知 Content-Length 超限时直接返回 HTTP 413。
+func blogMaxBodyMiddleware(limit int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request == nil || c.Request.Body == nil || limit <= 0 {
+			c.Next()
+			return
+		}
+		if c.Request.ContentLength > limit {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			c.Abort()
+			return
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+		c.Next()
+	}
+}
 
 func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 	shareSvc := appContainer.ShareService
@@ -87,6 +117,14 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 	// 与问答端点同一套解析器，取自同一份启动期配置。
 	ident := newClientIdentityResolver(appContainer.Config().Server.TrustedProxies)
 
+	var log *zap.Logger
+	if appContainer != nil {
+		log = appContainer.Logger()
+	}
+	if log == nil {
+		log = zap.NewNop()
+	}
+
 	// Sites values are re-read per request, so toggling blog.enabled from the plugin's
 	// settings tab takes effect immediately without restarting the service.
 	// 站点配置按请求读取，因此从插件设置页切换 blog.enabled 会立即生效，无需重启服务。
@@ -97,7 +135,7 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 	//
 	// 公开页面注册在 engine 上而不是 API 组上，因此访问日志需要在这里有自己的中间件。
 	// 空前缀的组保持所有路由路径不变，同时把记录器只挂到博客自身的处理器上。
-	blog := r.Group("", middleware.BlogVisitRecorder(func(method, path string, status int, ms int64, ip, client string) {
+	blog := r.Group("", middleware.RecoveryWithLogger(log), middleware.BlogVisitRecorder(func(method, path string, status int, ms int64, ip, client string) {
 		shareSvc.RecordBlogAccess(method, path, status, ms, ip, client)
 	}))
 
@@ -114,8 +152,12 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 	//
 	// 注册在 engine 而不是博客组上：那个组带着访问记录器，而一个以自身页面浏览身份出现在访问日志里的
 	// 信标，会让日志里每个读者都变成两条，并把 /blog/visit 塞进「热门路径」列表。
-	r.POST("/blog/visit", func(c *gin.Context) {
+	r.POST("/blog/visit", middleware.RecoveryWithLogger(log), blogMaxBodyMiddleware(blogPublicMaxBodyBytes), func(c *gin.Context) {
 		if _, ok := blogEnabled(c, appContainer); !ok {
+			return
+		}
+		if !blogGuardInstance.allowVisit(ident.identity(c)) {
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "操作太频繁，请稍后再试"})
 			return
 		}
 		slug := strings.TrimSpace(c.Query("slug"))
@@ -125,6 +167,12 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 			}
 			if err := c.ShouldBindJSON(&in); err == nil {
 				slug = strings.TrimSpace(in.Slug)
+			} else {
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(err, &maxBytesErr) {
+					c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+					return
+				}
 			}
 		}
 		// A visit is a page view, not a note lookup: the slug is only used to keep the
@@ -161,7 +209,7 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 	//
 	// 接口返回该笔记的新计数，使按钮显示权威数字而不是客户端的猜测——两个标签页同时反应时会一致，
 	// 而不是各自漂移。
-	blog.POST("/blog/react", func(c *gin.Context) {
+	blog.POST("/blog/react", blogMaxBodyMiddleware(blogPublicMaxBodyBytes), func(c *gin.Context) {
 		cfg, ok := blogEnabled(c, appContainer)
 		if !ok {
 			return
@@ -172,6 +220,11 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 			Delta int64  `json:"delta"`
 		}
 		if err := c.ShouldBindJSON(&in); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+				return
+			}
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
 			return
 		}
@@ -233,6 +286,7 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 	// 站内搜索（Worker 2A）。它的页面（/blog/search）、JSON 端点与脚本全在字面段下，
 	// 因此必须注册在 "/blog/:slug" 通配之前——否则 "search" 会被当成一篇 slug 恰好叫 search 的笔记。
 	registerBlogSearchRoutes(blog, appContainer)
+	registerBlogChangelogRoutes(blog, appContainer, shareSvc)
 	// Reading audio. Registered before "/blog/:slug" for the same literal-segment reason as
 	// the feed: /blog/audio.js and /blog/audio/<file> are endpoints, not notes.
 	//
@@ -325,102 +379,102 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 
 		blogServeCached(c, uid, blogPageCacheKey("home", base, cfg), func() {
 
-		publishedOnly := !strings.EqualFold(strings.TrimSpace(cfg.GraphScope), "all")
-		maxNodes := cfg.MaxGraphNodes
-		if maxNodes <= 0 {
-			maxNodes = 120
-		}
-
-		home, err := shareSvc.GetBlogHome(c.Request.Context(), uid, base, publishedOnly, maxNodes)
-		if err != nil {
-			blogFail(c, appContainer, err.Error())
-			return
-		}
-
-		// The portrait chain has three levels: the résumé note's own avatar, then the friends
-		// page's site.avatar, then the embedded asset. The middle level is only consulted when the
-		// note declares nothing, so a page with its own portrait never pays for the extra lookup.
-		// The last level lives here rather than in the parser because the parser only knows the
-		// note, while the embedded URL is a router-owned asset.
-		//
-		// 头像链条有三档：简历笔记自己的 avatar → 友链页的 site.avatar → 内嵌图片。
-		// 只有笔记什么都没声明时才查中间一档，因此自带头像的页面不必付这次额外查找的代价。
-		// 最后一档放在这里而不是解析器里，因为解析器只认识笔记，而内嵌 URL 是路由层自己的资源。
-		if home.Profile != nil && home.Profile.Avatar == "" {
-			siteAvatar := ""
-			if site, err := shareSvc.GetBlogSiteInfo(c.Request.Context(), uid); err == nil && site != nil {
-				siteAvatar = site.Avatar
+			publishedOnly := !strings.EqualFold(strings.TrimSpace(cfg.GraphScope), "all")
+			maxNodes := cfg.MaxGraphNodes
+			if maxNodes <= 0 {
+				maxNodes = 120
 			}
-			home.Profile.Avatar = blogProfileAvatar(home.Profile.Avatar, siteAvatar)
-		}
 
-		// Reaction tallies are no longer read here: the card page shows no like count and its
-		// recommendation sheet shows folders, not articles.
-		//
-		// 这里不再读取反应计数：名片页不显示赞数，它的推荐面板展示的是文件夹而不是文章。
+			home, err := shareSvc.GetBlogHome(c.Request.Context(), uid, base, publishedOnly, maxNodes)
+			if err != nil {
+				blogFail(c, appContainer, err.Error())
+				return
+			}
 
-		// Page entry points come from the home assembly itself. They used to be re-fetched from
-		// GetBlogNav because Nav.Pages arrived empty — the cause was GetBlogHome replacing the
-		// whole Nav struct after filling Pages, and that is now fixed at the source.
-		//
-		// 页面入口直接取首页自己的组装结果。它此前要从 GetBlogNav 重新取一次，因为 Nav.Pages
-		// 到手时是空的——原因是 GetBlogHome 在填好 Pages 之后又把整个 Nav 结构体替换掉了，
-		// 现在已在源头修好。
+			// The portrait chain has three levels: the résumé note's own avatar, then the friends
+			// page's site.avatar, then the embedded asset. The middle level is only consulted when the
+			// note declares nothing, so a page with its own portrait never pays for the extra lookup.
+			// The last level lives here rather than in the parser because the parser only knows the
+			// note, while the embedded URL is a router-owned asset.
+			//
+			// 头像链条有三档：简历笔记自己的 avatar → 友链页的 site.avatar → 内嵌图片。
+			// 只有笔记什么都没声明时才查中间一档，因此自带头像的页面不必付这次额外查找的代价。
+			// 最后一档放在这里而不是解析器里，因为解析器只认识笔记，而内嵌 URL 是路由层自己的资源。
+			if home.Profile != nil && home.Profile.Avatar == "" {
+				siteAvatar := ""
+				if site, err := shareSvc.GetBlogSiteInfo(c.Request.Context(), uid); err == nil && site != nil {
+					siteAvatar = site.Avatar
+				}
+				home.Profile.Avatar = blogProfileAvatar(home.Profile.Avatar, siteAvatar)
+			}
 
-		// The card page carries no graph, no particle field and no article list, so the graph SVG,
-		// the particle configuration and the entries JSON are no longer assembled here. What is
-		// left is identity, statistics, heat and the capsule.
-		//
-		// 名片页没有图谱、没有粒子场、没有文章列表，因此图谱 SVG、粒子配置与条目 JSON 都不再在这里组装。
-		// 剩下的是身份、统计、热力图与胶囊。
-		homeURL := strings.TrimRight(base, "/") + "/blog"
-		homeDesc := fmt.Sprintf("%s — 共 %d 篇公开笔记。", siteTitle, len(home.Entries))
-		feedURL := homeURL + "/rss.xml"
+			// Reaction tallies are no longer read here: the card page shows no like count and its
+			// recommendation sheet shows folders, not articles.
+			//
+			// 这里不再读取反应计数：名片页不显示赞数，它的推荐面板展示的是文件夹而不是文章。
 
-		card := blogCardView{
-			blogChrome: blogChrome{
-				Title:       siteTitle,
-				SiteName:    siteTitle,
-				ICP:         icp,
-				MPS:         mps,
-				MPSCode:     mpCode,
-				Indexable:   blogIndexable(cfg.Indexable),
-				Canonical:   homeURL,
-				Description: homeDesc,
-				FeedURL:     feedURL,
-				OGImage:     blogDefaultOGImage(base),
-				JSONLD:      blogHomeJSONLD(siteTitle, homeURL, homeDesc, len(home.Entries)),
-				CSS:         template.CSS(blogCSSServed()),
-				Pages:       home.Nav.Pages,
-				HasShelf:    shelfHasBooks(),
-				Sections:    home.Sections,
-				Nav:         home.Nav.Tree,
-				TintJS:      template.JS(blogTintJS()),
-				WarpJS:      "", // 已改由 head 的 inkjs 注入；字段留下只为不惊动五个 view 结构体。
-				WaveJS:      template.JS(blogWaveJS),
-			},
-			Stats:      home.Stats,
-			Profile:    home.Profile,
-			Pills:      home.Pills,
-			Latest:     blogLatestEntries(home.Entries, 3),
-			Activity:   home.Activity,
-			DockJS:     template.JS(blogDockJS()),
-			AskEnabled: blogAskEnabled(appContainer),
-		}
+			// Page entry points come from the home assembly itself. They used to be re-fetched from
+			// GetBlogNav because Nav.Pages arrived empty — the cause was GetBlogHome replacing the
+			// whole Nav struct after filling Pages, and that is now fixed at the source.
+			//
+			// 页面入口直接取首页自己的组装结果。它此前要从 GetBlogNav 重新取一次，因为 Nav.Pages
+			// 到手时是空的——原因是 GetBlogHome 在填好 Pages 之后又把整个 Nav 结构体替换掉了，
+			// 现在已在源头修好。
 
-		// Render into memory first: a mid-template error would otherwise leave a half-written page
-		// and the error invisible.
-		// 先渲染到内存：模板中途出错会留下半截页面，而且错误看不到。
-		var buf bytes.Buffer
-		if err := blogCardTmpl.Execute(&buf, card); err != nil {
-			blogFail(c, appContainer, err.Error())
-			return
-		}
+			// The card page carries no graph, no particle field and no article list, so the graph SVG,
+			// the particle configuration and the entries JSON are no longer assembled here. What is
+			// left is identity, statistics, heat and the capsule.
+			//
+			// 名片页没有图谱、没有粒子场、没有文章列表，因此图谱 SVG、粒子配置与条目 JSON 都不再在这里组装。
+			// 剩下的是身份、统计、热力图与胶囊。
+			homeURL := strings.TrimRight(base, "/") + "/blog"
+			homeDesc := fmt.Sprintf("%s — 共 %d 篇公开笔记。", siteTitle, len(home.Entries))
+			feedURL := homeURL + "/rss.xml"
 
-		c.Header("Content-Type", "text/html; charset=utf-8")
-		c.Header("Cache-Control", "public, max-age=60, s-maxage=120")
-		c.Status(http.StatusOK)
-		_, _ = c.Writer.Write(buf.Bytes())
+			card := blogCardView{
+				blogChrome: blogChrome{
+					Title:       siteTitle,
+					SiteName:    siteTitle,
+					ICP:         icp,
+					MPS:         mps,
+					MPSCode:     mpCode,
+					Indexable:   blogIndexable(cfg.Indexable),
+					Canonical:   homeURL,
+					Description: homeDesc,
+					FeedURL:     feedURL,
+					OGImage:     blogDefaultOGImage(base),
+					JSONLD:      blogHomeJSONLD(siteTitle, homeURL, homeDesc, len(home.Entries)),
+					CSS:         template.CSS(blogCSSServed()),
+					Pages:       home.Nav.Pages,
+					HasShelf:    shelfHasBooks(),
+					Sections:    home.Sections,
+					Nav:         home.Nav.Tree,
+					TintJS:      template.JS(blogTintJS()),
+					WarpJS:      "", // 已改由 head 的 inkjs 注入；字段留下只为不惊动五个 view 结构体。
+					WaveJS:      template.JS(blogWaveJS),
+				},
+				Stats:      home.Stats,
+				Profile:    home.Profile,
+				Pills:      home.Pills,
+				Latest:     blogLatestEntries(home.Entries, 3),
+				Activity:   home.Activity,
+				DockJS:     template.JS(blogDockJS()),
+				AskEnabled: blogAskEnabled(appContainer),
+			}
+
+			// Render into memory first: a mid-template error would otherwise leave a half-written page
+			// and the error invisible.
+			// 先渲染到内存：模板中途出错会留下半截页面，而且错误看不到。
+			var buf bytes.Buffer
+			if err := blogCardTmpl.Execute(&buf, card); err != nil {
+				blogFail(c, appContainer, err.Error())
+				return
+			}
+
+			c.Header("Content-Type", "text/html; charset=utf-8")
+			c.Header("Cache-Control", "public, max-age=60, s-maxage=120")
+			c.Status(http.StatusOK)
+			_, _ = c.Writer.Write(buf.Bytes())
 		})
 	}
 	blog.GET("/blog", homeHandler)
@@ -549,295 +603,295 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 
 		blogServeCached(c, uid, blogPageCacheKey("post", slug, base, cfg), func() {
 
-		post, err := shareSvc.RenderBlogBySlug(c.Request.Context(), slug)
-		if err != nil {
-			// The service distinguishes "never existed / not a note" (code.ErrorShareNotFound)
-			// from "revoked or expired" (domain.ErrShareCancelled). That distinction is useful in
-			// the server log and must not reach the visitor: telling a stranger whether a note
-			// exists-but-is-unpublished or never existed turns the blog into an enumeration
-			// oracle for the vault's note names.
+			post, err := shareSvc.RenderBlogBySlug(c.Request.Context(), slug)
+			if err != nil {
+				// The service distinguishes "never existed / not a note" (code.ErrorShareNotFound)
+				// from "revoked or expired" (domain.ErrShareCancelled). That distinction is useful in
+				// the server log and must not reach the visitor: telling a stranger whether a note
+				// exists-but-is-unpublished or never existed turns the blog into an enumeration
+				// oracle for the vault's note names.
+				//
+				// 服务端区分「从未存在 / 不是笔记」（code.ErrorShareNotFound）与「已撤销或已过期」
+				// （domain.ErrShareCancelled）。这个区分对服务端日志有用，但绝不能传给访客：
+				// 告诉陌生人某篇笔记是「存在但未公开」还是「从未存在」，
+				// 会把博客变成探测仓库笔记名的枚举器。
+				blogErrorPage(c, appContainer, http.StatusNotFound, "无法访问",
+					"这个链接不可用",
+					"这篇笔记不存在、已被取消分享，或链接已失效。",
+					[]string{"确认地址完整：短链形如 /s/1.12-682acdc4e9，文章页形如 /blog/1.12-682acdc4e9。"},
+				)
+				return
+			}
+
+			// The visit is no longer counted here. It used to be a synchronous file write on the
+			// render path, which made the page uncacheable; the page now reports its own view with a
+			// beacon after it paints (see the article template), and /blog/visit batches the write.
 			//
-			// 服务端区分「从未存在 / 不是笔记」（code.ErrorShareNotFound）与「已撤销或已过期」
-			// （domain.ErrShareCancelled）。这个区分对服务端日志有用，但绝不能传给访客：
-			// 告诉陌生人某篇笔记是「存在但未公开」还是「从未存在」，
-			// 会把博客变成探测仓库笔记名的枚举器。
-			blogErrorPage(c, appContainer, http.StatusNotFound, "无法访问",
-				"这个链接不可用",
-				"这篇笔记不存在、已被取消分享，或链接已失效。",
-				[]string{"确认地址完整：短链形如 /s/1.12-682acdc4e9，文章页形如 /blog/1.12-682acdc4e9。"},
-			)
-			return
-		}
+			// 访问不再在这里计数。它过去是渲染路径上的一次同步文件写入，使页面无法缓存；
+			// 现在由页面在绘制完成后用信标自行上报（见文章模板），由 /blog/visit 批量落盘。
 
-		// The visit is no longer counted here. It used to be a synchronous file write on the
-		// render path, which made the page uncacheable; the page now reports its own view with a
-		// beacon after it paints (see the article template), and /blog/visit batches the write.
-		//
-		// 访问不再在这里计数。它过去是渲染路径上的一次同步文件写入，使页面无法缓存；
-		// 现在由页面在绘制完成后用信标自行上报（见文章模板），由 /blog/visit 批量落盘。
+			// Reactions for the interaction bar. Read once per render: the article view needs this
+			// note's tally, and reading the whole file is the only shape the store offers.
+			//
+			// 互动条所需的反应计数。每次渲染读一次：文章页需要这一篇的计数，
+			// 而整份读取是这个存储唯一提供的形状。
+			reactions := shareSvc.GetBlogReactions()
+			tally := reactions.Notes[slug]
+			if tally == nil {
+				tally = &dto.BlogReactionTallyDTO{}
+			}
 
-		// Reactions for the interaction bar. Read once per render: the article view needs this
-		// note's tally, and reading the whole file is the only shape the store offers.
-		//
-		// 互动条所需的反应计数。每次渲染读一次：文章页需要这一篇的计数，
-		// 而整份读取是这个存储唯一提供的形状。
-		reactions := shareSvc.GetBlogReactions()
-		tally := reactions.Notes[slug]
-		if tally == nil {
-			tally = &dto.BlogReactionTallyDTO{}
-		}
+			// Serialised with encoding/json rather than concatenated in the template, because the
+			// slug is a string that arrived in the URL: a stray quote in one would otherwise break
+			// the script that reads this island.
+			//
+			// 用 encoding/json 序列化，而不是在模板里拼装，因为 slug 是一个从 URL 到达的字符串：
+			// 其中一个游离的引号就会破坏读取这块 JSON 的脚本。
+			reactionCfg, _ := json.Marshal(map[string]any{
+				"slug":         slug,
+				"count":        blogParticleCount(appContainer),
+				"dislikeBurst": blogDislikeBurst(appContainer),
+			})
 
-		// Serialised with encoding/json rather than concatenated in the template, because the
-		// slug is a string that arrived in the URL: a stray quote in one would otherwise break
-		// the script that reads this island.
-		//
-		// 用 encoding/json 序列化，而不是在模板里拼装，因为 slug 是一个从 URL 到达的字符串：
-		// 其中一个游离的引号就会破坏读取这块 JSON 的脚本。
-		reactionCfg, _ := json.Marshal(map[string]any{
-			"slug":         slug,
-			"count":        blogParticleCount(appContainer),
-			"dislikeBurst": blogDislikeBurst(appContainer),
-		})
+			// 站外链接新标签打开；服务端无法提供的本地图片降级为提示；本页目录由标题提取而来。
+			body := sanitizeImages(externalizeLinks(post.HTML))
+			// The outline and the headings come out of one pass, so the anchor a link names and the
+			// anchor a heading carries cannot disagree. See blog_outline.go for what that fixed.
+			//
+			// 大纲与标题由同一遍产出，因此链接所指的锚点与标题所带的锚点不可能不一致。
+			// 这一改动修好了什么，见 blog_outline.go。
+			toc, body := extractTOC(body)
 
-		// 站外链接新标签打开；服务端无法提供的本地图片降级为提示；本页目录由标题提取而来。
-		body := sanitizeImages(externalizeLinks(post.HTML))
-		// The outline and the headings come out of one pass, so the anchor a link names and the
-		// anchor a heading carries cannot disagree. See blog_outline.go for what that fixed.
-		//
-		// 大纲与标题由同一遍产出，因此链接所指的锚点与标题所带的锚点不可能不一致。
-		// 这一改动修好了什么，见 blog_outline.go。
-		toc, body := extractTOC(body)
+			// The article view reuses the same navigation tree as the home page, but asks for the
+			// tree only. It used to call GetBlogHome(…, publishedOnly=false, maxNodes=0) and read
+			// Nav.Tree out of the result, which meant every article view re-ran the whole home
+			// assembly — two N+1 passes, the force-directed layout, the heat map and the tag cloud —
+			// and minted anonymous nodes for unpublished notes on a page that renders no graph.
+			//
+			// 文章页复用与首页相同的导航树，但只索取这棵树。此前它调用
+			// GetBlogHome(…, publishedOnly=false, maxNodes=0) 再从结果里读出 Nav.Tree，
+			// 于是每次打开文章都会重跑整套首页组装——两轮 N+1、力导向布局、热力图与标签云——
+			// 并且在一个不渲染图谱的页面上为未发布笔记铸造匿名节点。
+			nav := []dto.BlogNavNode{}
+			pages := []dto.BlogNavPageDTO{}
+			if navDTO, err := shareSvc.GetBlogNav(c.Request.Context(), uid); err == nil && navDTO != nil {
+				nav = navDTO.Tree
+				pages = navDTO.Pages
+				// Flag the current page on the node itself. Recursive {{template}} calls reset $ to
+				// the node being rendered, so the template cannot reach a root-level ActiveSlug —
+				// carrying the flag in the data keeps the template trivial.
+				// 在节点自身标记当前页。递归 {{template}} 调用会把 $ 重置为当前渲染的节点，
+				// 模板无法再访问根级的 ActiveSlug；把标记放进数据里可以让模板保持极简。
+				markActiveNav(nav, slug)
+			}
 
-		// The article view reuses the same navigation tree as the home page, but asks for the
-		// tree only. It used to call GetBlogHome(…, publishedOnly=false, maxNodes=0) and read
-		// Nav.Tree out of the result, which meant every article view re-ran the whole home
-		// assembly — two N+1 passes, the force-directed layout, the heat map and the tag cloud —
-		// and minted anonymous nodes for unpublished notes on a page that renders no graph.
-		//
-		// 文章页复用与首页相同的导航树，但只索取这棵树。此前它调用
-		// GetBlogHome(…, publishedOnly=false, maxNodes=0) 再从结果里读出 Nav.Tree，
-		// 于是每次打开文章都会重跑整套首页组装——两轮 N+1、力导向布局、热力图与标签云——
-		// 并且在一个不渲染图谱的页面上为未发布笔记铸造匿名节点。
-		nav := []dto.BlogNavNode{}
-		pages := []dto.BlogNavPageDTO{}
-		if navDTO, err := shareSvc.GetBlogNav(c.Request.Context(), uid); err == nil && navDTO != nil {
-			nav = navDTO.Tree
-			pages = navDTO.Pages
-			// Flag the current page on the node itself. Recursive {{template}} calls reset $ to
-			// the node being rendered, so the template cannot reach a root-level ActiveSlug —
-			// carrying the flag in the data keeps the template trivial.
-			// 在节点自身标记当前页。递归 {{template}} 调用会把 $ 重置为当前渲染的节点，
-			// 模板无法再访问根级的 ActiveSlug；把标记放进数据里可以让模板保持极简。
-			markActiveNav(nav, slug)
-		}
+			// Previous / next in the sidebar's own order. GetBlogNav has just been called for the tree,
+			// so the data is already in hand; this only flattens it and looks at the neighbours.
+			// 侧栏顺序里的上一篇 / 下一篇。目录树刚由 GetBlogNav 取到，数据已在手上，
+			// 这里只把它摊平并取邻居。
+			prevPost, nextPost := blogNavSiblings(nav, slug)
 
-		// Previous / next in the sidebar's own order. GetBlogNav has just been called for the tree,
-		// so the data is already in hand; this only flattens it and looks at the neighbours.
-		// 侧栏顺序里的上一篇 / 下一篇。目录树刚由 GetBlogNav 取到，数据已在手上，
-		// 这里只把它摊平并取邻居。
-		prevPost, nextPost := blogNavSiblings(nav, slug)
+			// The meta line under the title: published, and — when the text really changed on another
+			// day — modified.
+			//
+			// Two sources, and each says exactly one thing:
+			//   post.CreatedAt  the share record's date, which is what "published" has always meant here;
+			//   post.ChangedAt  Note.ContentChangedAt, advanced only on a content-hash change, and empty
+			//                   when it falls on the same day as CreatedAt.
+			//
+			// 标题下的那一行：发布于，以及正文确实在另一天变过时的「修改于」。
+			//
+			// 两个来源各说一件事：
+			//   post.CreatedAt  分享记录的日期，也是这里「发布于」一贯的含义；
+			//   post.ChangedAt  Note.ContentChangedAt，只在内容哈希变化时推进，与发布日期同一天时为空。
+			//
+			// The vault path used to be the third item. It moved out: a raw filesystem path in the meta
+			// line told the reader a fact about the disk and gave them nothing to click, while the same
+			// information as a breadcrumb is both readable and navigable. See blogPostView.Breadcrumbs.
+			//
+			// 仓库路径原本是第三项。它被移出去了：meta 行里的一段原始文件路径告诉读者一个磁盘事实，
+			// 却没给任何可点的东西；同样的信息做成面包屑之后既可读也可导航。见 blogPostView.Breadcrumbs。
+			meta := []string{}
+			if post.CreatedAt != "" {
+				meta = append(meta, "发布于 "+post.CreatedAt)
+			}
+			if post.ChangedAt != "" {
+				meta = append(meta, "修改于 "+post.ChangedAt)
+			}
 
-		// The meta line under the title: published, and — when the text really changed on another
-		// day — modified.
-		//
-		// Two sources, and each says exactly one thing:
-		//   post.CreatedAt  the share record's date, which is what "published" has always meant here;
-		//   post.ChangedAt  Note.ContentChangedAt, advanced only on a content-hash change, and empty
-		//                   when it falls on the same day as CreatedAt.
-		//
-		// 标题下的那一行：发布于，以及正文确实在另一天变过时的「修改于」。
-		//
-		// 两个来源各说一件事：
-		//   post.CreatedAt  分享记录的日期，也是这里「发布于」一贯的含义；
-		//   post.ChangedAt  Note.ContentChangedAt，只在内容哈希变化时推进，与发布日期同一天时为空。
-		//
-		// The vault path used to be the third item. It moved out: a raw filesystem path in the meta
-		// line told the reader a fact about the disk and gave them nothing to click, while the same
-		// information as a breadcrumb is both readable and navigable. See blogPostView.Breadcrumbs.
-		//
-		// 仓库路径原本是第三项。它被移出去了：meta 行里的一段原始文件路径告诉读者一个磁盘事实，
-		// 却没给任何可点的东西；同样的信息做成面包屑之后既可读也可导航。见 blogPostView.Breadcrumbs。
-		meta := []string{}
-		if post.CreatedAt != "" {
-			meta = append(meta, "发布于 "+post.CreatedAt)
-		}
-		if post.ChangedAt != "" {
-			meta = append(meta, "修改于 "+post.ChangedAt)
-		}
+			// Breadcrumbs from the note's folder. The last crumb is the article itself, appended here
+			// with no URL: the template renders a crumb without a URL as plain text, so the reader is
+			// never offered a link to the page they are already on.
+			//
+			// A note at the vault root has no folder, so the trail would be the title alone — which the
+			// <h1> already says one line below. It gets no trail at all rather than a duplicate.
+			//
+			// 目录生成的面包屑。最后一级是本文本身，在这里追加且不带 URL：模板把没有 URL 的一级渲染成纯文本，
+			// 读者因此永远不会看到一个「通往脚下这一页」的链接。
+			//
+			// 位于仓库根目录的笔记没有目录，面包屑就只剩标题——而标题就在下面一行的 <h1> 里。
+			// 它干脆不渲染面包屑，而不是重复一遍。
+			crumbs := service.BuildBlogBreadcrumbs(blogFolderOf(post.Path))
+			if len(crumbs) > 0 && post.Title != "" {
+				crumbs = append(crumbs, service.BlogBreadcrumb{Name: post.Title})
+			}
 
-		// Breadcrumbs from the note's folder. The last crumb is the article itself, appended here
-		// with no URL: the template renders a crumb without a URL as plain text, so the reader is
-		// never offered a link to the page they are already on.
-		//
-		// A note at the vault root has no folder, so the trail would be the title alone — which the
-		// <h1> already says one line below. It gets no trail at all rather than a duplicate.
-		//
-		// 目录生成的面包屑。最后一级是本文本身，在这里追加且不带 URL：模板把没有 URL 的一级渲染成纯文本，
-		// 读者因此永远不会看到一个「通往脚下这一页」的链接。
-		//
-		// 位于仓库根目录的笔记没有目录，面包屑就只剩标题——而标题就在下面一行的 <h1> 里。
-		// 它干脆不渲染面包屑，而不是重复一遍。
-		crumbs := service.BuildBlogBreadcrumbs(blogFolderOf(post.Path))
-		if len(crumbs) > 0 && post.Title != "" {
-			crumbs = append(crumbs, service.BlogBreadcrumb{Name: post.Title})
-		}
-
-		// Same in-memory rendering as the home page, so a template error surfaces instead of
-		// producing a silently truncated article.
-		// 与首页相同的内存渲染：模板出错会显式暴露，而不是产出一篇被静默截断的文章。
-		// Local graph. Gated by the same switch as the home graph, and it never fails the page:
-		// if the sub-graph cannot be built, the card is simply omitted.
-		//
-		// 局部图。与首页图谱受同一开关控制；它绝不会让页面失败：
-		// 若子图无法构建，则直接省略该卡片。
-		var localSVG template.HTML
-		var localNote string
-		// One data island per depth, so the slider swaps between them without a request.
-		//
-		// The alternative was an endpoint the client calls on every slider move. Three islands
-		// cost about 10 KB of markup on an article that already renders at ~120 KB, and they buy
-		// three things a round-trip cannot: the interaction is instant, it works with the page
-		// cached, and depth 2 and 3 are already present when the reader first drags the control.
-		//
-		// 每个深度一份数据岛，使滑块在它们之间切换而无需请求。
-		//
-		// 另一种做法是让客户端在每次拖动滑块时请求一个端点。三份数据岛在一篇本就约 120 KB 的
-		// 文章上多出约 10 KB 标记，却换来往返做不到的三件事：交互是即时的、页面被缓存时依然可用、
-		// 并且读者第一次拖动滑块时深度 2 与 3 的数据已经就位。
-		localGraphData := map[int]template.JS{}
-		localDepth := blogLocalGraphDepth(cfg)
-		showLocal := cfg.ShowGraph
-		// One index load for the whole article page. The three graph depths and the hover-card
-		// previews used to load the published-note index four times; the bundle loads it once
-		// and derives all four results from it.
-		//
-		// 整个文章页只加载一次索引。三个图深度与悬停卡片预览过去会加载四次已发布笔记索引；
-		// 这个 bundle 只加载一次，并从它派生出全部四个结果。
-		depths := []int{}
-		if showLocal {
-			depths = []int{blogLocalDepthMin, 2, blogLocalDepthMax}
-		}
-		previewSlugs := blogLinkSlugs(body)
-		var graphBundle *service.BlogArticleGraphBundle
-		if len(depths) > 0 || len(previewSlugs) > 0 {
-			graphBundle, _ = service.LoadBlogArticleGraphs(shareSvc, c.Request.Context(), uid, slug, depths, cfg.MaxGraphNodes, previewSlugs)
-		}
-		if graphBundle != nil && showLocal {
-			for _, d := range depths {
-				graph := graphBundle.Graphs[d]
-				if graph == nil || len(graph.Nodes) <= 1 {
-					// A graph of one node is the article itself — nothing to show.
-					// 只有一个节点的图就是文章本身——没有可展示的内容。
-					if d == localDepth {
-						showLocal = false
+			// Same in-memory rendering as the home page, so a template error surfaces instead of
+			// producing a silently truncated article.
+			// 与首页相同的内存渲染：模板出错会显式暴露，而不是产出一篇被静默截断的文章。
+			// Local graph. Gated by the same switch as the home graph, and it never fails the page:
+			// if the sub-graph cannot be built, the card is simply omitted.
+			//
+			// 局部图。与首页图谱受同一开关控制；它绝不会让页面失败：
+			// 若子图无法构建，则直接省略该卡片。
+			var localSVG template.HTML
+			var localNote string
+			// One data island per depth, so the slider swaps between them without a request.
+			//
+			// The alternative was an endpoint the client calls on every slider move. Three islands
+			// cost about 10 KB of markup on an article that already renders at ~120 KB, and they buy
+			// three things a round-trip cannot: the interaction is instant, it works with the page
+			// cached, and depth 2 and 3 are already present when the reader first drags the control.
+			//
+			// 每个深度一份数据岛，使滑块在它们之间切换而无需请求。
+			//
+			// 另一种做法是让客户端在每次拖动滑块时请求一个端点。三份数据岛在一篇本就约 120 KB 的
+			// 文章上多出约 10 KB 标记，却换来往返做不到的三件事：交互是即时的、页面被缓存时依然可用、
+			// 并且读者第一次拖动滑块时深度 2 与 3 的数据已经就位。
+			localGraphData := map[int]template.JS{}
+			localDepth := blogLocalGraphDepth(cfg)
+			showLocal := cfg.ShowGraph
+			// One index load for the whole article page. The three graph depths and the hover-card
+			// previews used to load the published-note index four times; the bundle loads it once
+			// and derives all four results from it.
+			//
+			// 整个文章页只加载一次索引。三个图深度与悬停卡片预览过去会加载四次已发布笔记索引；
+			// 这个 bundle 只加载一次，并从它派生出全部四个结果。
+			depths := []int{}
+			if showLocal {
+				depths = []int{blogLocalDepthMin, 2, blogLocalDepthMax}
+			}
+			previewSlugs := blogLinkSlugs(body)
+			var graphBundle *service.BlogArticleGraphBundle
+			if len(depths) > 0 || len(previewSlugs) > 0 {
+				graphBundle, _ = service.LoadBlogArticleGraphs(shareSvc, c.Request.Context(), uid, slug, depths, cfg.MaxGraphNodes, previewSlugs)
+			}
+			if graphBundle != nil && showLocal {
+				for _, d := range depths {
+					graph := graphBundle.Graphs[d]
+					if graph == nil || len(graph.Nodes) <= 1 {
+						// A graph of one node is the article itself — nothing to show.
+						// 只有一个节点的图就是文章本身——没有可展示的内容。
+						if d == localDepth {
+							showLocal = false
+						}
+						continue
 					}
-					continue
+					// The static SVG and the interactive canvas are two renderings of one value, so
+					// they can never disagree about the graph.
+					// 静态 SVG 与交互画布是同一个值的两种渲染，因此它们永远不会对这张图给出不同说法。
+					if d == localDepth {
+						localSVG, localNote = renderGraphSVG(graph)
+					}
+					localGraphData[d] = graphDataJSON(graph)
 				}
-				// The static SVG and the interactive canvas are two renderings of one value, so
-				// they can never disagree about the graph.
-				// 静态 SVG 与交互画布是同一个值的两种渲染，因此它们永远不会对这张图给出不同说法。
-				if d == localDepth {
-					localSVG, localNote = renderGraphSVG(graph)
+				if len(localGraphData) == 0 {
+					showLocal = false
 				}
-				localGraphData[d] = graphDataJSON(graph)
 			}
-			if len(localGraphData) == 0 {
-				showLocal = false
+			previewJSON := template.JS("")
+			if graphBundle != nil {
+				previewJSON = linkPreviewJSONFrom(graphBundle.Previews)
 			}
-		}
-		previewJSON := template.JS("")
-		if graphBundle != nil {
-			previewJSON = linkPreviewJSONFrom(graphBundle.Previews)
-		}
 
-		postURL := strings.TrimRight(base, "/") + "/blog/" + slug
-		// The article description falls back to the title when the note has no summary text,
-		// so the meta tag is never an empty string (some crawlers treat that as a missing tag).
-		// 文章摘要为空时回退为标题，使 meta 标签永远不是空串
-		// （部分爬虫会把空串当作标签缺失处理）。
-		postDesc := post.Title
-		if s := blogPlainTextFromHTML(body); s != "" {
-			postDesc = s
-		}
+			postURL := strings.TrimRight(base, "/") + "/blog/" + slug
+			// The article description falls back to the title when the note has no summary text,
+			// so the meta tag is never an empty string (some crawlers treat that as a missing tag).
+			// 文章摘要为空时回退为标题，使 meta 标签永远不是空串
+			// （部分爬虫会把空串当作标签缺失处理）。
+			postDesc := post.Title
+			if s := blogPlainTextFromHTML(body); s != "" {
+				postDesc = s
+			}
 
-		// The share card portrait follows the site identity: site.avatar declared on the friends
-		// page wins over the embedded asset, so the image the owner edits in Obsidian is the one a
-		// shared article previews. A missing friends page or an invalid avatar falls through to the
-		// embedded portrait inside blogShareData.
-		//
-		// 分享卡头像跟随站点身份：友链页声明的 site.avatar 优先于内嵌图，站主在 Obsidian 里改的
-		// 那张就是文章被分享时预览到的那张。友链页缺失或头像非法时，回退发生在 blogShareData 内部。
-		siteAvatar := ""
-		if site, serr := shareSvc.GetBlogSiteInfo(c.Request.Context(), uid); serr == nil && site != nil {
-			siteAvatar = site.Avatar
-		}
+			// The share card portrait follows the site identity: site.avatar declared on the friends
+			// page wins over the embedded asset, so the image the owner edits in Obsidian is the one a
+			// shared article previews. A missing friends page or an invalid avatar falls through to the
+			// embedded portrait inside blogShareData.
+			//
+			// 分享卡头像跟随站点身份：友链页声明的 site.avatar 优先于内嵌图，站主在 Obsidian 里改的
+			// 那张就是文章被分享时预览到的那张。友链页缺失或头像非法时，回退发生在 blogShareData 内部。
+			siteAvatar := ""
+			if site, serr := shareSvc.GetBlogSiteInfo(c.Request.Context(), uid); serr == nil && site != nil {
+				siteAvatar = site.Avatar
+			}
 
-		// Every article gets the entry; if no audio exists yet, the player asks for one on the
-		// first click and the server generates it then.
-		//
-		// 每篇文章都有入口；还没有音频时，播放器在首次点击后请求服务端生成。
-		audioView := blogAudioViewForArticle(appContainer, slug)
-		postCSS := blogCSSServed() + blogAudioCSS
+			// Every article gets the entry; if no audio exists yet, the player asks for one on the
+			// first click and the server generates it then.
+			//
+			// 每篇文章都有入口；还没有音频时，播放器在首次点击后请求服务端生成。
+			audioView := blogAudioViewForArticle(appContainer, slug)
+			postCSS := blogCSSServed() + blogAudioCSS
 
-		var pbuf bytes.Buffer
-		if perr := blogPostTmpl.Execute(&pbuf, blogPostView{
-			Title:       post.Title + " · " + siteTitle,
-			SiteName:    siteTitle,
-			ICP:         icp,
-			MPS:         mps,
-			MPSCode:     mpCode,
-			Indexable:   blogIndexable(cfg.Indexable),
-			Canonical:   postURL,
-			Description: postDesc,
-			FeedURL:     strings.TrimRight(base, "/") + "/blog/rss.xml",
-			JSONLD:      blogPostJSONLD(siteTitle, post.Title, postURL, postDesc, post.CreatedAt),
-			OGImage:     blogOGImageOr(base, post.Cover),
-			CSS:         template.CSS(postCSS),
-			Nav:         nav,
-			Pages:       pages,
-			HasShelf:    shelfHasBooks(),
-			Like:        tally.Like,
-			Dislike:     tally.Dislike,
-			Visits:      reactions.Visits,
-			ReactionJS:  template.JS(blogReactionJS()),
-			ReactionCfg: template.JS(reactionCfg),
-			WarpJS:      "", // 已改由 head 的 inkjs 注入；字段留下只为不惊动五个 view 结构体。
-			ActiveSlug:  slug,
-			PostTitle:   post.Title,
-			PostPath:    post.Path,
-			Audio:       audioView,
-			PostCover:   post.Cover,
-			PostMeta:    meta,
-			Body:        template.HTML(body), //nolint:gosec // rendered by goldmark from the user's own notes
-			TOC:         toc,
-			TOCGroups:   blogTOCGroups(toc),
-			TOCFold:     blogTOCShouldFold(toc),
-			Breadcrumbs: crumbs,
-			AskEnabled:  blogAskEnabled(appContainer),
-			Prev:        prevPost,
-			Next:        nextPost,
-			ShareData:   template.JS(blogShareData(post, postDesc, siteTitle, siteAvatar)),
-			ShareJS:     template.JS(blogShareJS()),
+			var pbuf bytes.Buffer
+			if perr := blogPostTmpl.Execute(&pbuf, blogPostView{
+				Title:       post.Title + " · " + siteTitle,
+				SiteName:    siteTitle,
+				ICP:         icp,
+				MPS:         mps,
+				MPSCode:     mpCode,
+				Indexable:   blogIndexable(cfg.Indexable),
+				Canonical:   postURL,
+				Description: postDesc,
+				FeedURL:     strings.TrimRight(base, "/") + "/blog/rss.xml",
+				JSONLD:      blogPostJSONLD(siteTitle, post.Title, postURL, postDesc, post.CreatedAt),
+				OGImage:     blogOGImageOr(base, post.Cover),
+				CSS:         template.CSS(postCSS),
+				Nav:         nav,
+				Pages:       pages,
+				HasShelf:    shelfHasBooks(),
+				Like:        tally.Like,
+				Dislike:     tally.Dislike,
+				Visits:      reactions.Visits,
+				ReactionJS:  template.JS(blogReactionJS()),
+				ReactionCfg: template.JS(reactionCfg),
+				WarpJS:      "", // 已改由 head 的 inkjs 注入；字段留下只为不惊动五个 view 结构体。
+				ActiveSlug:  slug,
+				PostTitle:   post.Title,
+				PostPath:    post.Path,
+				Audio:       audioView,
+				PostCover:   post.Cover,
+				PostMeta:    meta,
+				Body:        template.HTML(body), //nolint:gosec // rendered by goldmark from the user's own notes
+				TOC:         toc,
+				TOCGroups:   blogTOCGroups(toc),
+				TOCFold:     blogTOCShouldFold(toc),
+				Breadcrumbs: crumbs,
+				AskEnabled:  blogAskEnabled(appContainer),
+				Prev:        prevPost,
+				Next:        nextPost,
+				ShareData:   template.JS(blogShareData(post, postDesc, siteTitle, siteAvatar)),
+				ShareJS:     template.JS(blogShareJS()),
 
-			HasMath:          service.HasMathMarkup(body),
-			ShowLocalGraph:   showLocal,
-			LocalGraphSVG:    localSVG,
-			LocalGraphNote:   localNote,
-			LocalGraphDepth:  localDepth,
-			GraphEngineJS:    graphEngineJS(), //nolint:gosec // static constant with an asset fingerprint
-			GraphDataByDepth: localGraphData,
-			GraphDepths:      sortedDepths(localGraphData),
-			PreviewJSON:      previewJSON,
-			PreviewJS:        template.JS(blogLinkPreviewJS),
-		}); perr != nil {
-			blogFail(c, appContainer, perr.Error())
-			return
-		}
+				HasMath:          service.HasMathMarkup(body),
+				ShowLocalGraph:   showLocal,
+				LocalGraphSVG:    localSVG,
+				LocalGraphNote:   localNote,
+				LocalGraphDepth:  localDepth,
+				GraphEngineJS:    graphEngineJS(), //nolint:gosec // static constant with an asset fingerprint
+				GraphDataByDepth: localGraphData,
+				GraphDepths:      sortedDepths(localGraphData),
+				PreviewJSON:      previewJSON,
+				PreviewJS:        template.JS(blogLinkPreviewJS),
+			}); perr != nil {
+				blogFail(c, appContainer, perr.Error())
+				return
+			}
 
-		c.Header("Content-Type", "text/html; charset=utf-8")
-		c.Header("Cache-Control", "public, max-age=60, s-maxage=120")
-		c.Status(http.StatusOK)
-		_, _ = c.Writer.Write(pbuf.Bytes())
+			c.Header("Content-Type", "text/html; charset=utf-8")
+			c.Header("Cache-Control", "public, max-age=60, s-maxage=120")
+			c.Status(http.StatusOK)
+			_, _ = c.Writer.Write(pbuf.Bytes())
 		})
 	}
 	blog.GET("/blog/:slug", postHandler)

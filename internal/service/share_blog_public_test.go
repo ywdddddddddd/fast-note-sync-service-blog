@@ -412,3 +412,21 @@ func TestRewriteWikiAttachmentEmbedsLeavesUnknownFiles(t *testing.T) {
 func parseStableTokenForTest(token, secret string) (sid, uid, fileID int64, ok bool) {
 	return pkgapp.ParseStableBlogFileToken(token, secret)
 }
+
+// TestBlogCoverThumbUsesStableToken pins that list/archive covers built from blogBodyImages.originURL
+// rewrite cleanly to /blog/thumb with an intact bf1. stable file token and cache-busting revision.
+func TestBlogCoverThumbUsesStableToken(t *testing.T) {
+	b := &blogBodyImages{sid: 42, uid: 7, secret: "test-secret"}
+	file := &domain.File{ID: 3388, Path: "assets/cover.png", Mtime: 1700000000000}
+	dtoCov := blogCoverDTO(&blogCover{URL: b.originURL(file), Kind: "image"})
+	if dtoCov == nil {
+		t.Fatal("expected non-nil cover DTO")
+	}
+	assert.True(t, strings.HasPrefix(dtoCov.URL, "/blog/thumb?id=3388&share_token=bf1."), dtoCov.URL)
+	assert.Contains(t, dtoCov.URL, "&v=1700000000000")
+	tok := b.token(file)
+	assert.Contains(t, dtoCov.URL, tok)
+	_, _, fid, ok := parseStableTokenForTest(tok, b.secret)
+	assert.True(t, ok)
+	assert.Equal(t, int64(3388), fid)
+}

@@ -33,9 +33,12 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/pkg/timex"
 	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/renderer/html"
+	"github.com/yuin/goldmark/text"
+	mdutil "github.com/yuin/goldmark/util"
 	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/yaml.v3"
@@ -323,6 +326,43 @@ func triggerBlogCacheInvalidate(uid int64) {
 	}
 }
 
+// blogArticleChangeNotifier is the reading-audio hook: "the text of a note changed" or "the set
+// of published notes changed".
+//
+// It is separate from the cache hook because the two have different costs and different
+// durabilities. Flushing a cache is instant and loses nothing if skipped; regenerating a
+// twenty-minute MP3 is minutes of a local synthesizer, must be debounced, and must survive a
+// restart — so the blog owns the debounce, the queue and the persisted Stale flag, and this layer
+// only reports what changed.
+//
+// notePath is the source note whose text changed, or "" when only the publication state moved
+// (revoked, locked, deleted), in which case the blog re-scans its published set.
+//
+// blogArticleChangeNotifier 是听全文钩子：「某篇笔记的正文变了」或「已发布集合变了」。
+//
+// 它与缓存钩子分开，因为两者代价不同、持久性要求也不同。刷缓存是瞬时的，跳过什么也不会丢；
+// 重新生成二十分钟的 MP3 是本地合成器几分钟的工作，必须防抖，且必须跨重启——因此防抖、队列与
+// 持久化的 Stale 标记都归博客层所有，这一层只报告什么变了。
+//
+// notePath 是正文变化的那篇笔记；只有发布状态变动（撤销、上锁、删除）时为空，此时博客会重新扫描
+// 自己的已发布集合。
+var blogArticleChangeNotifier func(uid int64, notePath string)
+
+// RegisterBlogArticleChangeNotifier installs the audio refresh hook. Passing nil removes it.
+// RegisterBlogArticleChangeNotifier 装听全文刷新钩子；传 nil 即卸载。
+func RegisterBlogArticleChangeNotifier(fn func(uid int64, notePath string)) {
+	blogArticleChangeNotifier = fn
+}
+
+// triggerBlogArticleChange reports a change that may have made an article's audio stale.
+//
+// triggerBlogArticleChange 报告一次可能使文章音频过期的变化。
+func triggerBlogArticleChange(uid int64, notePath string) {
+	if blogArticleChangeNotifier != nil {
+		blogArticleChangeNotifier(uid, notePath)
+	}
+}
+
 // isShareUsable reports whether a share record is currently readable: active and not expired.
 //
 // It is a package-level function, not only a method, because the blog's publication rule is
@@ -428,9 +468,9 @@ type shareService struct {
 	// storage directory is configured; every method tolerates that.
 	//
 	// blogReactions 保存赞/踩计数与累计访问计数。未配置存储目录时为 nil；每个方法都能容忍它。
-	blogReactions *blogReactionLog // Blog reactions and visit total // 博客反应与访问总数
-	config   *ServiceConfig    // Service configuration // 服务配置
-	markdown goldmark.Markdown // Markdown renderer for the built-in blog // 内置博客的 Markdown 渲染器
+	blogReactions *blogReactionLog  // Blog reactions and visit total // 博客反应与访问总数
+	config        *ServiceConfig    // Service configuration // 服务配置
+	markdown      goldmark.Markdown // Markdown renderer for the built-in blog // 内置博客的 Markdown 渲染器
 
 	// Blog Q&A: cached published-note corpus and per-route pacing state.
 	// 博客问答：已发布笔记语料缓存，以及各线路的节流状态。
@@ -491,6 +531,335 @@ func blogDataDir(config *ServiceConfig) string {
 	return config.BlogAccessLogDir
 }
 
+// newBlogMarkdown builds the goldmark instance every blog page renders through.
+//
+// It is a constructor rather than an expression inline in NewShareService so the syntax tests can
+// render with the production configuration instead of a copy of it: a test that renders with its
+// own goldmark proves nothing about the page the reader actually gets.
+//
+// newBlogMarkdown 构造每个博客页面渲染所用的 goldmark 实例。
+//
+// 它是构造函数而不是 NewShareService 里的内联表达式，这样语法测试就能用生产配置渲染，而不是用
+// 它的一份副本：用自己搭的 goldmark 渲染的测试，证明不了读者真正拿到的页面是什么样。
+func newBlogMarkdown() goldmark.Markdown {
+	return goldmark.New(
+		// The parser is built explicitly, and before any parser option is applied, because the
+		// block parser list is the one thing this configuration changes: see
+		// newBlogMarkdownParser. Options are applied in the order they are given, so this must
+		// stay ahead of WithParserOptions.
+		//
+		// 解析器显式构造，且在任何解析器选项之前，因为块级解析器清单正是这套配置唯一改动的东西：
+		// 见 newBlogMarkdownParser。选项按给出的顺序生效，因此它必须排在 WithParserOptions 之前。
+		goldmark.WithParser(newBlogMarkdownParser()),
+		// Extension set. GFM brings Table / Strikethrough / Linkify / TaskList; the rest
+		// are the Obsidian-facing additions:
+		//
+		//   CJK          soft line breaks between CJK characters do not become a space.
+		//                Without it, a paragraph written one sentence per line renders with
+		//                a stray space at every line end — the single most visible defect on
+		//                a Chinese-language note.
+		//   Footnote     [^1] references and their definitions.
+		//   Typographer  curly quotes, em-dashes, ellipses.
+		//   Mark         ==highlight== (the node renderer lives in mark_extension.go,
+		//                because goldmark v1.8.6 has no highlight extension).
+		//
+		// 扩展集合。GFM 带来 Table / Strikethrough / Linkify / TaskList；其余是面向
+		// Obsidian 的补充：
+		//
+		//   CJK          中日韩字符之间的软换行不会变成空格。缺了它，逐句换行书写的段落
+		//                会在每一行末尾多出一个空格 —— 这是中文笔记上最显眼的排版缺陷。
+		//   Footnote     [^1] 脚注引用与定义。
+		//   Typographer  弯引号、破折号、省略号。
+		//   Mark         ==高亮==（节点渲染器在 mark_extension.go，
+		//                因为 goldmark v1.8.6 没有高亮扩展）。
+		goldmark.WithExtensions(
+			extension.GFM,
+			extension.CJK,
+			extension.Footnote,
+			extension.Typographer,
+			Mark,
+		),
+		// AutoHeadingID gives every heading a slug, which is what makes the in-page
+		// outline anchors work. goldmark does not emit heading ids by default.
+		//
+		// It is only a fallback here: the id generator is replaced per conversion through
+		// blogHeadingIDOptions(), because goldmark's built-in one drops every multi-byte
+		// character (on a Chinese vault each heading collapsed to "heading", "heading-1"…,
+		// so inserting a heading renumbered all the ones after it). See blog_heading_ids.go.
+		//
+		// AutoHeadingID 为每个标题生成锚点 id，博客页的本页目录跳转依赖它；
+		// goldmark 默认不会输出标题 id。
+		//
+		// 这里它只是兜底：id 生成器由 blogHeadingIDOptions() 在每次转换时替换，
+		// 因为 goldmark 内置的那个会丢弃所有多字节字符（在中文仓库里每个标题都塌成
+		// "heading"、"heading-1"……，插入一个标题就会让其后的所有标题重新编号）。
+		// 详见 blog_heading_ids.go。
+		goldmark.WithParserOptions(parser.WithAutoHeadingID(), blogBlockIDOptions()),
+		// Required: the share pipeline rewrites attachment references into inline
+		// <img src="/api/share/file?id=..."> tags. Without WithUnsafe the renderer drops
+		// raw HTML, so every image in the note would silently disappear.
+		// 必须开启：分享管线会把附件引用改写为内联 <img src="/api/share/file?id=..."> 标签，
+		// 若不开启 WithUnsafe，渲染器会丢弃原始 HTML，笔记里的图片将全部消失。
+		//
+		// WithHardWraps makes a single newline render as <br>.
+		//
+		// This is what Obsidian does by default, and a note written there is written against
+		// that expectation: one sentence per line, no blank lines. CommonMark instead folds a
+		// single newline into a space, so every such note arrived as one solid block of text.
+		// Measured on this vault: 69 of 114 published notes contain runs of soft-wrapped
+		// lines, the worst with 192 of them — so this was not an edge case, it was the
+		// majority of the blog rendering wrong.
+		//
+		// extension.CJK (above) only removes the stray space a soft break would insert
+		// between two CJK characters. It does not turn the break into a line break, which is
+		// why the two together were still one paragraph.
+		//
+		// Block constructs are unaffected: a newline between two list items, two table rows
+		// or two paragraphs is block syntax, not a soft break. Only a wrap *inside* a
+		// paragraph becomes a <br> — which is exactly the intent.
+		//
+		// 开启后单个换行会渲染为 <br>。
+		//
+		// 这正是 Obsidian 的默认行为，而在那里写的笔记就是照着这个预期写的：
+		// 一句一行、不空行。CommonMark 则把单个换行折成一个空格，
+		// 于是每一篇这样的笔记到来时都是一整块连在一起的文字。
+		// 在这个仓库上实测：114 篇已发布笔记中有 69 篇含有软换行连续行，
+		// 最严重的一篇有 192 处 —— 所以这不是边角情况，而是博客的大多数在渲染错误。
+		//
+		// 上面的 extension.CJK 只消除软换行在两个 CJK 字符之间插入的多余空格，
+		// 并不会把换行变成换行 —— 这就是两者同时存在时仍是一段的原因。
+		//
+		// 块级结构不受影响：两个列表项、两行表格、两个段落之间的换行是块级语法而不是软换行。
+		// 只有段落内部的折行会变成 <br>，而这正是本意。
+		goldmark.WithRendererOptions(html.WithUnsafe(), html.WithHardWraps()),
+	)
+}
+
+// newBlogMarkdownParser is the parser the blog renders with: goldmark's defaults, minus the
+// indented code block parser.
+//
+// These notes are written in Obsidian, where a code block is a fenced block — ``` or ~~~ — and
+// nothing else. CommonMark's second rule, "four leading spaces start a code block", is not
+// something they are written against: it turned an indented list item inside a quote into a black
+// scrolling CODE box, which is the defect this parser removes.
+//
+// Removing the parser alone would silently delete text, because a line indented by four columns is
+// then claimed by no parser at all — every other default block parser refuses an indented line.
+// So the slot it occupied is filled by blogIndentedLineParser, which renders such a line the way
+// Obsidian does: a list item when it starts with a list marker, a paragraph otherwise.
+//
+// The inline parsers and paragraph transformers are goldmark's defaults, unchanged: this
+// configuration is about one block parser, not about the inline syntax.
+//
+// newBlogMarkdownParser 是博客渲染所用的解析器：goldmark 的默认值，减去缩进代码块解析器。
+//
+// 这些笔记写在 Obsidian 里，那里的代码块只有围栏块——``` 或 ~~~——没有别的形式。CommonMark 的
+// 第二条规则「行首四个空格开始一个代码块」并不是它们书写时依据的规则：它把引用框里一个缩进的
+// 列表项变成了黑底横向滚动的 CODE 框，而本解析器要移除的正是这个缺陷。
+//
+// 只移除解析器会静默吞掉文字，因为缩进四列的行此后不被任何解析器认领——其余每个默认块级解析器
+// 都拒绝缩进行。因此它腾出的位置由 blogIndentedLineParser 顶上，把那类行按 Obsidian 的样子
+// 渲染：以列表标记开头就是列表项，否则就是段落。
+//
+// 行内解析器与段落转换器保持 goldmark 默认值不变：这套配置只关乎一个块级解析器，不关乎行内语法。
+func newBlogMarkdownParser() parser.Parser {
+	return parser.NewParser(
+		parser.WithBlockParsers(blogBlockParsers()...),
+		parser.WithInlineParsers(parser.DefaultInlineParsers()...),
+		parser.WithParagraphTransformers(parser.DefaultParagraphTransformers()...),
+	)
+}
+
+// blogBlockParsers is goldmark's default block parser list with the indented code block parser
+// replaced, in place, by blogIndentedLineParser.
+//
+// The entry to replace is found by identity rather than by priority number: NewCodeBlockParser
+// returns a package-level singleton, so the entry whose value is that same pointer is the one to
+// swap. Matching on a priority would be a guess about goldmark's internals; matching on the parser
+// itself is not, and if a future goldmark stops returning that singleton this function swaps
+// nothing and the syntax tests fail loudly instead of quietly rendering code boxes again.
+//
+// blogBlockParsers 是 goldmark 默认块级解析器清单，其中缩进代码块解析器被 blogIndentedLineParser
+// 原地替换。
+//
+// 要替换的那一项按同一性查找，而不是按优先级数字：NewCodeBlockParser 返回一个包级单例，因此
+// 值等于该指针的那一项就是要换掉的那一项。按优先级匹配是对 goldmark 内部的猜测；按解析器本身
+// 匹配则不是，而且如果将来某个 goldmark 不再返回那个单例，本函数就什么都不换，语法测试会大声
+// 失败，而不是悄悄把代码框渲染回来。
+func blogBlockParsers() []mdutil.PrioritizedValue {
+	indented := parser.NewCodeBlockParser()
+	all := parser.DefaultBlockParsers()
+	out := make([]mdutil.PrioritizedValue, 0, len(all))
+	for _, p := range all {
+		if p.Value == indented {
+			p.Value = newBlogIndentedLineParser()
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// blogIndentedLineParser takes the slot the indented code block parser used to occupy.
+//
+// goldmark only offers this parser a line that is indented by four or more columns *relative to
+// the containers already open* — exactly the line CommonMark would have made a code block. Every
+// legitimate nesting level is claimed earlier by the list parsers, which run at a lower priority,
+// so a nested list ("- A" / two spaces "- B" / four spaces "- C") never reaches this parser and
+// cannot be disturbed by it.
+//
+// blogIndentedLineParser 占据缩进代码块解析器原来的位置。
+//
+// goldmark 只会把「相对于已打开容器缩进四列或更多」的行交给本解析器——正是 CommonMark 会做成
+// 代码块的那种行。每一个合法的嵌套层级都更早地被列表解析器认领（它们优先级更低），因此像
+// 「- A」/ 两格「- B」/ 四格「- C」这样的嵌套列表永远到不了本解析器，也就不可能被它破坏。
+type blogIndentedLineParser struct {
+	list parser.BlockParser
+	para parser.BlockParser
+}
+
+// newBlogIndentedLineParser builds the parser with the two parsers it delegates to. They are the
+// real ones, not reimplementations: a list item opened here is a list item in every respect.
+//
+// newBlogIndentedLineParser 用它所委托的两个解析器构造。它们是真正的解析器而不是复刻品：
+// 在这里打开的列表项，在各方面都是一个列表项。
+func newBlogIndentedLineParser() parser.BlockParser {
+	return &blogIndentedLineParser{list: parser.NewListParser(), para: parser.NewParagraphParser()}
+}
+
+// Trigger is nil: this parser is a fallback, tried for every line after the triggered parsers had
+// their chance.
+//
+// Trigger 为 nil：本解析器是兜底，在带触发字符的解析器都试过之后对每一行尝试。
+func (b *blogIndentedLineParser) Trigger() []byte { return nil }
+
+// CanInterruptParagraph is false: an open paragraph keeps its indented continuation lines, which
+// is what lets a wrapped quote or a wrapped list item survive untouched.
+//
+// CanInterruptParagraph 为 false：已打开的段落保留它缩进的续行，正是这一点让折行的引用或折行的
+// 列表项原样存活。
+func (b *blogIndentedLineParser) CanInterruptParagraph() bool { return false }
+
+// CanAcceptIndentedLine is true: this parser exists for exactly the lines every other default
+// block parser refuses.
+//
+// CanAcceptIndentedLine 为 true：本解析器正是为其余每个默认块级解析器都拒绝的那些行而存在的。
+func (b *blogIndentedLineParser) CanAcceptIndentedLine() bool { return true }
+
+// Open turns one over-indented line into a list item or a paragraph.
+//
+// The indentation is consumed rather than reproduced: the content is handed to the list or the
+// paragraph parser at the container's own column, so it stays inside the container that is
+// already open instead of escaping it.
+//
+// Open 把一行过度缩进的内容变成列表项或段落。
+//
+// 缩进被吃掉而不是被复制：内容以容器自身的列交给列表或段落解析器，因此它留在已经打开的容器
+// 内部，而不是逃到外面去。
+func (b *blogIndentedLineParser) Open(parent ast.Node, reader text.Reader, pc parser.Context) (ast.Node, parser.State) {
+	line, _ := reader.PeekLine()
+	if mdutil.IsBlank(line) {
+		return nil, parser.NoChildren
+	}
+	if width, _ := mdutil.IndentWidth(line, reader.LineOffset()); width < 4 {
+		// Shallower than a code block, so this is not the case this parser is here for; the
+		// paragraph parser behind it handles the line.
+		//
+		// 比代码块浅，因此不是本解析器要处理的情形；它后面的段落解析器会处理这一行。
+		return nil, parser.NoChildren
+	}
+	first := mdutil.FirstNonSpacePosition(line)
+	if first <= 0 {
+		return nil, parser.NoChildren
+	}
+	reader.Advance(first)
+	if rest, _ := reader.PeekLine(); blogStartsListMarker(rest) {
+		return b.list.Open(parent, reader, pc)
+	}
+	return b.para.Open(parent, reader, pc)
+}
+
+// Continue dispatches on the node, because the node was created by the list or the paragraph
+// parser and those are the parsers that know how to carry it forward.
+//
+// The one case it handles itself is a list item that follows another one: a line that still
+// starts with a list marker belongs to a sibling item, not to the previous item's paragraph. The
+// over-indentation it arrived with has already been consumed by the enclosing containers, so
+// goldmark's own list item parser sees a line at its own content column and folds the marker into
+// the paragraph as literal text — which is why "* 第三点" used to appear as a bare asterisk.
+// Closing here lets the normal open path start the sibling item instead.
+//
+// Continue 按节点分派，因为节点是列表或段落解析器创建的，也只有它们知道如何把它继续下去。
+//
+// 它自己处理的唯一情形是一个列表项紧跟另一个列表项：仍然以列表标记开头的行属于同级项，
+// 而不属于前一项的段落。它到来时携带的过度缩进已经被外层容器吃掉，因此 goldmark 自己的
+// 列表项解析器看到的是一行落在自身内容列上的文字，会把标记当成字面量折进段落——
+// 这正是「* 第三点」曾经以裸星号出现的原因。这里返回 Close，让常规开启路径去开同级项。
+func (b *blogIndentedLineParser) Continue(node ast.Node, reader text.Reader, pc parser.Context) parser.State {
+	if _, ok := node.(*ast.List); ok {
+		if line, _ := reader.PeekLine(); blogStartsListMarker(line) {
+			return parser.Close
+		}
+		return b.list.Continue(node, reader, pc)
+	}
+	return b.para.Continue(node, reader, pc)
+}
+
+// Close dispatches on the node for the same reason Continue does: the paragraph parser's Close is
+// what trims the leading spaces and drops a paragraph that ended up empty.
+//
+// Close 与 Continue 同理按节点分派：段落解析器的 Close 才是去掉行首空格、并丢弃最终为空的段落的
+// 那一步。
+func (b *blogIndentedLineParser) Close(node ast.Node, reader text.Reader, pc parser.Context) {
+	if _, ok := node.(*ast.List); ok {
+		b.list.Close(node, reader, pc)
+		return
+	}
+	b.para.Close(node, reader, pc)
+}
+
+// blogStartsListMarker reports whether a line begins with a bullet ("-", "*", "+") or an ordered
+// ("1." / "1)") list marker, allowing up to three leading spaces the way CommonMark does.
+//
+// It is the same shape goldmark's own list parser accepts, which is what makes the delegation
+// above safe: a line this function says yes to is a line the list parser will open.
+//
+// blogStartsListMarker 报告一行是否以无序（"-"、"*"、"+"）或有序（"1." / "1)"）列表标记开头，
+// 并按 CommonMark 的规则允许最多三个前导空格。
+//
+// 它与 goldmark 自己的列表解析器接受的形状相同，这正是上面那次委托安全的原因：
+// 本函数说「是」的行，列表解析器一定会打开。
+func blogStartsListMarker(line []byte) bool {
+	i := 0
+	for i < len(line) && line[i] == ' ' {
+		i++
+	}
+	if i > 3 || i >= len(line) {
+		return false
+	}
+	switch line[i] {
+	case '-', '*', '+':
+		i++
+	default:
+		start := i
+		for i < len(line) && line[i] >= '0' && line[i] <= '9' {
+			i++
+		}
+		if i == start || i-start > 9 || i >= len(line) || (line[i] != '.' && line[i] != ')') {
+			return false
+		}
+		i++
+	}
+	// A marker must be followed by a space or the end of the line; "**bold**" is not a list.
+	//
+	// 标记之后必须是空格或行尾；"**加粗**" 不是列表。
+	if i < len(line) && line[i] != '\n' {
+		if w, _ := mdutil.IndentWidth(line[i:], 0); w == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // NewShareService 创建 ShareService 实例
 func NewShareService(repo domain.UserShareRepository, tokenManager pkgapp.TokenManager, noteRepo domain.NoteRepository, noteLinkRepo domain.NoteLinkRepository, fileRepo domain.FileRepository, vaultRepo domain.VaultRepository, ftsRepo domain.NoteFTSRepository, logger *zap.Logger, config *ServiceConfig) ShareService {
 	s := &shareService{
@@ -513,93 +882,11 @@ func NewShareService(repo domain.UserShareRepository, tokenManager pkgapp.TokenM
 		ftsRepo:       ftsRepo,
 		logger:        logger,
 		config:        config,
-		markdown: goldmark.New(
-			// Extension set. GFM brings Table / Strikethrough / Linkify / TaskList; the rest
-			// are the Obsidian-facing additions:
-			//
-			//   CJK          soft line breaks between CJK characters do not become a space.
-			//                Without it, a paragraph written one sentence per line renders with
-			//                a stray space at every line end — the single most visible defect on
-			//                a Chinese-language note.
-			//   Footnote     [^1] references and their definitions.
-			//   Typographer  curly quotes, em-dashes, ellipses.
-			//   Mark         ==highlight== (the node renderer lives in mark_extension.go,
-			//                because goldmark v1.8.6 has no highlight extension).
-			//
-			// 扩展集合。GFM 带来 Table / Strikethrough / Linkify / TaskList；其余是面向
-			// Obsidian 的补充：
-			//
-			//   CJK          中日韩字符之间的软换行不会变成空格。缺了它，逐句换行书写的段落
-			//                会在每一行末尾多出一个空格 —— 这是中文笔记上最显眼的排版缺陷。
-			//   Footnote     [^1] 脚注引用与定义。
-			//   Typographer  弯引号、破折号、省略号。
-			//   Mark         ==高亮==（节点渲染器在 mark_extension.go，
-			//                因为 goldmark v1.8.6 没有高亮扩展）。
-			goldmark.WithExtensions(
-				extension.GFM,
-				extension.CJK,
-				extension.Footnote,
-				extension.Typographer,
-				Mark,
-			),
-			// AutoHeadingID gives every heading a slug, which is what makes the in-page
-			// outline anchors work. goldmark does not emit heading ids by default.
-			//
-			// It is only a fallback here: the id generator is replaced per conversion through
-			// blogHeadingIDOptions(), because goldmark's built-in one drops every multi-byte
-			// character (on a Chinese vault each heading collapsed to "heading", "heading-1"…,
-			// so inserting a heading renumbered all the ones after it). See blog_heading_ids.go.
-			//
-			// AutoHeadingID 为每个标题生成锚点 id，博客页的本页目录跳转依赖它；
-			// goldmark 默认不会输出标题 id。
-			//
-			// 这里它只是兜底：id 生成器由 blogHeadingIDOptions() 在每次转换时替换，
-			// 因为 goldmark 内置的那个会丢弃所有多字节字符（在中文仓库里每个标题都塌成
-			// "heading"、"heading-1"……，插入一个标题就会让其后的所有标题重新编号）。
-			// 详见 blog_heading_ids.go。
-			goldmark.WithParserOptions(parser.WithAutoHeadingID(), blogBlockIDOptions()),
-			// Required: the share pipeline rewrites attachment references into inline
-			// <img src="/api/share/file?id=..."> tags. Without WithUnsafe the renderer drops
-			// raw HTML, so every image in the note would silently disappear.
-			// 必须开启：分享管线会把附件引用改写为内联 <img src="/api/share/file?id=..."> 标签，
-			// 若不开启 WithUnsafe，渲染器会丢弃原始 HTML，笔记里的图片将全部消失。
-			//
-			// WithHardWraps makes a single newline render as <br>.
-			//
-			// This is what Obsidian does by default, and a note written there is written against
-			// that expectation: one sentence per line, no blank lines. CommonMark instead folds a
-			// single newline into a space, so every such note arrived as one solid block of text.
-			// Measured on this vault: 69 of 114 published notes contain runs of soft-wrapped
-			// lines, the worst with 192 of them — so this was not an edge case, it was the
-			// majority of the blog rendering wrong.
-			//
-			// extension.CJK (above) only removes the stray space a soft break would insert
-			// between two CJK characters. It does not turn the break into a line break, which is
-			// why the two together were still one paragraph.
-			//
-			// Block constructs are unaffected: a newline between two list items, two table rows
-			// or two paragraphs is block syntax, not a soft break. Only a wrap *inside* a
-			// paragraph becomes a <br> — which is exactly the intent.
-			//
-			// 开启后单个换行会渲染为 <br>。
-			//
-			// 这正是 Obsidian 的默认行为，而在那里写的笔记就是照着这个预期写的：
-			// 一句一行、不空行。CommonMark 则把单个换行折成一个空格，
-			// 于是每一篇这样的笔记到来时都是一整块连在一起的文字。
-			// 在这个仓库上实测：114 篇已发布笔记中有 69 篇含有软换行连续行，
-			// 最严重的一篇有 192 处 —— 所以这不是边角情况，而是博客的大多数在渲染错误。
-			//
-			// 上面的 extension.CJK 只消除软换行在两个 CJK 字符之间插入的多余空格，
-			// 并不会把换行变成换行 —— 这就是两者同时存在时仍是一段的原因。
-			//
-			// 块级结构不受影响：两个列表项、两行表格、两个段落之间的换行是块级语法而不是软换行。
-			// 只有段落内部的折行会变成 <br>，而这正是本意。
-			goldmark.WithRendererOptions(html.WithUnsafe(), html.WithHardWraps()),
-		),
-		statsBuffer: make(map[int64]*aggStats),
-		ticker:      time.NewTicker(5 * time.Minute),
-		stopCh:      make(chan struct{}),
-		doneCh:      make(chan struct{}),
+		markdown:      newBlogMarkdown(),
+		statsBuffer:   make(map[int64]*aggStats),
+		ticker:        time.NewTicker(5 * time.Minute),
+		stopCh:        make(chan struct{}),
+		doneCh:        make(chan struct{}),
 	}
 
 	go s.startFlushLoop()
@@ -774,6 +1061,14 @@ func (s *shareService) ShareGenerate(ctx context.Context, uid int64, vaultName s
 		// 复活的分享改变了博客发布的内容：它曾经消失，现在回来了，而且密码可能刚被清空。
 		// 在它消失期间构建的每一份缓存索引、文章与 slug 表现在都不对了。
 		triggerBlogCacheInvalidate(uid)
+		// The same write changes what the reading-audio pipeline should offer: the article is
+		// public again, and its audio may have been produced for a password-protected version (or
+		// never existed). That is a publication change, so the blog re-scans instead of trusting
+		// an old row.
+		//
+		// 同一次写入也改变了听全文该提供什么：文章又公开了，而它的音频可能是为带密码的版本生成的
+		// （或根本不存在）。这属于发布状态变更，因此博客重扫而不是相信旧行。
+		go triggerBlogArticleChange(uid, "")
 
 		// 4. Generate Token (using underlying SID encryption scheme)
 		// 4. 生成 Token (使用底层 SID 加密方案)
@@ -796,6 +1091,12 @@ func (s *shareService) ShareGenerate(ctx context.Context, uid int64, vaultName s
 		return nil, err
 	}
 	triggerBlogCacheInvalidate(uid)
+	// A brand-new public share may already carry audio from a previous, cancelled publication;
+	// it must be marked stale so a later run regenerates it if the text moved on.
+	//
+	// 一条全新的公开分享可能带着上一次取消发布时的音频；它必须被标为过期，使后续运行在正文有变时
+	// 重新生成。
+	go triggerBlogArticleChange(uid, "")
 
 	// 4. Generate Token (using underlying SID encryption scheme)
 	// 4. 生成 Token (使用底层 SID 加密方案)
@@ -1037,6 +1338,13 @@ func (s *shareService) StopShare(ctx context.Context, uid int64, id int64) error
 	// The article must leave the blog now, not in five minutes when the cache happens to expire.
 	// 文章必须立刻从博客消失，而不是等缓存碰巧在五分钟后过期。
 	triggerBlogCacheInvalidate(uid)
+	// A publication change is also a cancellation: a queued generation for an article that just
+	// became private must be dropped before it spends minutes of the synthesizer on audio nobody
+	// may hear, and its published files must stop being served.
+	//
+	// 发布状态变更也是一次取消：刚变成私密的文章在队列里的生成任务必须在它花掉合成器几分钟、
+	// 产出没人能听的音频之前被丢掉，而它已发布的文件也必须停止被提供。
+	go triggerBlogArticleChange(uid, "")
 	return nil
 }
 
@@ -1087,6 +1395,13 @@ func (s *shareService) UpdateSharePassword(ctx context.Context, uid int64, vault
 	//
 	// 设置密码会把公开文章变成私密页面，清空密码则相反，因此这是发布状态的改变，不是设置调整。
 	triggerBlogCacheInvalidate(uid)
+	// A publication change is also a cancellation: a queued generation for an article that just
+	// became private must be dropped before it spends minutes of the synthesizer on audio nobody
+	// may hear, and its published files must stop being served.
+	//
+	// 发布状态变更也是一次取消：刚变成私密的文章在队列里的生成任务必须在它花掉合成器几分钟、
+	// 产出没人能听的音频之前被丢掉，而它已发布的文件也必须停止被提供。
+	go triggerBlogArticleChange(uid, "")
 	return nil
 }
 

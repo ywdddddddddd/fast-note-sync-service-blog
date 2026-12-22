@@ -325,7 +325,10 @@ type bodyImageEntry struct {
 type bodyImageCache struct {
 	mu    sync.Mutex
 	known map[int64]*bodyImageEntry
+	order []int64
 }
+
+const bodyImageCacheMaxEntries = 8192
 
 // bodyImageDims returns the size a page should keep free for the file behind a share-file URL.
 //
@@ -376,7 +379,25 @@ func (s *shareService) bodyImageDims(ctx context.Context, uid, id int64) (imageD
 	if c.known == nil {
 		c.known = make(map[int64]*bodyImageEntry)
 	}
+	if _, exists := c.known[id]; !exists {
+		c.order = append(c.order, id)
+	}
 	c.known[id] = e
+	for len(c.known) > bodyImageCacheMaxEntries {
+		if len(c.order) > 0 {
+			oldest := c.order[0]
+			c.order = c.order[1:]
+			delete(c.known, oldest)
+			continue
+		}
+		for k := range c.known {
+			delete(c.known, k)
+			break
+		}
+	}
+	if len(c.order) == 0 {
+		c.order = nil
+	}
 	c.mu.Unlock()
 	return e.dims, e.known
 }

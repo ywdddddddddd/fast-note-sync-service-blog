@@ -19,6 +19,16 @@ type QuizBankSummaryDTO struct {
 	DoneCount     int    `json:"doneCount"`
 	CorrectCount  int    `json:"correctCount"`
 	WrongCount    int    `json:"wrongCount"`
+
+	// IsCustom marks a bank the reader imported themselves, so the picker can offer rename and
+	// delete only for those. SourceType / SourceRef record where it came from (file, text,
+	// fojiao) and the original file name or 佛脚 code, which is what a re-import dialog shows.
+	//
+	// IsCustom 标记读者自己导入的题库，选择器因此只对这类题库提供重命名与删除；
+	// SourceType / SourceRef 记录来源（file、text、fojiao）与原始文件名或佛脚码，供再次导入时展示。
+	IsCustom   bool   `json:"isCustom,omitempty"`
+	SourceType string `json:"sourceType,omitempty"`
+	SourceRef  string `json:"sourceRef,omitempty"`
 }
 
 // QuizNodeDTO is one node of a bank's chapter tree. Children is nested rather than flat so the
@@ -27,18 +37,19 @@ type QuizBankSummaryDTO struct {
 // QuizNodeDTO 是题库章节目录树的一个节点。Children 直接嵌套而不是平铺，
 // 浏览器因此无需自己重建树。
 type QuizNodeDTO struct {
-	NodeID        string        `json:"nodeId"`
-	BankKey       string        `json:"bankKey"`
-	ParentID      string        `json:"parentId"`
-	Title         string        `json:"title"`
-	IdentityID    string        `json:"identityId"`
-	Level         int           `json:"level"`
-	SortOrder     int           `json:"sortOrder"`
-	QuestionCount int           `json:"questionCount"`
-	DoneCount     int           `json:"doneCount"`
-	CorrectCount  int           `json:"correctCount"`
-	WrongCount    int           `json:"wrongCount"`
-	Children      []QuizNodeDTO `json:"children,omitempty"`
+	NodeID        string             `json:"nodeId"`
+	BankKey       string             `json:"bankKey"`
+	ParentID      string             `json:"parentId"`
+	Title         string             `json:"title"`
+	IdentityID    string             `json:"identityId"`
+	Level         int                `json:"level"`
+	SortOrder     int                `json:"sortOrder"`
+	QuestionCount int                `json:"questionCount"`
+	DoneCount     int                `json:"doneCount"`
+	CorrectCount  int                `json:"correctCount"`
+	WrongCount    int                `json:"wrongCount"`
+	TypeBreakdown []QuizTypeCountDTO `json:"typeBreakdown,omitempty"`
+	Children      []QuizNodeDTO      `json:"children,omitempty"`
 }
 
 // QuizTreeDTO is one bank plus its chapter tree.
@@ -118,6 +129,37 @@ type QuizUserStateDTO struct {
 	// 两者共同驱动「全对连击」徽标与自动毕业规则。
 	CleanStreak int   `json:"cleanStreak"`
 	LastCleanAt int64 `json:"lastCleanAt"`
+
+	// FirstWrongAt / FirstWrongGrade are the M11 trajectory header: the first time this question was
+	// answered at or below "partial", and the grade it got then. They are written once and never
+	// overwritten, which is what makes them a fixed starting point instead of a moving average.
+	//
+	// FlashbackCount is the lifetime number of same-sitting re-flashes. It is deliberately separate
+	// from a card's day_reps: that one is today's budget, this one is the total.
+	//
+	// FirstWrongAt / FirstWrongGrade 是 M11 轨迹的头部：这道题第一次被答到「部分会」及以下的时间，
+	// 以及当时的档位。它们只写一次、后续不覆盖，这正是它们能作为固定起点而不是滑动均值的原因。
+	//
+	// FlashbackCount 是终身回闪次数。它刻意与卡片的 day_reps 分开：那个是今天的额度，这个是总数。
+	FirstWrongAt    int64 `json:"firstWrongAt,omitempty"`
+	FirstWrongGrade int   `json:"firstWrongGrade,omitempty"`
+	FlashbackCount  int   `json:"flashbackCount,omitempty"`
+
+	// MisclickCount is the lifetime number of answers the reader retracted as a mis-tap
+	// ("I clicked the wrong row / misread the stem"). It is separate from every other counter
+	// because a retracted answer is not a wrong answer: it never happened, and the counters it
+	// had already moved are rolled back by UndoWrongAttempt.
+	//
+	// MisclickCount 是读者以「点错 / 看错」撤回的作答次数（终身）。它刻意与其它计数分开：
+	// 被撤回的作答不是错答——它没有发生过，而它已经推动过的计数由 UndoWrongAttempt 回滚。
+	MisclickCount int `json:"misclickCount,omitempty"`
+
+	// IsDup is the three-state duplicate marker: 0 normal, 1 manually marked duplicate,
+	// -1 experimental dedup whitelist (never skipped by the similarity filter).
+	//
+	// IsDup 是三态重复标记：0 正常、1 手动标重复、-1 实验去重白名单（永不被相似度过滤跳过）。
+	IsDup int    `json:"isDup,omitempty"`
+	DupOf string `json:"dupOf,omitempty"`
 }
 
 // QuizSRSCardDTO is one profile's memory card. NextLabel is a human sentence ("明天复习")
@@ -148,6 +190,17 @@ type QuizSRSCardDTO struct {
 	DayRecovered int    `json:"dayRecovered,omitempty"`
 	DayYmd       string `json:"dayYmd,omitempty"`
 	DayFailed    int    `json:"dayFailed,omitempty"`
+	// DayStreak is how many correct answers this card has in a row inside the current study day
+	// (#7), DayDDrop how much difficulty the day has been credited with removing, FlashbackSeq
+	// the sequence number of the last accepted flashback, and WrongClearedYmd the study day the
+	// wrong book was cleared on (#12).
+	//
+	// DayStreak 是这张卡在当前学习日内连续答对的次数（#7），DayDDrop 是这一天被记为降低了多少难度，
+	// FlashbackSeq 是最后一次被接受的回闪序号，WrongClearedYmd 是错题本被清除的学习日（#12）。
+	DayStreak       int     `json:"dayStreak,omitempty"`
+	DayDDrop        float64 `json:"dayDDrop,omitempty"`
+	FlashbackSeq    int     `json:"flashbackSeq,omitempty"`
+	WrongClearedYmd string  `json:"wrongClearedYmd,omitempty"`
 
 	// LastInterval is the previous interval in days, kept so an interval can be compared with
 	// the one before it. OverdueDays is how late this review was when it happened.
@@ -187,6 +240,17 @@ type QuizSRSCardDTO struct {
 	// Explain 保存最近一次复习的可读调度因子（新的在前）。工作台把它们放在点击展开之后，
 	// 读者因此能看到下次日期为何移动。
 	Explain []string `json:"explain,omitempty"`
+
+	// UnmasteredToPending reports that "取消掌握" did not merely undo a graduation: it rolled the
+	// card all the way back to the state before a subjective self-rating, so the question is
+	// pending that self-rating again. It is only ever true for a subjective question whose own
+	// Good/Easy answer was the last thing that happened to it; an objective question that was
+	// answered right and then marked mastered keeps its answer and only loses the graduation.
+	//
+	// UnmasteredToPending 表示「取消掌握」不只是撤销毕业：它把卡片一路回退到主观自评之前，
+	// 因此这道题重新回到「待自评」。它只对「最后一次发生的事就是它自己的 Good/Easy 自评」的
+	// 主观题为真；一道答对后又被标为掌握了的客观题会保住它的作答，只丢掉毕业状态。
+	UnmasteredToPending bool `json:"unmasteredToPending,omitempty"`
 }
 
 // QuizQuestionDTO is one question as the browser receives it.
@@ -238,6 +302,14 @@ type QuizQuestionDTO struct {
 	// HasAIExplain 表示这道题已有共享的 AI 讲解，工作台因此无需先请求即可展示入口；
 	// 讲解正文由 /questions/ai-explain 获取。
 	HasAIExplain bool `json:"hasAiExplain,omitempty"`
+
+	// IsDup mirrors the user's duplicate marker; SimDupOf / SimDupScore describe an
+	// experimental similar-stem skip (the question that was matched and the similarity score).
+	//
+	// IsDup 镜像读者的重复标记；SimDupOf / SimDupScore 描述实验性相似题干去重命中（命中的原题与相似度）。
+	IsDup       int     `json:"isDup,omitempty"`
+	SimDupOf    string  `json:"simDupOf,omitempty"`
+	SimDupScore float64 `json:"simDupScore,omitempty"`
 }
 
 // QuizUserPrefs is the per-profile UI preference blob. It is stored as JSON so adding a
@@ -297,6 +369,38 @@ type QuizUserPrefs struct {
 	// Timezone 是决定学习日起止的 IANA 时区名（默认 "Asia/Shanghai"）。它是名字而不是偏移量，
 	// 夏令时因此交给时区数据库处理。
 	Timezone string `json:"timezone,omitempty"`
+
+	// AutoNextDelayMs is the delay in milliseconds before auto-advancing after a correct answer
+	// (0 means unset, frontend defaults to 600ms; non-zero values are clamped to 200..5000).
+	// AutoExpandExplain controls whether the explanation panel expands automatically after
+	// answering (nil means unset, which reads as true so legacy profiles keep auto-expanding).
+	//
+	// AutoNextDelayMs 是答对后自动跳题的延迟毫秒数（0 表示未设，前端按默认 600ms 处理；
+	// 非 0 时服务端归一化夹到 200..5000）。
+	// AutoExpandExplain 控制作答后是否自动展开解析（nil 表示未设，即默认 true 自动展开；
+	// 使用指针确保旧账号无需迁移也能读作自动展开）。
+	AutoNextDelayMs   int   `json:"autoNextDelayMs,omitempty"`
+	AutoExpandExplain *bool `json:"autoExpandExplain,omitempty"`
+
+	// AutoScrollToExplain scrolls to the answer position once the explanation panel has
+	// auto-expanded. nil reads as true, matching the auto-expand default.
+	//
+	// AutoScrollToExplain 表示解析面板自动展开后是否自动滑动到答案位置。nil 读作 true，
+	// 与自动展开的默认行为保持一致。
+	AutoScrollToExplain *bool `json:"autoScrollToExplain,omitempty"`
+
+	// QuickSlashEnabled enables the quick-slash graduation rule (first-try correct objective
+	// question answered in 1.5..5s). ExtraGroupSize is the extra-group size (5/10/15/20, default
+	// 10). ExpSimDedupEnabled / ExpSimDedupThreshold control the experimental similar-stem dedup
+	// (threshold default 0.85, clamped 0.70..0.98).
+	//
+	// QuickSlashEnabled 开启快斩毕业规则（首次作答且在 1.5..5 秒内答对的客观题）；ExtraGroupSize 是
+	// 加餐组大小（5/10/15/20，默认 10）；ExpSimDedupEnabled / ExpSimDedupThreshold 控制实验性相似题干
+	// 去重（阈值默认 0.85，夹取 0.70..0.98）。
+	QuickSlashEnabled    *bool   `json:"quickSlashEnabled,omitempty"`
+	ExtraGroupSize       int     `json:"extraGroupSize,omitempty"`
+	ExpSimDedupEnabled   *bool   `json:"expSimDedupEnabled,omitempty"`
+	ExpSimDedupThreshold float64 `json:"expSimDedupThreshold,omitempty"`
 }
 
 // QuizRandomConfig is the cloud-remembered scope and sampling settings for quick random drills.
@@ -327,6 +431,16 @@ type QuizPlanScope struct {
 	Banks    []string `json:"banks"`
 	Subjects []string `json:"subjects"`
 	Chapters []string `json:"chapters"`
+}
+
+// QuizPlanQuotaSnapshotDTO is the quota pair an M10 back-pressure adjustment replaced, kept so
+// one click can put the reader's own numbers back.
+//
+// QuizPlanQuotaSnapshotDTO 是 M10 反压调整所替换的配额对，保留它是为了一键把读者自己的数字放回去。
+type QuizPlanQuotaSnapshotDTO struct {
+	DailyNew    int   `json:"dailyNew"`
+	DailyReview int   `json:"dailyReview"`
+	SavedAt     int64 `json:"savedAt"`
 }
 
 // QuizPlanDTO is one study plan plus its live progress.
@@ -360,6 +474,21 @@ type QuizPlanDTO struct {
 	CreatedAt      int64 `json:"createdAt"`
 	UpdatedAt      int64 `json:"updatedAt"`
 
+	// ScheduleMode (balanced|custom), BatchSize (5..100), ReviewInterleave (grouped|full_mix),
+	// SubjectOrder, DeadlineAt and PrevQuota are the M9/A3/A5 scheduling settings. They are plain
+	// stored preferences: a plan written by an older client reads back the defaults
+	// (balanced / 10 / grouped / [] / 0 / {}), so no migration of the JSON body is needed.
+	//
+	// ScheduleMode（balanced|custom）、BatchSize（5..100）、ReviewInterleave（grouped|full_mix）、
+	// SubjectOrder、DeadlineAt 与 PrevQuota 是 M9/A3/A5 的调度设置。它们只是被存下来的偏好：
+	// 旧客户端写的计划读回默认值（balanced / 10 / grouped / [] / 0 / {}），因此无需迁移 JSON 体。
+	ScheduleMode     string                    `json:"scheduleMode"`
+	BatchSize        int                       `json:"batchSize"`
+	ReviewInterleave string                    `json:"reviewInterleave"`
+	SubjectOrder     []string                  `json:"subjectOrder"`
+	DeadlineAt       int64                     `json:"deadlineAt"`
+	PrevQuota        *QuizPlanQuotaSnapshotDTO `json:"prevQuota,omitempty"`
+
 	// TotalDueInScope is every card due in the scope, before DailyReview truncates the queue;
 	// OverflowDueCount is what is left over for tomorrow, i.e. max(0, TotalDueInScope - remReview).
 	// The pair is what lets the home screen say "还有 37 张顺延到明天" instead of hiding the backlog.
@@ -369,6 +498,77 @@ type QuizPlanDTO struct {
 	// 明天」，而不是把积压藏起来。
 	TotalDueInScope  int `json:"totalDueInScope"`
 	OverflowDueCount int `json:"overflowDueCount"`
+
+	// QuotaMode (fixed|deadline|unlimited), BatchTarget, UnlimitedBatchSeq, DrawMode,
+	// StartPoints, the weekly-smart set and BackpressureDismissedAt are the #8/#9/#10/#13/#14
+	// controls. Every one of them reads back the value an older plan already meant, so a plan
+	// written before this round keeps behaving exactly as it did.
+	//
+	// QuotaMode（fixed|deadline|unlimited）、BatchTarget、UnlimitedBatchSeq、DrawMode、StartPoints、
+	// 七日智能课表与 BackpressureDismissedAt 是 #8/#9/#10/#13/#14 的开关。每一项都会读回旧计划
+	// 本来就表示的值，因此本轮之前写入的计划行为完全不变。
+	QuotaMode               string            `json:"quotaMode"`
+	BatchTarget             int               `json:"batchTarget"`
+	UnlimitedBatchSeq       int               `json:"unlimitedBatchSeq"`
+	DrawMode                string            `json:"drawMode"`
+	StartPoints             map[string]string `json:"startPoints,omitempty"`
+	WeeklySmartEnabled      bool              `json:"weeklySmartEnabled"`
+	WeeklyWeights           []float64         `json:"weeklyWeights"`
+	WeeklyQuotas            []int             `json:"weeklyQuotas"`
+	WeeklyManual            bool              `json:"weeklyManual"`
+	BackpressureDismissedAt int64             `json:"backpressureDismissedAt,omitempty"`
+
+	// DeadlineExpired reports that the deadline has already passed, in which case the quota
+	// degrades to "fixed" instead of dividing by a remaining-days figure that is gone.
+	//
+	// DeadlineExpired 表示截止日已经过去，此时配额降级按 fixed 执行，而不是去除一个已经归零的剩余天数。
+	DeadlineExpired bool `json:"deadlineExpired,omitempty"`
+
+	// LearnedInScope / Unlearned / ByTypeBreakdown / ScopeHintCode are the #3/#21 scope reports;
+	// PresetMasteredCount is how many questions the start-point "master the earlier ones" rule
+	// pre-graduated, so the editor can show it and the bootstrap can exclude it from accuracy.
+	//
+	// LearnedInScope / Unlearned / ByTypeBreakdown / ScopeHintCode 是 #3/#21 的范围报告；
+	// PresetMasteredCount 是起始点「前置题预置已掌握」规则预先毕业的题数，编辑器可以展示它，
+	// 首屏则把它排除在正确率分母之外。
+	LearnedInScope      int                `json:"learnedInScope"`
+	Unlearned           int                `json:"unlearned"`
+	ByTypeBreakdown     []QuizTypeCountDTO `json:"byTypeBreakdown,omitempty"`
+	ScopeHintCode       string             `json:"scopeHintCode,omitempty"`
+	PresetMasteredCount int                `json:"presetMasteredCount,omitempty"`
+
+	// Unlimited mode (#8): BatchDone is how many distinct questions this batch already saw,
+	// BatchComplete / PoolExhausted say whether the batch is finished by target or by running
+	// out of questions, and PlanTodayUniqueDone / ProfileTodayUniqueDone are the #15 counters.
+	//
+	// 无限制模式（#8）：BatchDone 是本批次已经见过的去重题数，BatchComplete / PoolExhausted 分别
+	// 表示「按目标结束」与「范围已全部学完」，PlanTodayUniqueDone / ProfileTodayUniqueDone 是 #15 计数。
+	BatchDone              int  `json:"batchDone,omitempty"`
+	BatchComplete          bool `json:"batchComplete,omitempty"`
+	PoolExhausted          bool `json:"poolExhausted,omitempty"`
+	PlanTodayUniqueDone    int  `json:"planTodayUniqueDone"`
+	ProfileTodayUniqueDone int  `json:"profileTodayUniqueDone"`
+
+	// Backpressure is the #13 warning: three consecutive full study days below 80% of the day's
+	// own quota. It is reported, never applied — the POST /backpressure call is the reader's
+	// confirmation.
+	//
+	// Backpressure 是 #13 的提醒：连续三个完整学习日低于当日配额的 80%。它只被报告、从不被自动应用——
+	// POST /backpressure 才是读者的确认。
+	Backpressure *QuizBackpressureStreakDTO `json:"backpressure,omitempty"`
+
+	// DupCount is how many questions in scope are marked duplicate (is_dup = 1) and excluded from
+	// TotalInScope. TotalOverdueReview is the uncapped due backlog before daily quota truncation.
+	// RampEnabled is computed dynamically (stored flag AND todayYmd <= rampEndYmd).
+	//
+	// DupCount 是范围内被标为重复（is_dup = 1）并从 TotalInScope 扣减的题数；TotalOverdueReview 是
+	// 每日配额截断前的未封顶到期积压；RampEnabled 动态计算（存储开关且今天不晚于 rampEndYmd）。
+	DupCount           int    `json:"dupCount,omitempty"`
+	TotalOverdueReview int    `json:"totalOverdueReview"`
+	RampEnabled        bool   `json:"rampEnabled"`
+	RampDays           int    `json:"rampDays,omitempty"`
+	RampEndYmd         string `json:"rampEndYmd,omitempty"`
+	RampDailyReviewCap int    `json:"rampDailyReviewCap,omitempty"`
 }
 
 // QuizPlanUpsertReq creates or updates a plan. SetActive makes it the profile's active plan
@@ -386,35 +586,145 @@ type QuizPlanUpsertReq struct {
 	DailyReview              int           `json:"dailyReview"`
 	SkipTomorrowOnFirstRight *bool         `json:"skipTomorrowOnFirstRight,omitempty"`
 	SetActive                bool          `json:"setActive"`
+	// The M9/A3/A5 scheduling settings. Zero values mean "keep the default": an older client that
+	// never sends them must not silently reset a plan the reader configured by hand.
+	//
+	// M9/A3/A5 的调度设置。零值表示「取默认」：从未发过它们的旧客户端不得静默重置读者手工配置的计划。
+	ScheduleMode     string   `json:"scheduleMode"`
+	BatchSize        int      `json:"batchSize"`
+	ReviewInterleave string   `json:"reviewInterleave"`
+	SubjectOrder     []string `json:"subjectOrder"`
+	// DeadlineAt is a pointer so "clear the deadline" is expressible: an absent field keeps
+	// what the plan holds, and an explicit 0 clears it.
+	//
+	// DeadlineAt 是指针，使「清除截止日」可以表达：字段缺省保留计划已有的值，显式传 0 则清除。
+	DeadlineAt *int64                    `json:"deadlineAt,omitempty"`
+	PrevQuota  *QuizPlanQuotaSnapshotDTO `json:"prevQuota,omitempty"`
+
+	// QuotaMode / BatchTarget / DrawMode / StartPoints / weekly-smart / backpressure (#8..#14).
+	// A nil weekly set keeps the plan's own columns; an explicit false disables the feature.
+	//
+	// QuotaMode / BatchTarget / DrawMode / StartPoints / 七日智能课表 / 反压（#8..#14）。
+	// weekly 相关字段为 nil 表示保留计划自己的列；显式 false 表示关闭该功能。
+	QuotaMode          string            `json:"quotaMode,omitempty"`
+	BatchTarget        int               `json:"batchTarget,omitempty"`
+	DrawMode           string            `json:"drawMode,omitempty"`
+	StartPoints        map[string]string `json:"startPoints,omitempty"`
+	WeeklySmartEnabled *bool             `json:"weeklySmartEnabled,omitempty"`
+	WeeklyWeights      []float64         `json:"weeklyWeights,omitempty"`
+	WeeklyQuotas       []int             `json:"weeklyQuotas,omitempty"`
+	WeeklyManual       *bool             `json:"weeklyManual,omitempty"`
+
+	// StartPoint / BeforeAction / UndoPresetSubjects are the #10 start-point controls: the plan
+	// editor previews a point, then saves it together with what should happen to the questions
+	// before it (master them / defer them to the end of the round), and which subjects should
+	// have their earlier preset-mastered questions restored because the point moved back.
+	//
+	// StartPoint / BeforeAction / UndoPresetSubjects 是 #10 的起始点控制：计划编辑器先预览一个点，
+	// 再连同「它之前的题怎么办」（预置已掌握 / 顺延到本轮末尾）一起保存，并指明哪些学科因为起始点
+	// 回退而应当把此前被预置掌握的题还原。
+	StartPoint         *QuizPlanStartPoint `json:"startPoint,omitempty"`
+	BeforeAction       string              `json:"beforeAction,omitempty"`
+	UndoPresetSubjects []string            `json:"undoPresetSubjects,omitempty"`
 }
 
 // QuizPlanQueueResp is today's queue: how many reviews and new questions it holds, and the
 // interleaved questions themselves.
 //
+// SoftOverflow reports that the new-question pile went over today's quota by one whole shared-stem
+// group (A3/A4/B1). A case cluster must never be split across days, so the quota yields instead.
+//
 // QuizPlanQueueResp 是今日队列：其中有多少复习题与新题，以及穿插好的题目本身。
+//
+// SoftOverflow 表示新题堆为了一个完整的共用题干题组（A3/A4/B1）超出了今日配额。病例串题绝不
+// 能被拆到不同天，因此让配额让步。
+// QuizSimDupSkipDTO records one question skipped by the experimental similar-stem dedup.
+//
+// QuizSimDupSkipDTO 记录一次被实验性相似题干去重跳过的题目。
+type QuizSimDupSkipDTO struct {
+	QID         string  `json:"qid"`
+	SimDupOf    string  `json:"simDupOf"`
+	SimDupScore float64 `json:"simDupScore"`
+	StemPreview string  `json:"stemPreview"`
+}
+
 type QuizPlanQueueResp struct {
-	Plan        QuizPlanDTO       `json:"plan"`
-	ReviewCount int               `json:"reviewCount"`
-	NewCount    int               `json:"newCount"`
-	Questions   []QuizQuestionDTO `json:"questions"`
+	Plan         QuizPlanDTO       `json:"plan"`
+	ReviewCount  int               `json:"reviewCount"`
+	NewCount     int               `json:"newCount"`
+	SoftOverflow bool              `json:"softOverflow,omitempty"`
+	Questions    []QuizQuestionDTO `json:"questions"`
+
+	// RemainingNew / RemainingReview / TotalRemaining / HasMore let the client continue pulling
+	// the same queue with exclude. IsExtraGroup marks an extra-group queue (always HasMore=false).
+	// SimDupSkipped lists up to 10 questions skipped by experimental similar-stem dedup.
+	//
+	// RemainingNew / RemainingReview / TotalRemaining / HasMore 供客户端携带 exclude 续拉同一种队列；
+	// IsExtraGroup 标记加餐组队列（恒 HasMore=false）；SimDupSkipped 列出最多前 10 条实验去重跳过记录。
+	RemainingNew    int                 `json:"remainingNew"`
+	RemainingReview int                 `json:"remainingReview"`
+	TotalRemaining  int                 `json:"totalRemaining"`
+	HasMore         bool                `json:"hasMore"`
+	IsExtraGroup    bool                `json:"isExtraGroup,omitempty"`
+	SimDupSkipped   []QuizSimDupSkipDTO `json:"simDupSkipped,omitempty"`
+
+	// SoftOverflowAt is the index in Questions of the first question of the case cluster that
+	// crossed the quota, so the workbench can print "quota done, one last shared case ahead"
+	// exactly where it starts instead of above the whole queue. It is only meaningful when
+	// SoftOverflow is true: 0 there means the crossing case is the very first block, and 0 with
+	// SoftOverflow false means "nothing overflowed", which is why the flag gates the field.
+	//
+	// SoftOverflowAt 是越过配额的那套病例在 Questions 中的起始下标，工作台因此能在它真正开始
+	// 的地方（而不是整个队列的开头）提示「配额已学完，接下来是最后一套共用病例」。它只在
+	// SoftOverflow 为真时有意义：此时 0 表示越界病例就是第一块，而 SoftOverflow 为假时的 0
+	// 表示「没有溢出」——这正是该字段由那个布尔量把关的原因。
+	SoftOverflowAt int `json:"softOverflowAt,omitempty"`
 }
 
 // QuizBootstrapDTO is everything the quiz page needs on first paint.
 //
 // QuizBootstrapDTO 是刷题页首屏需要的全部内容。
 type QuizBootstrapDTO struct {
-	Available      bool                 `json:"available"`
-	GateEnabled    bool                 `json:"gateEnabled"`
-	ProfileHint    string               `json:"profileHint"`
-	Banks          []QuizBankSummaryDTO `json:"banks"`
-	Prefs          QuizUserPrefs        `json:"prefs"`
-	Plans          []QuizPlanDTO        `json:"plans"`
-	WrongBookCount int                  `json:"wrongBookCount"`
-	FavoriteCount  int                  `json:"favoriteCount"`
-	TotalDone      int                  `json:"totalDone"`
-	TotalCorrect   int                  `json:"totalCorrect"`
-	TodayDone      int                  `json:"todayDone"`
-	TodayCorrect   int                  `json:"todayCorrect"`
+	Available           bool                 `json:"available"`
+	GateEnabled         bool                 `json:"gateEnabled"`
+	RelatedNotesEnabled bool                 `json:"relatedNotesEnabled"`
+	ProfileHint         string               `json:"profileHint"`
+	Banks               []QuizBankSummaryDTO `json:"banks"`
+	Prefs               QuizUserPrefs        `json:"prefs"`
+	Plans               []QuizPlanDTO        `json:"plans"`
+	WrongBookCount      int                  `json:"wrongBookCount"`
+	FavoriteCount       int                  `json:"favoriteCount"`
+	TotalDone           int                  `json:"totalDone"`
+	TotalCorrect        int                  `json:"totalCorrect"`
+	TodayDone           int                  `json:"todayDone"`
+	TodayCorrect        int                  `json:"todayCorrect"`
+
+	// CustomBankQuota is the reader's own import quota. It is optional so a bootstrap from a
+	// deployment that does not serve custom banks stays byte-identical.
+	//
+	// CustomBankQuota 是读者自定义题库的导入配额。它是可选的，因此不提供自定义题库的部署，
+	// 首屏响应保持逐字节不变。
+	CustomBankQuota *QuizCustomBankQuotaDTO `json:"customBankQuota,omitempty"`
+
+	// IsOwner reports that this profile unlocked with an owner passphrase (#2), which is what
+	// turns on the admin scope of the feedback inbox. It is never true for a shared reader.
+	//
+	// IsOwner 表示该档案用站主口令解锁（#2），它正是反馈收件箱 admin 视图的开关。共享读者永远为假。
+	IsOwner bool `json:"isOwner"`
+
+	// ProfileTodayUniqueDone is the #15 de-duplicated count for the whole profile today.
+	//
+	// ProfileTodayUniqueDone 是全档案今日去重后的已完成题数（#15）。
+	ProfileTodayUniqueDone int `json:"profileTodayUniqueDone"`
+}
+
+// QuizCustomBankQuotaDTO is how much of the per-profile custom-bank allowance is used.
+//
+// QuizCustomBankQuotaDTO 是单档案自定义题库配额的使用情况。
+type QuizCustomBankQuotaDTO struct {
+	Used      int `json:"used"`
+	Limit     int `json:"limit"`
+	Remaining int `json:"remaining"`
 }
 
 // QuizQueryReq is one page request. Status narrows to a bucket ("new", "wrong", "favorite",
@@ -447,6 +757,37 @@ type QuizQuestionsResp struct {
 	CheckpointQID   string            `json:"checkpointQid"`
 	CheckpointIndex int               `json:"checkpointIndex"`
 	Questions       []QuizQuestionDTO `json:"questions"`
+
+	// Page / PageSize / TotalPages / HasMore complete the pagination contract (#17): a wrong-book
+	// cursor and a stable sort need more than "total + offset", and SnapshotAt pins the moment
+	// the page was taken so two consecutive pages cannot silently disagree.
+	//
+	// Page / PageSize / TotalPages / HasMore 补全分页契约（#17）：错题游标与确定排序需要的不仅是
+	// 「总数 + 偏移」，SnapshotAt 则钉住取这一页的时刻，使相邻两页不会悄悄互相矛盾。
+	Page       int   `json:"page"`
+	PageSize   int   `json:"pageSize"`
+	TotalPages int   `json:"totalPages"`
+	HasMore    bool  `json:"hasMore"`
+	SnapshotAt int64 `json:"snapshotAt"`
+}
+
+// QuizExcludedStepDTO is one option-elimination event of a single attempt (M11/A2): the letter the
+// reader crossed out or restored, where it sat on screen, when it happened, and which of the two
+// it was ("ex" = excluded, "in" = restored).
+//
+// Opt is the question bank's own letter, not the displayed one: the client reverses the display
+// permutation before reporting, so the server never has to know how the options were shuffled.
+//
+// QuizExcludedStepDTO 是一次作答中的一个选项排除事件（M11/A2）：读者划掉或恢复的字母、它在屏幕上
+// 的位置、发生时刻，以及两者中的哪一种（"ex" 排除、"in" 恢复）。
+//
+// Opt 是题库自己的字母，而不是显示字母：客户端在上报前已把显示置换逆映射回来，服务端因此无需知道
+// 选项曾被如何打乱。
+type QuizExcludedStepDTO struct {
+	Opt  string `json:"opt"`
+	Disp string `json:"disp,omitempty"`
+	T    int64  `json:"t,omitempty"`
+	Act  string `json:"act"`
 }
 
 // QuizAnswerReq is one submission. Rating is the FSRS grade when the client sends one (always
@@ -480,6 +821,22 @@ type QuizAnswerReq struct {
 	// ElapsedMs 是从出题到提交的耗时。它是安全网而不是指标：比人读完题干还快的提交会被当作
 	// 蒙对处理。
 	ElapsedMs int64 `json:"elapsedMs,omitempty"`
+
+	// AttemptID names this one submission. It is the cache key of the personal AI diagnosis (M11),
+	// so the same answer can never be diagnosed twice, and it is stored on the review-log row that
+	// the diagnosis reads its evidence from.
+	//
+	// AttemptID 标识这一次作答。它是个人 AI 错因诊断（M11）的缓存键，因此同一次作答绝不会被诊断两次，
+	// 而它也被写在诊断读取证据的那条复习日志上。
+	AttemptID string `json:"attemptId,omitempty"`
+
+	// ExcludedTrace is the elimination process in the order it happened, and FinalExcluded is what
+	// was still crossed out at submit time. Both carry the bank's own letters.
+	//
+	// ExcludedTrace 是按发生顺序记录的排除过程，FinalExcluded 是提交时刻仍被划掉的字母。两者都使用
+	// 题库自己的字母。
+	ExcludedTrace []QuizExcludedStepDTO `json:"excludedTrace,omitempty"`
+	FinalExcluded []string              `json:"finalExcluded,omitempty"`
 }
 
 // QuizAnswerResp is the authoritative verdict plus the refreshed state and card.
@@ -505,6 +862,33 @@ type QuizAnswerResp struct {
 	//
 	// NeedsRating 要求客户端为主观题显式给出 FSRS 评分——这类题的答案无法自动判定。
 	NeedsRating bool `json:"needsRating,omitempty"`
+
+	// FlashbackCapReached reports that the day's six flashbacks of this card are spent and the
+	// three-in-a-row goal was not reached, so the card leaves today's queue gently (due at the
+	// next study-day refresh) instead of being refused forever.
+	//
+	// FlashbackCapReached 表示这张卡今日六次回闪已用完且没有连对三次，卡片因此温和地离开今日队列
+	// （到期日改为下一个学习日刷新点），而不是被永久拒绝。
+	FlashbackCapReached bool `json:"flashbackCapReached,omitempty"`
+
+	// AttemptID is the id the server used for this submission (generated when the client sent
+	// none), and Replay marks a response rebuilt from an already-recorded attempt instead of a
+	// second grading.
+	//
+	// AttemptID 是服务端为这次提交使用的 id（客户端未发时自动生成），Replay 表示这份响应是由已记录的
+	// 作答重放出来的，而不是第二次判分。
+	AttemptID string `json:"attemptId,omitempty"`
+	Replay    bool   `json:"replay,omitempty"`
+
+	// QuickSlashed reports that the quick-slash graduation rule fired on this answer.
+	//
+	// QuickSlashed 表示本次作答触发了快斩毕业规则。
+	QuickSlashed bool `json:"quickSlashed,omitempty"`
+
+	// DailyStats is the #15 de-duplicated summary, mounted on every response that can change it.
+	//
+	// DailyStats 是 #15 的去重汇总，挂在每一个可能改变它的响应上。
+	DailyStats *QuizDailyStatsSummaryDTO `json:"dailyStats,omitempty"`
 }
 
 // QuizSRSAdjustReq re-grades one card without answering it again ("I actually knew this").
@@ -516,13 +900,57 @@ type QuizSRSAdjustReq struct {
 	Rating int    `json:"rating"`
 
 	// Action is the semantic shortcut the workbench's buttons send: "master", "partial",
-	// "guess" or "easy". Rating stays for older clients; when both arrive, Action wins because
-	// it carries the reader's intent rather than a number the client derived itself.
+	// "guess", "easy" or "unmaster". Rating stays for older clients; when both arrive, Action
+	// wins because it carries the reader's intent rather than a number the client derived itself.
 	//
-	// Action 是工作台按钮发出的语义快捷方式："master"、"partial"、"guess" 或 "easy"。
-	// Rating 为旧客户端保留；两者同时到达时以 Action 为准，因为它携带的是读者的意图，
-	// 而不是客户端自己推导出的数字。
+	// "unmaster" is the fifth button and the only one that is not a grade: it takes a card out of
+	// the graduated state and puts it back into rotation, so it is handled before the grade
+	// lookup instead of being mapped onto one.
+	//
+	// Action 是工作台按钮发出的语义快捷方式："master"、"partial"、"guess"、"easy" 或
+	// "unmaster"。Rating 为旧客户端保留；两者同时到达时以 Action 为准，因为它携带的是读者的
+	// 意图，而不是客户端自己推导出的数字。
+	//
+	// "unmaster" 是第五个按钮，也是唯一不是评分的一个：它把卡片从毕业态取出、放回轮转，因此
+	// 它在评分映射之前被处理，而不是被折算成某个评分。
 	Action string `json:"action,omitempty"`
+
+	// AttemptID names the submission being undone, and is only read by "unmaster": it lets the
+	// reader retract one specific attempt instead of whichever one happens to be newest.
+	//
+	// AttemptID 指名要被撤销的那次提交，只有 "unmaster" 会读它：读者因此能撤回指定的一次
+	// 作答，而不是碰巧最新的那一次。
+	AttemptID string `json:"attemptId,omitempty"`
+}
+
+// QuizMisclickReq retracts one wrong answer as a mis-tap: "I clicked the wrong row" or "I misread
+// the stem". PlanID is optional and only used to roll the plan's daily counters back; without it
+// the plan log keeps its increment, because the server will not guess which plan was meant.
+//
+// QuizMisclickReq 把一次错答作为「点错 / 看错」撤回。PlanID 可选，只用于回滚计划的当日计数；
+// 不传时计划日志保留那次增量，因为服务端不会去猜读者指的是哪个计划。
+type QuizMisclickReq struct {
+	QID       string `json:"qid"`
+	AttemptID string `json:"attemptId,omitempty"`
+	PlanID    string `json:"planId,omitempty"`
+}
+
+// QuizMisclickResp reports the retraction plus the refreshed state and card. Reverted is false when
+// there was nothing to retract (the newest attempt is a correct answer, or there is no attempt at
+// all), which is not an error: the workbench simply leaves the row alone.
+//
+// SRS is nil when the retraction removed the card entirely, i.e. when the undone answer was the
+// question's very first one.
+//
+// QuizMisclickResp 报告撤回结果，以及刷新后的状态与卡片。Reverted 为 false 表示没有可撤回的东西
+// （最新一次作答是答对的，或根本没有作答），这不是错误：工作台只是不去动那一行。
+//
+// 当撤回把卡片整个删掉时（被撤销的作答就是这道题的第一答），SRS 为 nil。
+type QuizMisclickResp struct {
+	QID       string           `json:"qid"`
+	Reverted  bool             `json:"reverted"`
+	UserState QuizUserStateDTO `json:"userState"`
+	SRS       *QuizSRSCardDTO  `json:"srs,omitempty"`
 }
 
 // QuizMetaReq updates the flags and the note of one question. Pointers distinguish "leave it
@@ -534,20 +962,31 @@ type QuizMetaReq struct {
 	IsFavorite  *bool   `json:"isFavorite"`
 	IsWrongBook *bool   `json:"isWrongBook"`
 	NoteText    *string `json:"noteText"`
+
+	// IsDup / DupOf / SimDupAllow manage the three-state duplicate marker: simDupAllow=true sets
+	// is_dup=-1, isDup=true sets 1, isDup=false sets 0.
+	//
+	// IsDup / DupOf / SimDupAllow 管理三态重复标记：simDupAllow=true 置 -1，isDup=true 置 1，
+	// isDup=false 置 0。
+	IsDup       *bool   `json:"isDup,omitempty"`
+	DupOf       *string `json:"dupOf,omitempty"`
+	SimDupAllow *bool   `json:"simDupAllow,omitempty"`
 }
 
 // QuizExamStartReq assembles a mock exam. Count and DurationMin are clamped server-side.
 //
 // QuizExamStartReq 组装一次模考。Count 与 DurationMin 由服务端夹取。
 type QuizExamStartReq struct {
-	Title       string `json:"title"`
-	Mode        string `json:"mode"`
-	Bank        string `json:"bank"`
-	SubjectID   string `json:"subjectId"`
-	ChapterID   string `json:"chapterId"`
-	QModes      []int  `json:"qModes"`
-	Count       int    `json:"count"`
-	DurationMin int    `json:"durationMin"`
+	Title       string         `json:"title"`
+	Mode        string         `json:"mode"`
+	Bank        string         `json:"bank"`
+	SubjectID   string         `json:"subjectId"`
+	ChapterID   string         `json:"chapterId"`
+	QModes      []int          `json:"qModes"`
+	Scope       *QuizPlanScope `json:"scope,omitempty"`
+	TypeStrs    []string       `json:"typeStrs,omitempty"`
+	Count       int            `json:"count"`
+	DurationMin int            `json:"durationMin"`
 }
 
 // QuizExamStartResp is the assembled paper.
@@ -715,6 +1154,14 @@ type QuizPlanBehaviorStatsDTO struct {
 	PartialCount      int `json:"partialCount"`
 	GuessedCount      int `json:"guessedCount"`
 	DirectMasterCount int `json:"directMasterCount"`
+
+	// MisclickCount is how many answers in this plan's scope the reader retracted as a mis-tap.
+	// It is reported beside the four grade counters rather than folded into them: a retracted
+	// answer is evidence about the reader's clicking, not about their knowledge.
+	//
+	// MisclickCount 是本计划范围内被读者以「点错 / 看错」撤回的作答次数。它与四档评分计数并列
+	// 而不是并入其中：被撤回的作答证明的是读者点了什么，而不是他记得什么。
+	MisclickCount int `json:"misclickCount"`
 }
 
 // QuizPlanAnalyticsDTO is the full analytics payload for one study plan.
@@ -731,6 +1178,16 @@ type QuizPlanAnalyticsDTO struct {
 	CachedAdvice string                     `json:"cachedAdvice,omitempty"`
 	AdviceDayYmd string                     `json:"adviceDayYmd,omitempty"`
 	AIEnabled    bool                       `json:"aiEnabled"`
+
+	// WindowDays is the effective trend window (14, 30, or the capped all-history span).
+	// EarliestDayYmd / EarliestStateAt / HasPreLogHistory describe pre-log history coverage.
+	//
+	// WindowDays 是趋势图的有效窗口（14、30 或封顶后的全部历史跨度）；EarliestDayYmd / EarliestStateAt /
+	// HasPreLogHistory 描述日志之前的历史覆盖情况。
+	WindowDays       int    `json:"windowDays"`
+	EarliestDayYmd   string `json:"earliestDayYmd,omitempty"`
+	EarliestStateAt  int64  `json:"earliestStateAt,omitempty"`
+	HasPreLogHistory bool   `json:"hasPreLogHistory,omitempty"`
 }
 
 // QuizPlanAIAdviceReq asks the AI coach to generate or refresh today's study advice.
@@ -833,8 +1290,15 @@ type QuizLeaderboardResp struct {
 //
 // Flags 是紧凑的标记串（如 "fuzz,overdue"）而不是列表：它每次复习只写一次，且只用于展示。
 type QuizReviewLogDTO struct {
-	ID               string  `json:"id"`
-	At               int64   `json:"at"`
+	ID string `json:"id"`
+	At int64  `json:"at"`
+	// DayYmd is the study day this row belongs to, folded in Go from `at` plus the profile's
+	// refresh hour and time zone: quiz_review_log has no day column, and adding one is out of
+	// scope, so the fold has to happen here.
+	//
+	// DayYmd 是这一行所属的学习日，由 `at` 加上账号的刷新时间与时区在 Go 侧折算：quiz_review_log 没有
+	// 日列，补列不在本期范围内，因此折叠只能在这里做。
+	DayYmd           string  `json:"dayYmd,omitempty"`
 	Source           string  `json:"source"`
 	Grade            int     `json:"grade"`
 	IsFlashback      bool    `json:"isFlashback"`
@@ -855,6 +1319,25 @@ type QuizReviewLogDTO struct {
 	ElapsedMs        int64   `json:"elapsedMs"`
 	Flags            string  `json:"flags"`
 	AlgoVer          int     `json:"algoVer"`
+
+	// AttemptID / UserChoice / ExcludedTrace / FinalExcluded are the stored M11 process data of
+	// this row (#5.7), and Retracted reports that the reader took the answer back.
+	//
+	// AttemptID / UserChoice / ExcludedTrace / FinalExcluded 是这一行存下的 M11 过程数据（#5.7），
+	// Retracted 表示读者已收回那次作答。
+	AttemptID     string                `json:"attemptId,omitempty"`
+	UserChoice    string                `json:"userChoice,omitempty"`
+	ExcludedTrace []QuizExcludedStepDTO `json:"excludedTrace,omitempty"`
+	FinalExcluded []string              `json:"finalExcluded,omitempty"`
+	Retracted     bool                  `json:"retracted,omitempty"`
+
+	// Flashbacks are the same-day re-flashes of this row's study day, folded under the day's first
+	// ordinary answer. They are nested rather than listed flat because a flashback is not a
+	// separate review: it is part of the sitting the day's first answer started.
+	//
+	// Flashbacks 是这一行所属学习日的同日回闪，折叠在当日首次普通作答之下。它们是嵌套的而不是平铺的，
+	// 因为回闪不是一次独立复习：它是当日首次作答开启的那一轮自习的一部分。
+	Flashbacks []QuizReviewLogDTO `json:"flashbacks,omitempty"`
 }
 
 // QuizSRSDetailDTO is one card plus the history behind it. CurrentR is the retrievability the
@@ -868,6 +1351,30 @@ type QuizSRSDetailDTO struct {
 	CleanStreak     int                `json:"cleanStreak"`
 	GraduatedReason string             `json:"graduatedReason,omitempty"`
 	Logs            []QuizReviewLogDTO `json:"logs"`
+
+	// FirstWrongAt / FirstWrongGrade are the first time this question was answered at or below
+	// "partial", and the grade it got then. They are written once and never overwritten, which is
+	// what makes them a stable head for the trajectory.
+	//
+	// FlashbackCount is the lifetime number of same-sitting re-flashes, as opposed to a card's
+	// per-day budget.
+	//
+	// FirstWrongAt / FirstWrongGrade 是这道题第一次被答到「部分会」及以下的时间与当时的档位。它们只写
+	// 一次、后续不覆盖，这正是它们能作为轨迹头部的原因。
+	//
+	// FlashbackCount 是终身回闪次数，与卡片的按日额度相对。
+	FirstWrongAt    int64 `json:"firstWrongAt,omitempty"`
+	FirstWrongGrade int   `json:"firstWrongGrade,omitempty"`
+	FlashbackCount  int   `json:"flashbackCount,omitempty"`
+
+	// MisclickCount is the lifetime number of answers the reader retracted as a mis-tap
+	// ("I clicked the wrong row / misread the stem"). It is separate from every other counter
+	// because a retracted answer is not a wrong answer: it never happened, and the counters it
+	// had already moved are rolled back by UndoWrongAttempt.
+	//
+	// MisclickCount 是读者以「点错 / 看错」撤回的作答次数（终身）。它刻意与其它计数分开：
+	// 被撤回的作答不是错答——它没有发生过，而它已经推动过的计数由 UndoWrongAttempt 回滚。
+	MisclickCount int `json:"misclickCount,omitempty"`
 }
 
 // QuizPlanDeferReq pushes today's overflow to tomorrow. Keep is how many cards the reader wants
@@ -911,4 +1418,707 @@ type QuizPlanForecastResp struct {
 	Days         int                      `json:"days"`
 	OverdueCount int                      `json:"overdueCount"`
 	Items        []QuizPlanForecastDayDTO `json:"items"`
+
+	// HorizonDays is the simulation window the three branches were run over. It equals Days when
+	// the caller asked for an explicit width, and is what the service chose (the deadline, or 60
+	// days) when it was left to decide.
+	//
+	// HorizonDays 是三条分支实际推演的窗口。调用方显式给出宽度时它等于 Days；由服务层决定时，它是
+	// 服务层选中的窗口（截止日，或 60 天）。
+	HorizonDays int `json:"horizonDays"`
+
+	// InObservationPeriod reports that the profile has fewer than 14 active days, so the branches
+	// are driven by the preset the reader picked instead of by their own history. Nothing is
+	// interpolated to fake a personal curve.
+	//
+	// InObservationPeriod 表示该档案的活跃日不足 14 天，因此分支由读者选中的预设驱动，而不是由他自己
+	// 的历史驱动。这里绝不插值伪造一条个人曲线。
+	InObservationPeriod bool `json:"inObservationPeriod"`
+
+	// Presets are the three cold-start baselines (easy 80% / standard 65% / stress 50%). Exactly one
+	// of them is marked Selected: the one the branches were actually run with.
+	//
+	// Presets 是三条冷启动基准（轻松 80% / 标准 65% / 承压 50%）。其中恰好一条被标记 Selected：
+	// 即分支实际使用的那一条。
+	Presets []QuizForecastPresetDTO `json:"presets,omitempty"`
+
+	// Branches are the three forward curves. They are a preview and a recommendation, never a
+	// quota: nothing here writes to the database.
+	//
+	// Branches 是三条前向曲线。它们是预览与建议，绝不是配额：这里没有任何东西写库。
+	Branches *QuizForecastBranchesDTO `json:"branches,omitempty"`
+
+	// Backpressure is the time-budget advice, present only when the last three active days show
+	// pressure. It never changes a quota by itself; the reader confirms it through
+	// POST /plans/:id/quota/apply.
+	//
+	// Backpressure 是时间预算建议，仅在最近三个活跃日都显示压力时出现。它自己绝不改配额；读者通过
+	// POST /plans/:id/quota/apply 确认它。
+	Backpressure *QuizBackpressureAdviceDTO `json:"backpressure,omitempty"`
+}
+
+// QuizForecastPresetDTO is one cold-start baseline. Key is the stable identifier the client sends
+// back (easy|standard|stress); CorrectRate is the first-learn clean-correct rate it stands for.
+//
+// QuizForecastPresetDTO 是一条冷启动基准。Key 是客户端回传的稳定标识（easy|standard|stress）；
+// CorrectRate 是它所代表的首学干净答对率。
+type QuizForecastPresetDTO struct {
+	Key         string  `json:"key"`
+	Label       string  `json:"label"`
+	CorrectRate float64 `json:"correctRate"`
+	Selected    bool    `json:"selected"`
+}
+
+// QuizForecastBranchesDTO is the optimistic / base / stress triple. Each branch is a full day-by-day
+// series over the same horizon, so the client can draw three curves without re-deriving anything.
+//
+// QuizForecastBranchesDTO 是乐观 / 基准 / 承压三条分支。每条都是同一窗口上的完整逐日序列，
+// 客户端因此无需自己推导就能画出三条曲线。
+type QuizForecastBranchesDTO struct {
+	Optimistic []QuizPlanForecastDayDTO `json:"optimistic"`
+	Base       []QuizPlanForecastDayDTO `json:"base"`
+	Stress     []QuizPlanForecastDayDTO `json:"stress"`
+}
+
+// QuizBackpressureAdviceDTO is the time-budget back-pressure suggestion (M10). DeltaNew is how many
+// new questions to give up today, DeltaReview how many reviews the freed time buys (Lambda is the
+// equal-time exchange ratio), and the averages are the Tukey-winsorized per-question costs the
+// advice was computed from.
+//
+// Reason is a ready-to-render sentence: the confirmation bar must explain itself, because a quota
+// change the reader cannot understand is a quota change they cannot trust.
+//
+// QuizBackpressureAdviceDTO 是时间预算反压建议（M10）。DeltaNew 是今天要让出的新题数，DeltaReview
+// 是让出的时间换来的复习数（Lambda 是等时长置换比），两个均值是算出该建议的 Tukey 截尾单题耗时。
+//
+// Reason 是一句可直接渲染的话：确认条必须能自我解释，因为读者看不懂的配额变更就是读者无法信任的
+// 配额变更。
+type QuizBackpressureAdviceDTO struct {
+	DeltaNew         int     `json:"deltaNew"`
+	DeltaReview      int     `json:"deltaReview"`
+	Lambda           float64 `json:"lambda"`
+	AvgNewMs         int64   `json:"avgNewMs"`
+	AvgRevMs         int64   `json:"avgRevMs"`
+	DailyBudgetP50Ms int64   `json:"dailyBudgetP50Ms"`
+	DailyBudgetP75Ms int64   `json:"dailyBudgetP75Ms"`
+	Reason           string  `json:"reason"`
+}
+
+// QuizQuotaApplyReq confirms one back-pressure adjustment. DeltaNew is the number of new questions
+// to give up and DeltaReview the number of reviews to add; Reason is stored with the snapshot so an
+// undo can say what it is undoing.
+//
+// QuizQuotaApplyReq 确认一次反压调整。DeltaNew 是让出的新题数，DeltaReview 是增加的复习数；
+// Reason 随快照一起保存，使撤销能说明它撤销的是什么。
+type QuizQuotaApplyReq struct {
+	DeltaNew    int    `json:"deltaNew"`
+	DeltaReview int    `json:"deltaReview"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+// QuizQuotaApplyResp answers a quota change or its undo with the refreshed plan, so the plan page
+// redraws its counters from this one round trip. Undone reports that the previous quota was put
+// back; PrevQuota is the snapshot that is now stored (nil once it has been consumed).
+//
+// QuizQuotaApplyResp 用刷新后的计划回答一次配额变更或它的撤销，计划页因此用这一次往返就能重绘计数。
+// Undone 表示上一份配额已被放回；PrevQuota 是当前存着的快照（被消费掉后为 nil）。
+type QuizQuotaApplyResp struct {
+	Plan      QuizPlanDTO               `json:"plan"`
+	Undone    bool                      `json:"undone,omitempty"`
+	PrevQuota *QuizPlanQuotaSnapshotDTO `json:"prevQuota,omitempty"`
+}
+
+// QuizAIDiagnosisReq asks for the personal wrong-answer diagnosis of one attempt (M11/A1 layer 2).
+// AttemptID may be empty, in which case the newest attempt of that question is diagnosed.
+//
+// QuizAIDiagnosisReq 请求某一次作答的个人错因诊断（M11/A1 第二层）。AttemptID 可为空，此时诊断该题
+// 最近一次作答。
+type QuizAIDiagnosisReq struct {
+	QID       string `json:"qid"`
+	AttemptID string `json:"attemptId,omitempty"`
+
+	// StuckPoint is the reader's own description of where they got stuck.
+	//
+	// StuckPoint 是读者自己描述的卡点。
+	StuckPoint string `json:"stuckPoint,omitempty"`
+
+	// OptionOrder is the order the client had shuffled the options into when this attempt was
+	// made. It is informational only: the server speaks the bank's own letters and answers with
+	// {{OPT:X}} placeholders, so the reader's current screen order is resolved by the client that
+	// knows it — including on a later review, where the shuffle is a different one.
+	//
+	// OptionOrder 是这次作答时客户端把选项打乱成的顺序。它只作参考：服务端只问题库自己的字母，
+	// 并以 {{OPT:X}} 占位符作答，读者此刻屏幕上的顺序由知道它的客户端还原——包括在下一次复习时，
+	// 那时打乱的结果又是另一套。
+	OptionOrder []string `json:"optionOrder,omitempty"`
+}
+
+// QuizAIDiagnosisResp is the personal diagnosis. It is visible to its owner only and is stored in
+// quiz_question_ai_diagnosis, never in the shared quiz_question_ai_explain cache.
+//
+// Features lists the objective process facts that were actually injected into the prompt (empty
+// when none applied), so the reader can see what the model was told rather than guessing.
+//
+// IsTwoChoiceMiss / ConfusedChoice / CorrectChoice report the single-choice near-miss: the reader
+// had excluded every other option and then lost the 1v1. The three are empty/false for every other
+// question type, because N_opt-2 is not a meaningful rule for a multi-select or a true/false item.
+//
+// QuizAIDiagnosisResp 是个人错因诊断。它只对本人可见，存放在 quiz_question_ai_diagnosis，绝不写进
+// 共享的 quiz_question_ai_explain 缓存。
+//
+// Features 列出真正被注入 Prompt 的客观过程事实（一条都不适用时为空），读者因此能看见模型被告知了
+// 什么，而不是去猜。
+//
+// IsTwoChoiceMiss / ConfusedChoice / CorrectChoice 报告单选「二选一惜败」：读者已排除其余所有选项，
+// 却在 1v1 中失手。其它题型这三项恒为空/false，因为 N_opt-2 对多选或判断题不是一条有意义的规则。
+type QuizAIDiagnosisResp struct {
+	QID             string   `json:"qid"`
+	AttemptID       string   `json:"attemptId,omitempty"`
+	Content         string   `json:"content"`
+	Model           string   `json:"model,omitempty"`
+	CreatedAt       int64    `json:"createdAt,omitempty"`
+	Cached          bool     `json:"cached"`
+	Features        []string `json:"features,omitempty"`
+	IsTwoChoiceMiss bool     `json:"isTwoChoiceMiss,omitempty"`
+	ConfusedChoice  string   `json:"confusedChoice,omitempty"`
+	CorrectChoice   string   `json:"correctChoice,omitempty"`
+}
+
+// QuizRelatedNoteDTO represents one related note or textbook slice for a question.
+//
+// QuizRelatedNoteDTO 表示与一道题关联的一条站内笔记或课本切片。
+type QuizRelatedNoteDTO struct {
+	Title       string `json:"title"`
+	Heading     string `json:"headingTitle"`
+	SnippetHtml string `json:"snippetHtml"`
+	TargetURL   string `json:"targetUrl"`
+}
+
+// QuizRelatedNotesResp is the payload returned by GET /api/blog/quiz/questions/:qid/related-notes.
+// Items is always initialized as an empty slice rather than null.
+//
+// QuizRelatedNotesResp 是 GET /api/blog/quiz/questions/:qid/related-notes 的响应体。
+// Items 在为空时永远初始化为空切片而非 null。
+type QuizRelatedNotesResp struct {
+	QID     string               `json:"qid"`
+	Enabled bool                 `json:"enabled"`
+	Items   []QuizRelatedNoteDTO `json:"items"`
+}
+
+// QuizCustomImportPreviewReq is the first half of a custom-bank import: the raw payload is
+// parsed once, and the browser shows what would land in the bank before committing.
+//
+// Source is "file" | "text" | "fojiao". ChunkSize 0 keeps the source's own chapters; a positive
+// value splits a chapter-less source into 第N章 (a-b) blocks of that many questions.
+// StripLeadNumber nil/true removes a leading "1." / "1、" / "(1)" from every stem.
+//
+// QuizCustomImportPreviewReq 是自定义题库导入的前半程：原始载荷只解析一次，浏览器先看到入库结果，
+// 再由读者决定是否提交。
+//
+// Source 为 "file" | "text" | "fojiao"。ChunkSize 为 0 时保留源文件自带章节；正数则把无章节的题库
+// 按每 N 题拆成「第N章 (a-b)」。StripLeadNumber 为 nil/true 时清理每题题干开头的「1.」「1、」「(1)」。
+type QuizCustomImportPreviewReq struct {
+	Source          string `json:"source"` // file | text | fojiao
+	Filename        string `json:"filename,omitempty"`
+	Name            string `json:"name,omitempty"`
+	RawText         string `json:"rawText,omitempty"`
+	FojiaoCode      string `json:"fojiaoCode,omitempty"`
+	ChunkSize       int    `json:"chunkSize,omitempty"`       // 0=不强制按题数分章，50/100 等=无章节时按N题自动拆章
+	StripLeadNumber *bool  `json:"stripLeadNumber,omitempty"` // nil/true 清理题干前 "1." 等原始序号
+}
+
+// QuizCustomTypeCountDTO is one row of a custom import's per-type breakdown.
+//
+// QuizCustomTypeCountDTO 是自定义导入按题型的统计行。
+type QuizCustomTypeCountDTO struct {
+	QMode   int    `json:"qMode"`
+	TypeStr string `json:"typeStr"`
+	Count   int    `json:"count"`
+}
+
+// QuizCustomImportPreviewResp is what a preview returns: the detected shape, the quota impact and
+// a couple of real question cards per type so the reader sees the actual result, not a summary.
+//
+// PreviewToken carries the parsed payload to the commit call, so committing never re-downloads or
+// re-parses the source.
+//
+// QuizCustomImportPreviewResp 是预览结果：识别出的格式、配额影响，以及每种题型最多两道真实题目卡片，
+// 读者看到的是实际结果而不是摘要。
+//
+// PreviewToken 把解析结果带到提交调用，因此提交时绝不重新下载或重新解析原始载荷。
+type QuizCustomImportPreviewResp struct {
+	PreviewToken   string                   `json:"previewToken"`
+	DetectedFormat string                   `json:"detectedFormat"`
+	SuggestedName  string                   `json:"suggestedName"`
+	SourceType     string                   `json:"sourceType"`
+	SourceRef      string                   `json:"sourceRef,omitempty"`
+	TotalParsed    int                      `json:"totalParsed"`
+	ValidCount     int                      `json:"validCount"`
+	SkippedCount   int                      `json:"skippedCount"`
+	Warnings       []string                 `json:"warnings"`
+	TypeBreakdown  []QuizCustomTypeCountDTO `json:"typeBreakdown"`
+	Samples        []QuizQuestionDTO        `json:"samples"`
+	Quota          QuizCustomBankQuotaDTO   `json:"quota"`
+	WouldExceed    bool                     `json:"wouldExceed"`
+}
+
+// QuizCustomImportCommitReq commits a previewed import. Name and ChunkSize may be changed here
+// without another fetch: the token already holds the parsed questions and is simply re-laid out.
+//
+// QuizCustomImportCommitReq 提交一次已预览的导入。Name 与 ChunkSize 可在此修改而无需再次拉取：
+// token 已持有解析结果，只需重新排版。
+type QuizCustomImportCommitReq struct {
+	PreviewToken    string `json:"previewToken"`
+	Name            string `json:"name,omitempty"`
+	ChunkSize       int    `json:"chunkSize,omitempty"`
+	StripLeadNumber *bool  `json:"stripLeadNumber,omitempty"`
+}
+
+// QuizCustomImportCommitResp is the committed bank plus the quota after the write.
+//
+// QuizCustomImportCommitResp 是提交后的题库与写入后的配额。
+type QuizCustomImportCommitResp struct {
+	Bank          QuizBankSummaryDTO     `json:"bank"`
+	ImportedCount int                    `json:"importedCount"`
+	Quota         QuizCustomBankQuotaDTO `json:"quota"`
+}
+
+// QuizCustomBankListResp is the reader's own banks plus the quota they consume.
+//
+// QuizCustomBankListResp 是读者自己的题库列表及所占配额。
+type QuizCustomBankListResp struct {
+	Banks []QuizBankSummaryDTO   `json:"banks"`
+	Quota QuizCustomBankQuotaDTO `json:"quota"`
+}
+
+// QuizCustomBankDeleteResp reports what a delete freed.
+//
+// QuizCustomBankDeleteResp 报告删除释放了多少配额。
+type QuizCustomBankDeleteResp struct {
+	DeletedBankKey string                 `json:"deletedBankKey"`
+	FreedCount     int                    `json:"freedCount"`
+	Quota          QuizCustomBankQuotaDTO `json:"quota"`
+}
+
+// QuizCustomBankRenameReq carries the new name for one imported bank.
+//
+// QuizCustomBankRenameReq 携带一个已导入题库的新名称。
+type QuizCustomBankRenameReq struct {
+	Name string `json:"name"`
+}
+
+// QuizCustomBankRenameResp is the renamed bank as the picker will show it.
+//
+// QuizCustomBankRenameResp 是重命名后的题库，也就是选择器接下来要显示的那一行。
+type QuizCustomBankRenameResp struct {
+	Bank QuizBankSummaryDTO `json:"bank"`
+}
+
+// ── Wave 1A: quota modes, weekly smart schedule, draw modes, retraction ────────────────
+
+// QuizTypeCountDTO is one row of a scope's per-type breakdown (#3/#21): how many questions of
+// one (qMode, typeStr) pair the scope holds. It answers "why is this plan so small" — a type
+// filter that matches nothing shows up as an empty breakdown instead of a silent zero.
+//
+// QuizTypeCountDTO 是范围按题型细分的一行（#3/#21）：范围里某个（qMode, typeStr）组合有多少题。
+// 它回答「这个计划为什么这么小」——匹配不到任何题的题型筛选会表现为空细分，而不是一个沉默的 0。
+type QuizTypeCountDTO struct {
+	QMode   int    `json:"qMode"`
+	TypeStr string `json:"typeStr"`
+	Count   int    `json:"count"`
+}
+
+// QuizFacetNodeDTO is one subject or chapter entry in the question facets response.
+//
+// QuizFacetNodeDTO 是题目分面响应中的一条学科或章节项。
+type QuizFacetNodeDTO struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Count int    `json:"count"`
+}
+
+// QuizQuestionFacetsReq asks for the available subject/chapter/type facets of a question list.
+//
+// QuizQuestionFacetsReq 请求一个题目列表可用的学科、章节与题型分面。
+type QuizQuestionFacetsReq struct {
+	Mode      string `json:"mode"`
+	Bank      string `json:"bank"`
+	SubjectID string `json:"subjectId"`
+	ChapterID string `json:"chapterId"`
+}
+
+// QuizQuestionFacetsResp is the facet set returned for the current filter.
+//
+// QuizQuestionFacetsResp 是当前筛选条件下返回的分面集合。
+type QuizQuestionFacetsResp struct {
+	Subjects []QuizFacetNodeDTO `json:"subjects"`
+	Chapters []QuizFacetNodeDTO `json:"chapters"`
+	Types    []QuizTypeCountDTO `json:"types"`
+}
+
+// QuizPlanStartPoint is the reader's chosen starting question of one subject (#10). It is only
+// honoured by the order/reverse draw modes: a random mode has no "before" to align on.
+//
+// Bank/Subject are the namespace the point belongs to, QID is the exact question, and SortOrder
+// is the bank's own order used when the client knows the position but not the qid. Direction is
+// "asc" (walk forward) or "desc" (walk backward); BeforeAction is "master" (pre-graduate the
+// completely unlearned questions before it), "defer" (hand them out after the rest of the round)
+// or "" (leave them alone).
+//
+// QuizPlanStartPoint 是读者为一个学科选定的起始题（#10）。只有 order/reverse 抽题模式会采纳它：
+// 随机模式没有可对齐的「之前」。
+//
+// Bank/Subject 是该点所属的命名空间，QID 是确切的题目，SortOrder 是题库自己的顺序（客户端知道位置
+// 但不知道 qid 时使用）。Direction 为 "asc"（向后走）或 "desc"（向前走）；BeforeAction 为
+// "master"（把前置且完全未学的题预置已掌握）、"defer"（在整轮其余部分之后再发它们）或 ""（不动）。
+type QuizPlanStartPoint struct {
+	Bank         string `json:"bank,omitempty"`
+	Subject      string `json:"subject,omitempty"`
+	Chapter      string `json:"chapter,omitempty"`
+	QID          string `json:"qid,omitempty"`
+	SortOrder    int    `json:"sortOrder,omitempty"`
+	Direction    string `json:"direction,omitempty"`
+	BeforeAction string `json:"beforeAction,omitempty"`
+}
+
+// QuizPlanPreviewStartReq asks the server to align a start point to the reading order (#10). The
+// client sends either a qid or a sort position; the answer is always the exact question the
+// reader would begin at, snapped to its shared-stem group head so a case cluster is never entered
+// in the middle.
+//
+// QuizPlanPreviewStartReq 请求服务端把一个起始点对齐到阅读顺序（#10）。客户端发 qid 或一个题序位置；
+// 回答永远是读者真正会开始的那道题，并吸附到共用题干题组的组首，使病例串绝不会从中间进入。
+type QuizPlanPreviewStartReq struct {
+	Scope     QuizPlanScope `json:"scope"`
+	QModes    []int         `json:"qModes"`
+	TypeStrs  []string      `json:"typeStrs"`
+	DrawMode  string        `json:"drawMode,omitempty"`
+	SubjectID string        `json:"subjectId,omitempty"`
+	ChapterID string        `json:"chapterId,omitempty"`
+	QID       string        `json:"qid,omitempty"`
+	SortOrder int           `json:"sortOrder,omitempty"`
+	Direction string        `json:"direction,omitempty"`
+}
+
+// QuizPlanPreviewStartResp is the aligned point plus what lies before it.
+//
+// StemHead holds the first two lines of the stem, which is what the editor shows so the reader can
+// recognise the question; PriorCount is how many questions of the same subject precede it, which is
+// what the "master the earlier ones" rule would pre-graduate.
+//
+// QuizPlanPreviewStartResp 是对齐后的起始点及其前面有什么。
+//
+// StemHead 是题干的前两行，编辑器用它让读者认出这道题；PriorCount 是同一学科里排在它前面的题数，
+// 也就是「前置预置已掌握」规则会预先毕业的数量。
+type QuizPlanPreviewStartResp struct {
+	QID            string `json:"qid"`
+	BankKey        string `json:"bankKey"`
+	SubjectID      string `json:"subjectId"`
+	SubjectName    string `json:"subjectName,omitempty"`
+	ChapterID      string `json:"chapterId"`
+	ChapterName    string `json:"chapterName,omitempty"`
+	GroupKey       string `json:"groupKey,omitempty"`
+	StemHead       string `json:"stemHead"`
+	SortOrder      int    `json:"sortOrder"`
+	PriorCount     int    `json:"priorCount"`
+	AlignedToGroup bool   `json:"alignedToGroup,omitempty"`
+	Direction      string `json:"direction"`
+}
+
+// QuizWeeklySmartDayDTO is one weekday's line of the seven-day smart schedule (#14): how many
+// study days of that weekday the profile has, the average study minutes, the resulting weight and
+// the resulting quota.
+//
+// QuizWeeklySmartDayDTO 是七日智能课表（#14）中某个星期几的一行：该档案在这个星期几有多少个学习日、
+// 平均学习分钟数、由此得到的权重与配额。
+type QuizWeeklySmartDayDTO struct {
+	Weekday    int     `json:"weekday"`
+	ActiveDays int     `json:"activeDays"`
+	TotalDays  int     `json:"totalDays"`
+	AvgMinutes float64 `json:"avgMinutes"`
+	Weight     float64 `json:"weight"`
+	Quota      int     `json:"quota"`
+}
+
+// QuizWeeklySmartDTO is the seven-day smart schedule of one plan.
+//
+// Unlocked is the cold-start gate: the feature only means something once the profile has studied
+// on at least 21 distinct days, because before that a "whose weekday is heavier" split is noise.
+// Weights are normalised to sum exactly 7.0 so multiplying today's base quota by
+// weight[today] keeps the weekly total intact.
+//
+// QuizWeeklySmartDTO 是一个计划的七日智能课表。
+//
+// Unlocked 是冷启动门：只有当档案在至少 21 个不同的日子学过，这个功能才有意义，因为在此之前
+// 「哪个星期几更重」的划分只是噪声。Weights 归一化到总和恰为 7.0，使「今日基础配额 × 今日权重」
+// 保持每周总量不变。
+type QuizWeeklySmartDTO struct {
+	Unlocked     bool                    `json:"unlocked"`
+	ActiveDays   int                     `json:"activeDays"`
+	RequiredDays int                     `json:"requiredDays"`
+	Enabled      bool                    `json:"enabled"`
+	Manual       bool                    `json:"manual"`
+	Weights      []float64               `json:"weights"`
+	Quotas       []int                   `json:"quotas"`
+	Weekday      int                     `json:"weekday"`
+	TodayWeight  float64                 `json:"todayWeight"`
+	TodayQuota   int                     `json:"todayQuota"`
+	Days         []QuizWeeklySmartDayDTO `json:"days"`
+}
+
+// QuizWeeklySmartReq writes the seven-day smart schedule (#14).
+//
+// When both weeklyWeights and weeklyQuotas arrive while weeklyManual is true, weeklyQuotas is
+// authoritative and the weights are derived from it (normalised to 7.0), because the reader edited
+// the numbers they see. A nil Enabled keeps the plan's current flag.
+//
+// QuizWeeklySmartReq 写入七日智能课表（#14）。
+//
+// 当 weeklyWeights 与 weeklyQuotas 同时到达且 weeklyManual 为真时，以 weeklyQuotas 为准并由它反推
+// 归一化（总和 7.0）的权重，因为读者编辑的是他们看到的那些数字。Enabled 为 nil 时保留计划当前开关。
+type QuizWeeklySmartReq struct {
+	WeeklyWeights []float64 `json:"weeklyWeights,omitempty"`
+	WeeklyQuotas  []int     `json:"weeklyQuotas,omitempty"`
+	WeeklyManual  *bool     `json:"weeklyManual,omitempty"`
+	Enabled       *bool     `json:"enabled,omitempty"`
+}
+
+// QuizBackpressureStreakDTO is the #13 warning state: consecutive full study days whose done
+// count stayed under 80% of that day's own quota, plus when the reader last dismissed it.
+//
+// Trigger is the JSON body of POST /plans/:id/backpressure: Ratio is the cut the reader accepts
+// (0.1..0.9 of the current quota) and Dismiss closes the warning for seven days without changing
+// anything.
+//
+// QuizBackpressureStreakDTO 是 #13 的提醒状态：连续若干个完整学习日的完成量都没达到当日配额 80%，
+// 以及读者上次关掉它的时刻。
+//
+// Trigger 是 POST /plans/:id/backpressure 的请求体：Ratio 是读者接受的削减比例（当前配额的 0.1..0.9），
+// Dismiss 则在什么都不改的前提下把提醒关闭七天。
+type QuizBackpressureStreakDTO struct {
+	ConsecutiveDays int   `json:"consecutiveDays"`
+	DismissedAt     int64 `json:"dismissedAt,omitempty"`
+	Active          bool  `json:"active"`
+}
+
+// QuizPlanRampRestartReq starts or cancels a ramp plan restart.
+//
+// QuizPlanRampRestartReq 启动或取消缓坡计划重启。
+type QuizPlanRampRestartReq struct {
+	Days           int  `json:"days"`
+	DailyReviewCap int  `json:"dailyReviewCap,omitempty"`
+	Cancel         bool `json:"cancel,omitempty"`
+}
+
+// QuizPlanRampRestartResp reports the redistributed backlog and the refreshed plan.
+//
+// QuizPlanRampRestartResp 报告重分摊的积压与刷新后的计划。
+type QuizPlanRampRestartResp struct {
+	Plan          QuizPlanDTO `json:"plan"`
+	Redistributed int         `json:"redistributed"`
+	PerDay        []int       `json:"perDay,omitempty"`
+}
+
+// QuizBackpressureTriggerReq is the body of POST /plans/:id/backpressure.
+//
+// QuizBackpressureTriggerReq 是 POST /plans/:id/backpressure 的请求体。
+type QuizBackpressureTriggerReq struct {
+	Ratio   float64 `json:"ratio,omitempty"`
+	Dismiss bool    `json:"dismiss,omitempty"`
+}
+
+// QuizBackpressureTriggerResp reports what the confirmed adjustment did.
+//
+// QuizBackpressureTriggerResp 报告已确认的调整做了什么。
+type QuizBackpressureTriggerResp struct {
+	OK              bool        `json:"ok"`
+	Ratio           float64     `json:"ratio"`
+	ConsecutiveDays int         `json:"consecutiveDays"`
+	DismissedAt     int64       `json:"dismissedAt"`
+	Plan            QuizPlanDTO `json:"plan"`
+}
+
+// QuizDailyStatsSummaryDTO is the #15 de-duplicated daily summary. Both counts are
+// COUNT(DISTINCT qid) over quiz_review_log for the current study day with retracted = 0, so
+// re-answering the same question ten times still counts once.
+//
+// QuizDailyStatsSummaryDTO 是 #15 的去重日汇总。两个计数都是对当前学习日 quiz_review_log 的
+// COUNT(DISTINCT qid) 且 retracted = 0，因此同一道题答十次仍然只算一次。
+type QuizDailyStatsSummaryDTO struct {
+	DayYmd                 string `json:"dayYmd"`
+	PlanID                 string `json:"planId,omitempty"`
+	PlanTodayUniqueDone    int    `json:"planTodayUniqueDone"`
+	ProfileTodayUniqueDone int    `json:"profileTodayUniqueDone"`
+	PlanTodayDone          int    `json:"planTodayDone"`
+	ProfileTodayDone       int    `json:"profileTodayDone"`
+}
+
+// QuizRetractReq retracts one recorded answer (Ops-1 + #12).
+//
+// Reason is "misclick" (the wrong row was tapped) or "undo_learned" (the reader pressed 「已会」 by
+// mistake). Both restore the exact pre-answer snapshot; the difference is only what the log row
+// and the counters are labelled, which is why one endpoint serves both.
+//
+// QuizRetractReq 撤回一次已记录的作答（Ops-1 + #12）。
+//
+// Reason 为 "misclick"（点错了行）或 "undo_learned"（误按「已会」）。两者都精确还原作答前的快照，
+// 差别只在日志行与计数的标签，因此同一个端点同时服务两者。
+type QuizRetractReq struct {
+	QID       string `json:"qid"`
+	AttemptID string `json:"attemptId,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	PlanID    string `json:"planId,omitempty"`
+}
+
+// QuizRetractResp is the fully restored state after a retraction.
+//
+// OK is false when there was nothing to retract (an already-retracted attempt, or a newest attempt
+// that is a correct answer), and the two restored snapshots are then simply the current ones.
+//
+// QuizRetractResp 是撤回后完全还原的状态。
+//
+// OK 为假表示没有可撤回的东西（已被撤回的作答，或最新一次是答对的），此时两个还原快照就是当前值。
+type QuizRetractResp struct {
+	OK                bool                      `json:"ok"`
+	QID               string                    `json:"qid"`
+	Reverted          bool                      `json:"reverted"`
+	Reason            string                    `json:"reason,omitempty"`
+	RestoredSRS       *QuizSRSCardDTO           `json:"restoredSrs,omitempty"`
+	RestoredUserState QuizUserStateDTO          `json:"restoredUserState"`
+	DailyStats        *QuizDailyStatsSummaryDTO `json:"dailyStats,omitempty"`
+}
+
+// QuizPlanEstimateReq is the plan editor's live scope report request (#3/#21).
+//
+// QuizPlanEstimateReq 是计划编辑器的范围实时报告请求（#3/#21）。
+type QuizPlanEstimateReq struct {
+	Scope    QuizPlanScope `json:"scope"`
+	QModes   []int         `json:"qModes"`
+	TypeStrs []string      `json:"typeStrs"`
+}
+
+// QuizPlanEstimateResp is the scope report itself: what the scope holds, how much of it is already
+// learned, and why the number is small when it is.
+//
+// ScopeHintCode is "low_scope_volume" (the scope really is tiny), "filtered_by_type" (a type
+// filter removed most of it) or "exhausted" (everything in it is already learned).
+//
+// QuizPlanEstimateResp 是范围报告本身：范围内有多少题、其中多少已学，以及数字偏小时的原因。
+//
+// ScopeHintCode 为 "low_scope_volume"（范围本身很小）、"filtered_by_type"（题型筛选滤掉了大部分）
+// 或 "exhausted"（范围内全部已学）。
+type QuizPlanEstimateResp struct {
+	Count           int                `json:"count"`
+	TotalInScope    int                `json:"totalInScope"`
+	LearnedInScope  int                `json:"learnedInScope"`
+	Unlearned       int                `json:"unlearned"`
+	ByTypeBreakdown []QuizTypeCountDTO `json:"byTypeBreakdown"`
+	ScopeHintCode   string             `json:"scopeHintCode,omitempty"`
+}
+
+// QuizFeedbackReq files one question-report (#2). BankID is the bank the question belongs to;
+// a private c_* bank is refused so the admin inbox never holds another reader's import.
+//
+// QuizFeedbackReq 提交一条题目反馈（#2）。BankID 是题目所属题库；私有 c_* 题库会被拒绝，
+// 使站主收件箱永远不会装着另一位读者导入的内容。
+type QuizFeedbackReq struct {
+	QID      string `json:"qid"`
+	BankID   string `json:"bankId,omitempty"`
+	Category string `json:"category"`
+	Detail   string `json:"detail,omitempty"`
+}
+
+// QuizFeedbackPatchReq resolves or reopens one report (#2).
+//
+// QuizFeedbackPatchReq 解决或重新打开一条反馈（#2）。
+type QuizFeedbackPatchReq struct {
+	Status       string `json:"status,omitempty"`
+	ResolvedNote string `json:"resolvedNote,omitempty"`
+}
+
+// QuizFeedbackDTO is one filed report with the question snapshots taken when it was filed, so the
+// inbox still shows what the reader saw after the bank is replaced.
+//
+// QuizFeedbackDTO 是一条已提交的反馈，附带提交时刻抓取的题目快照，使题库被替换之后收件箱仍能显示
+// 读者当时看到的内容。
+type QuizFeedbackDTO struct {
+	ID           int64  `json:"id"`
+	QID          string `json:"qid"`
+	BankID       string `json:"bankId"`
+	Category     string `json:"category"`
+	Detail       string `json:"detail"`
+	StemSnap     string `json:"stemSnap,omitempty"`
+	OptionsSnap  string `json:"optionsSnap,omitempty"`
+	AnswerSnap   string `json:"answerSnap,omitempty"`
+	Status       string `json:"status"`
+	ResolvedBy   string `json:"resolvedBy,omitempty"`
+	ResolvedNote string `json:"resolvedNote,omitempty"`
+	CreatedAt    int64  `json:"createdAt"`
+	UpdatedAt    int64  `json:"updatedAt"`
+}
+
+// QuizFeedbackListResp is one page of the inbox plus the totals the header prints.
+//
+// QuizFeedbackListResp 是收件箱的一页，以及表头要打印的合计。
+type QuizFeedbackListResp struct {
+	Items     []QuizFeedbackDTO `json:"items"`
+	Total     int               `json:"total"`
+	OpenCount int               `json:"openCount"`
+}
+
+// QuizAnnotationDTO is one anchored note on a question's rendered field
+// (quiz_question_annotations). The anchor is (field, line, startRune, endRune) inside anchorKey
+// plus the quote and the tail that follow it, so a re-rendered stem can re-find its note instead
+// of silently attaching it to the wrong words.
+//
+// This type and the table behind it are the contract Wave 1B's /annotations routes are written
+// against; the service methods live with the routes that own them.
+//
+// QuizAnnotationDTO 是题目某个渲染字段上的一条锚定批注（quiz_question_annotations）。锚点是
+// anchorKey 内的 (field, line, startRune, endRune) 加上紧随其后的 quote 与 tail，因此题干重新渲染后
+// 仍能找到自己的批注，而不是悄悄挂到错误的字上。
+//
+// 这个类型与它背后的表正是 Wave 1B 的 /annotations 路由所要对接的契约；服务方法随拥有这些路由的
+// 文件一起实现。
+type QuizAnnotationDTO struct {
+	ID        int64  `json:"id"`
+	AnchorKey string `json:"anchorKey"`
+	QID       string `json:"qid,omitempty"`
+	GroupKey  string `json:"groupKey,omitempty"`
+	Field     string `json:"field"`
+	Line      int    `json:"line"`
+	StartRune int    `json:"startRune"`
+	EndRune   int    `json:"endRune"`
+	Quote     string `json:"quote"`
+	Tail      string `json:"tail,omitempty"`
+	Color     string `json:"color"`
+	Note      string `json:"note"`
+	CreatedAt int64  `json:"createdAt"`
+	UpdatedAt int64  `json:"updatedAt"`
+}
+
+// QuizAnnotationUpsertReq creates (ID == 0) or updates one annotation.
+//
+// QuizAnnotationUpsertReq 新建（ID == 0）或更新一条批注。
+type QuizAnnotationUpsertReq struct {
+	ID        int64  `json:"id,omitempty"`
+	AnchorKey string `json:"anchorKey"`
+	QID       string `json:"qid,omitempty"`
+	GroupKey  string `json:"groupKey,omitempty"`
+	Field     string `json:"field"`
+	Line      int    `json:"line,omitempty"`
+	StartRune int    `json:"startRune,omitempty"`
+	EndRune   int    `json:"endRune,omitempty"`
+	Quote     string `json:"quote,omitempty"`
+	Tail      string `json:"tail,omitempty"`
+	Color     string `json:"color,omitempty"`
+	Note      string `json:"note,omitempty"`
+}
+
+// QuizAnnotationsResp is every annotation anchored on one key.
+//
+// QuizAnnotationsResp 是锚定在同一个键上的全部批注。
+type QuizAnnotationsResp struct {
+	AnchorKey string              `json:"anchorKey"`
+	Items     []QuizAnnotationDTO `json:"items"`
 }

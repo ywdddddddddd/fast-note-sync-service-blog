@@ -11,11 +11,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
 	"github.com/haierkeys/fast-note-sync-service/internal/dto"
+	"github.com/haierkeys/fast-note-sync-service/internal/middleware"
 	"github.com/haierkeys/fast-note-sync-service/internal/service"
 	"go.uber.org/zap"
 )
@@ -69,56 +71,190 @@ type quizAPI struct {
 func registerBlogQuizV2APIRoutes(r *gin.Engine, appContainer *app.App) {
 	h := quizAPI{app: appContainer}
 	api := r.Group("/api/blog/quiz")
+	lg := appContainer.Logger()
+	if lg == nil {
+		lg = zap.NewNop()
+	}
+	api.Use(middleware.RecoveryWithLogger(lg))
+
+	// Split route groups by payload size and latency so the global timeout and body bound do not
+	// cut off the long-lived AI requests or the 25MB custom-bank upload.
+	//
+	// 按载荷与耗时拆分路由组，避免全局超时或请求体上限掐死长耗时 AI 请求与 25MB 题库上传。
+	std := api.Group("")
+	std.Use(quizMaxBodyMiddleware(2 << 20))
+	std.Use(middleware.ContextTimeout(25 * time.Second))
+
+	upload := api.Group("")
+	upload.Use(quizMaxBodyMiddleware(quizCustomUploadLimit + (1 << 20)))
+	upload.Use(middleware.ContextTimeout(60 * time.Second))
+
+	ai := api.Group("")
+	ai.Use(quizMaxBodyMiddleware(2 << 20))
+	// 155s leaves room above ai-explain's internal 150s model budget so the route timeout never
+	// truncates a long explanation before the service's own deadline fires.
+	//
+	// 155 秒高于 ai-explain 内部 150 秒的模型预算，确保路由超时不会先于服务自身超时截断长讲解。
+	ai.Use(middleware.ContextTimeout(155 * time.Second))
 
 	// Authentication. Public by definition — it is the door.
 	// 认证。按定义就是公开的——它就是那扇门。
-	api.POST("/auth", h.auth)
-	api.POST("/logout", h.logout)
+	std.POST("/auth", h.auth)
+	std.POST("/logout", h.logout)
 
 	// Reading.
 	// 读取。
-	api.GET("/bootstrap", h.bootstrap)
-	api.GET("/tree", h.tree)
-	api.GET("/questions", h.questions)
-	api.POST("/random", h.randomQuestions)
+	std.GET("/bootstrap", h.bootstrap)
+	std.GET("/tree", h.tree)
+	std.GET("/questions", h.questions)
+	std.GET("/questions/facets", h.questionFacets)
+	std.POST("/random", h.randomQuestions)
 
 	// Shared AI explanations and the cross-profile leaderboard.
 	// 共享 AI 讲解与跨档案排行榜。
-	api.GET("/questions/ai-explain", h.getQuestionAIExplain)
-	api.POST("/questions/ai-explain", h.generateQuestionAIExplain)
-	api.GET("/leaderboard", h.leaderboard)
+	std.GET("/questions/ai-explain", h.getQuestionAIExplain)
+	ai.POST("/questions/ai-explain", h.generateQuestionAIExplain)
+	// The personal wrong-answer diagnosis (M11 layer 2). It is a separate route from ai-explain on
+	// purpose: it is per profile and per attempt, and it must never touch the shared cache.
+	//
+	// 个人错因诊断（M11 第二层）。它刻意与 ai-explain 分开：它按档案与按作答，且绝不能碰共享缓存。
+	ai.POST("/questions/ai-diagnosis", h.generateQuestionAIDiagnosis)
+	std.GET("/questions/:qid/related-notes", h.questionRelatedNotes)
+	std.GET("/leaderboard", h.leaderboard)
 
 	// Answering.
 	// 作答。
-	api.POST("/answer", h.answer)
-	api.POST("/srs/adjust", h.adjustSRS)
-	api.GET("/srs/:qid", h.srsDetail)
-	api.POST("/meta", h.meta)
-	api.POST("/prefs", h.prefs)
+	std.POST("/answer", h.answer)
+	std.POST("/answer/misclick", h.misclickAnswer)
+	// Ops-1/#12: the retraction endpoint. /answer/misclick stays as a compatibility alias because
+	// two generations of the workbench are deployed at once.
+	//
+	// Ops-1/#12：撤回端点。/answer/misclick 保留作为兼容别名，因为两代工作台同时在线上。
+	std.POST("/answer/retract", h.retractAnswer)
+	std.POST("/srs/adjust", h.adjustSRS)
+	std.GET("/srs/:qid", h.srsDetail)
+	std.POST("/meta", h.meta)
+	std.POST("/prefs", h.prefs)
+	std.PUT("/prefs", h.prefs)
 
 	// Plans.
 	// 计划。
-	api.GET("/plans", h.listPlans)
-	api.POST("/plans", h.upsertPlan)
-	api.DELETE("/plans/:id", h.deletePlan)
-	api.POST("/plans/:id/activate", h.activatePlan)
-	api.POST("/plans/estimate", h.estimatePlan)
-	api.GET("/plans/:id/queue", h.planQueue)
-	api.GET("/plans/:id/analytics", h.planAnalytics)
-	api.POST("/plans/:id/ai-advice", h.planAIAdvice)
-	api.POST("/plans/:id/defer", h.deferPlanOverflow)
-	api.GET("/plans/:id/forecast", h.planForecast)
+	std.GET("/plans", h.listPlans)
+	std.POST("/plans", h.upsertPlan)
+	std.DELETE("/plans/:id", h.deletePlan)
+	std.POST("/plans/:id/activate", h.activatePlan)
+	std.POST("/plans/estimate", h.estimatePlan)
+	std.GET("/plans/:id/queue", h.planQueue)
+	std.GET("/plans/:id/extra-group", h.planExtraGroup)
+	std.GET("/plans/:id/analytics", h.planAnalytics)
+	std.POST("/plans/:id/ramp-restart", h.planRampRestart)
+	ai.POST("/plans/:id/ai-advice", h.planAIAdvice)
+	std.POST("/plans/:id/defer", h.deferPlanOverflow)
+	std.GET("/plans/:id/forecast", h.planForecast)
+	// The two halves of M10's back-pressure: a confirmed adjustment and its one-click undo. Neither
+	// ever runs on its own — a quota the reader did not confirm is a quota they cannot trust.
+	//
+	// M10 反压的两半：已确认的调整与它的一键撤销。两者都不会自己运行——读者没有确认过的配额，
+	// 就是读者无法信任的配额。
+	std.POST("/plans/:id/quota/apply", h.applyPlanQuota)
+	std.POST("/plans/:id/quota/undo", h.undoPlanQuota)
+	// #8/#9/#10/#13/#14: the unlimited batch, the start-point preview, the seven-day schedule and
+	// the back-pressure warning.
+	//
+	// #8/#9/#10/#13/#14：无限制批次、起始点预览、七日课表与反压提醒。
+	std.POST("/plans/preview-start", h.previewPlanStart)
+	std.POST("/plans/:id/next-batch", h.nextUnlimitedBatch)
+	std.GET("/plans/:id/weekly-smart", h.getPlanWeeklySmart)
+	std.POST("/plans/:id/weekly-smart", h.savePlanWeeklySmart)
+	std.GET("/plans/:id/backpressure", h.getPlanBackpressure)
+	std.POST("/plans/:id/backpressure", h.triggerPlanBackpressure)
+
+	// #2: the question-report inbox. GET ?scope=admin aggregates every profile and requires the
+	// owner passphrase; the default scope returns only this reader's own reports.
+	//
+	// #2：题目反馈收件箱。GET ?scope=admin 跨全部档案聚合并要求站主口令；默认视图只返回这位读者自己的反馈。
+	std.GET("/feedback", h.listFeedback)
+	std.POST("/feedback", h.submitFeedback)
+	std.PATCH("/feedback/:id", h.patchFeedback)
+
+	// WORKER_B_HOOK_ROUTES — Wave 1B mounts /annotations here.
+	std.GET("/annotations", h.listAnnotations)
+	std.POST("/annotations", h.upsertAnnotation)
+	std.PATCH("/annotations/:id", h.patchAnnotation)
+	std.DELETE("/annotations/:id", h.deleteAnnotation)
 
 	// Mock exams.
 	// 模拟考场。
-	api.POST("/exam/start", h.startExam)
-	api.POST("/exam/submit", h.submitExam)
-	api.GET("/exam/history", h.examHistory)
+	std.POST("/exam/start", h.startExam)
+	std.POST("/exam/submit", h.submitExam)
+	std.GET("/exam/history", h.examHistory)
 
 	// Legacy migration and export.
 	// 旧数据迁移与导出。
-	api.POST("/migrate-local", h.migrateLocal)
-	api.GET("/export/markdown", h.exportMarkdown)
+	std.POST("/migrate-local", h.migrateLocal)
+	std.GET("/export/markdown", h.exportMarkdown)
+
+	// The reader's own imported banks. They are private by construction: every handler resolves the
+	// profile first, and the service scopes each query to that profile.
+	//
+	// 读者自己导入的题库。它们按构造就是私有的：每个处理器都先解析档案，而服务把每条查询都
+	// 限定到那个档案。
+	std.GET("/custom-banks", h.listCustomBanks)
+	upload.POST("/custom-banks/preview", h.previewCustomBank)
+	upload.POST("/custom-banks/import", h.commitCustomBankImport)
+	std.DELETE("/custom-banks/:bankKey", h.deleteCustomBank)
+	// Renaming is offered on both verbs because two generations of the picker are deployed at
+	// once: the older one sends PUT for an edit, the newer one sends PATCH for a partial update.
+	//
+	// 重命名同时挂在两个动词上，因为两代选择器同时在线上：旧的那代编辑时发 PUT，
+	// 新的那代局部更新时发 PATCH。
+	std.PATCH("/custom-banks/:bankKey", h.renameCustomBank)
+	std.PUT("/custom-banks/:bankKey", h.renameCustomBank)
+
+	// P2 游客进度导入（独立 10MB 请求体上限，避免被 std 的 2MB 拦截）。
+	guestImport := api.Group("")
+	guestImport.Use(quizMaxBodyMiddleware(guestImportBodyLimit))
+	guestImport.Use(middleware.ContextTimeout(60 * time.Second))
+	guestImport.POST("/import-guest-progress", h.importGuestProgress)
+
+	registerBlogQuizV2GuestAPIRoutes(r, appContainer)
+}
+
+// quizMaxBodyMiddleware wraps the request body with http.MaxBytesReader so oversized payloads fail
+// with *http.MaxBytesError instead of being buffered without bound.
+//
+// quizMaxBodyMiddleware 为请求体套上 http.MaxBytesReader，使超大载荷返回 *http.MaxBytesError
+// 而不是被无界读入内存。
+func quizMaxBodyMiddleware(limit int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request != nil && c.Request.Body != nil && limit > 0 {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+		}
+		c.Next()
+	}
+}
+
+// bindQuizJSON decodes a JSON body and writes the private error response on failure: 413 when the
+// body exceeds the route group's limit, 400 otherwise. An empty body is tolerated when allowEOF is
+// true.
+//
+// bindQuizJSON 解码 JSON 请求体并在失败时写出私有错误响应：请求体超限返回 413，其他失败返回 400。
+// allowEOF 为 true 时容忍空请求体。
+func bindQuizJSON(c *gin.Context, dst any, allowEOF bool) bool {
+	err := c.ShouldBindJSON(dst)
+	if err == nil {
+		return true
+	}
+	if allowEOF && errors.Is(err, io.EOF) {
+		return true
+	}
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		quizFail(c, http.StatusRequestEntityTooLarge, "请求体超过大小限制")
+		return false
+	}
+	quizFail(c, http.StatusBadRequest, "请求格式不正确")
+	return false
 }
 
 // quizJSON writes one private JSON response.
@@ -204,8 +340,7 @@ func (h quizAPI) auth(c *gin.Context) {
 		Passphrase string `json:"passphrase"`
 		Next       string `json:"next"`
 	}
-	if err := c.ShouldBindJSON(&in); err != nil {
-		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+	if !bindQuizJSON(c, &in, false) {
 		return
 	}
 	next := safeStudyNext(in.Next)
@@ -338,6 +473,36 @@ func (h quizAPI) questions(c *gin.Context) {
 	quizJSON(c, http.StatusOK, out)
 }
 
+// questionFacets returns the subject, chapter and type facets available for the current filter.
+//
+// questionFacets 返回当前筛选条件下可用的学科、章节与题型分面。
+func (h quizAPI) questionFacets(c *gin.Context) {
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	if !quizFacetsLimiter.allow(c.ClientIP()) {
+		quizFail(c, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
+		return
+	}
+	req := dto.QuizQuestionFacetsReq{
+		Mode:      strings.TrimSpace(c.Query("mode")),
+		Bank:      strings.TrimSpace(c.Query("bank")),
+		SubjectID: strings.TrimSpace(c.Query("subject_id")),
+		ChapterID: strings.TrimSpace(c.Query("chapter_id")),
+	}
+	resp, err := svc.QuestionFacets(c.Request.Context(), profileID, req)
+	if err != nil {
+		h.internal(c, "questions/facets", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, resp)
+}
+
 // answer records one objective judgement or one subjective self-rating.
 // answer 记录一次客观判分或一次主观自评。
 func (h quizAPI) answer(c *gin.Context) {
@@ -353,13 +518,40 @@ func (h quizAPI) answer(c *gin.Context) {
 		return
 	}
 	var in dto.QuizAnswerReq
-	if err := c.ShouldBindJSON(&in); err != nil {
-		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+	if !bindQuizJSON(c, &in, false) {
 		return
 	}
 	out, err := svc.SubmitAnswer(c.Request.Context(), profileID, in)
 	if err != nil {
 		h.internal(c, "answer", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// misclickAnswer retracts one wrong answer as a mis-tap, so a click on the wrong row or a misread
+// stem stops counting against the reader.
+//
+// misclickAnswer 把一次错答作为「点错 / 看错」撤回，使点错行或看错题不再记在读者头上。
+func (h quizAPI) misclickAnswer(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	var in dto.QuizMisclickReq
+	if !bindQuizJSON(c, &in, false) {
+		return
+	}
+	out, err := svc.UndoWrongAttempt(c.Request.Context(), profileID, in)
+	if err != nil {
+		h.internal(c, "answer/misclick", err)
 		return
 	}
 	quizJSON(c, http.StatusOK, out)
@@ -380,8 +572,7 @@ func (h quizAPI) adjustSRS(c *gin.Context) {
 		return
 	}
 	var in dto.QuizSRSAdjustReq
-	if err := c.ShouldBindJSON(&in); err != nil {
-		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+	if !bindQuizJSON(c, &in, false) {
 		return
 	}
 	out, err := svc.AdjustSRS(c.Request.Context(), profileID, in)
@@ -434,8 +625,7 @@ func (h quizAPI) meta(c *gin.Context) {
 		return
 	}
 	var in dto.QuizMetaReq
-	if err := c.ShouldBindJSON(&in); err != nil {
-		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+	if !bindQuizJSON(c, &in, false) {
 		return
 	}
 	out, err := svc.UpdateMeta(c.Request.Context(), profileID, in)
@@ -471,8 +661,7 @@ func (h quizAPI) prefs(c *gin.Context) {
 		return
 	}
 	var in dto.QuizUserPrefs
-	if err := c.ShouldBindJSON(&in); err != nil {
-		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+	if !bindQuizJSON(c, &in, false) {
 		return
 	}
 	if err := svc.SavePrefs(c.Request.Context(), profileID, in); err != nil {
@@ -526,8 +715,7 @@ func (h quizAPI) upsertPlan(c *gin.Context) {
 		return
 	}
 	var in dto.QuizPlanUpsertReq
-	if err := c.ShouldBindJSON(&in); err != nil {
-		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+	if !bindQuizJSON(c, &in, false) {
 		return
 	}
 	out, err := svc.UpsertPlan(c.Request.Context(), profileID, in)
@@ -591,24 +779,20 @@ func (h quizAPI) estimatePlan(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if _, ok := h.profile(c, svc); !ok {
+	profileID, ok := h.profile(c, svc)
+	if !ok {
 		return
 	}
-	var in struct {
-		Scope    dto.QuizPlanScope `json:"scope"`
-		QModes   []int             `json:"qModes"`
-		TypeStrs []string          `json:"typeStrs"`
-	}
-	if err := c.ShouldBindJSON(&in); err != nil {
-		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+	var req dto.QuizPlanEstimateReq
+	if !bindQuizJSON(c, &req, false) {
 		return
 	}
-	count, err := svc.EstimatePlanScope(c.Request.Context(), in.Scope, in.QModes, in.TypeStrs)
+	resp, err := svc.EstimatePlanScopeReport(c.Request.Context(), profileID, req)
 	if err != nil {
 		h.internal(c, "plans/estimate", err)
 		return
 	}
-	quizJSON(c, http.StatusOK, gin.H{"count": count})
+	quizJSON(c, http.StatusOK, resp)
 }
 
 // planQueue returns today's queue for one plan.
@@ -632,9 +816,65 @@ func (h quizAPI) planQueue(c *gin.Context) {
 	if !ok {
 		return
 	}
-	out, err := svc.GetPlanQueueByKind(c.Request.Context(), profileID, c.Param("id"), c.Query("kind"))
+	exclude := quizQIDList(c.Query("exclude"), quizQueueExcludeMax)
+	out, err := svc.GetPlanQueueByKindExclude(c.Request.Context(), profileID, c.Param("id"), c.Query("kind"), exclude)
 	if err != nil {
 		h.internal(c, "plans/queue", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// planExtraGroup draws one extra group of new questions (temporarily breaking through today's
+// new-question quota) for one plan. An absent, non-numeric or non-positive ?size= travels as 0
+// so the service applies the reader's extraGroupSize preference (default 10, clamped 5..20).
+//
+// planExtraGroup 为某个计划抽取一组加餐新题（临时突破今日新学配额）。缺失、非数字或非正的
+// ?size= 以 0 传下去，由服务端采用读者的 extraGroupSize 偏好（默认 10，夹取 5..20）。
+func (h quizAPI) planExtraGroup(c *gin.Context) {
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	size := quizIntParam(c.Query("size"))
+	if size <= 0 {
+		size = 0
+	}
+	out, err := svc.GetPlanExtraGroup(c.Request.Context(), profileID, c.Param("id"), size)
+	if err != nil {
+		h.internal(c, "plans/extra-group", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// planRampRestart redistributes overdue cards across a 3/5/7-day ramp, or cancels an active ramp
+// when the body carries cancel=true.
+//
+// planRampRestart 把逾期卡片匀散到 3/5/7 天缓坡中，或在请求体带 cancel=true 时取消当前缓坡。
+func (h quizAPI) planRampRestart(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	var in dto.QuizPlanRampRestartReq
+	if !bindQuizJSON(c, &in, true) {
+		return
+	}
+	out, err := svc.RampPlanRestart(c.Request.Context(), profileID, c.Param("id"), in)
+	if err != nil {
+		h.internal(c, "plans/ramp-restart", err)
 		return
 	}
 	quizJSON(c, http.StatusOK, out)
@@ -659,8 +899,7 @@ func (h quizAPI) randomQuestions(c *gin.Context) {
 		Count:        20,
 		PreferUndone: true,
 	}
-	if err := c.ShouldBindJSON(&in); err != nil && !errors.Is(err, io.EOF) {
-		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+	if !bindQuizJSON(c, &in, true) {
 		return
 	}
 	out, err := svc.RandomQuestions(c.Request.Context(), profileID, in)
@@ -683,7 +922,8 @@ func (h quizAPI) planAnalytics(c *gin.Context) {
 	if !ok {
 		return
 	}
-	out, err := svc.GetPlanAnalytics(c.Request.Context(), profileID, c.Param("id"))
+	days := quizAnalyticsDaysParam(c.Query("days"))
+	out, err := svc.GetPlanAnalyticsWindow(c.Request.Context(), profileID, c.Param("id"), days)
 	if err != nil {
 		if errors.Is(err, service.ErrQuizPlanNotFound) {
 			quizFail(c, http.StatusNotFound, "学习计划不存在")
@@ -696,15 +936,48 @@ func (h quizAPI) planAnalytics(c *gin.Context) {
 	quizJSON(c, http.StatusOK, out)
 }
 
-// The forecast horizon the home screen asks for by default, and the widest one it may ask for.
+// quizAnalyticsDefaultDays is the trend window when ?days= is absent or unparsable.
+//
+// quizAnalyticsDefaultDays 是 ?days= 缺失或不可解析时的默认趋势窗口。
+const quizAnalyticsDefaultDays = 14
+
+// quizAnalyticsDaysParam parses the optional ?days= window for GET /plans/:id/analytics.
+// 0 means "all history" (the service caps it at 365 days); any positive integer is forwarded
+// and clamped by the service; anything else falls back to the 14-day default.
+//
+// quizAnalyticsDaysParam 解析 GET /plans/:id/analytics 的可选 ?days= 窗口。
+// 0 表示全部历史（服务端封顶 365 天）；任何正整数原样交给服务端夹取；其余值回退 14 天默认。
+func quizAnalyticsDaysParam(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return quizAnalyticsDefaultDays
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return quizAnalyticsDefaultDays
+	}
+	return n
+}
+
+// The forecast horizon the home screen falls back to, and the widest one it may ask for.
+//
 // The clamp lives here rather than in the service because it protects the query, not the schedule:
 // a hand-written ?days=100000 is a way to make the server count a hundred thousand days.
 //
-// 首页默认索取的预测区间，以及它最多能索取多宽。夹取放在这里而不是服务层，因为它保护的是查询
-// 而不是调度：一个手写的 ?days=100000 就是让服务端去数十万天的方法。
+// The default is *not* applied here: when the caller sends no width, 0 travels to the service,
+// which owns the deadline rule (deadline → remaining days, otherwise 60). Duplicating that rule in
+// the router is how the two would drift apart.
+//
+// 首页回退的预测区间，以及它最多能索取多宽。
+//
+// 夹取放在这里而不是服务层，因为它保护的是查询而不是调度：一个手写的 ?days=100000 就是让服务端去数
+// 十万天的方法。
+//
+// 默认值刻意不在这里应用：调用方没有给宽度时，0 会传到服务层，而截止日规则（有截止日 → 剩余天数，
+// 否则 60）由服务层拥有。在路由里再写一遍那条规则，正是两者开始漂移的方式。
 const (
-	quizForecastDefaultDays = 14
-	quizForecastMaxDays     = 30
+	quizForecastDefaultDays = 60
+	quizForecastMaxDays     = 90
 )
 
 // deferPlanOverflow pushes today's overflow to tomorrow and answers with the refreshed plan.
@@ -730,8 +1003,7 @@ func (h quizAPI) deferPlanOverflow(c *gin.Context) {
 		return
 	}
 	var in dto.QuizPlanDeferReq
-	if err := c.ShouldBindJSON(&in); err != nil && !errors.Is(err, io.EOF) {
-		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+	if !bindQuizJSON(c, &in, true) {
 		return
 	}
 	out, err := svc.DeferPlanOverflow(c.Request.Context(), profileID, c.Param("id"), in.Keep)
@@ -742,9 +1014,15 @@ func (h quizAPI) deferPlanOverflow(c *gin.Context) {
 	quizJSON(c, http.StatusOK, out)
 }
 
-// planForecast returns the day-by-day review load of one plan, ?days= wide (default 14, capped 30).
+// planForecast returns the day-by-day review load of one plan, ?days= wide (1..90).
 //
-// planForecast 返回某个计划逐日的复习负荷，宽度由 ?days= 决定（默认 14，上限 30）。
+// A missing or zero ?days= is passed through as 0: the service then picks the plan's deadline or the
+// 60-day fallback. A value above the ceiling is clamped, because the ceiling protects the query.
+//
+// planForecast 返回某个计划逐日的复习负荷，宽度由 ?days= 决定（1..90）。
+//
+// 缺失或为 0 的 ?days= 以 0 传下去：服务层随后选择计划的截止日或 60 天兜底。超过上限的值被夹住，
+// 因为上限保护的是查询。
 func (h quizAPI) planForecast(c *gin.Context) {
 	svc, ok := h.service(c)
 	if !ok {
@@ -755,8 +1033,8 @@ func (h quizAPI) planForecast(c *gin.Context) {
 		return
 	}
 	days := quizIntParam(c.Query("days"))
-	if days <= 0 {
-		days = quizForecastDefaultDays
+	if days < 0 {
+		days = 0
 	}
 	if days > quizForecastMaxDays {
 		days = quizForecastMaxDays
@@ -764,6 +1042,69 @@ func (h quizAPI) planForecast(c *gin.Context) {
 	out, err := svc.GetPlanForecast(c.Request.Context(), profileID, c.Param("id"), days)
 	if err != nil {
 		h.internal(c, "plans/forecast", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// applyPlanQuota writes one confirmed back-pressure adjustment and answers with the refreshed plan.
+//
+// applyPlanQuota 写入一次已确认的反压调整，并回答刷新后的计划。
+func (h quizAPI) applyPlanQuota(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	var in dto.QuizQuotaApplyReq
+	if !bindQuizJSON(c, &in, false) {
+		return
+	}
+	out, err := svc.ApplyPlanQuota(c.Request.Context(), profileID, c.Param("id"), in)
+	if err != nil {
+		msg := err.Error()
+		switch {
+		case strings.Contains(msg, "damping limit"), strings.Contains(msg, "must not be negative"), strings.Contains(msg, "required"):
+			quizFail(c, http.StatusBadRequest, "配额调整幅度不合法")
+			return
+		case strings.Contains(msg, "not found"):
+			quizFail(c, http.StatusNotFound, "学习计划不存在")
+			return
+		}
+		h.internal(c, "plans/quota/apply", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// undoPlanQuota restores the quota pair replaced by the last adjustment.
+//
+// undoPlanQuota 恢复上一次调整所替换的配额对。
+func (h quizAPI) undoPlanQuota(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	out, err := svc.UndoPlanQuota(c.Request.Context(), profileID, c.Param("id"))
+	if err != nil {
+		if strings.Contains(err.Error(), "not found") {
+			quizFail(c, http.StatusNotFound, "学习计划不存在")
+			return
+		}
+		h.internal(c, "plans/quota/undo", err)
 		return
 	}
 	quizJSON(c, http.StatusOK, out)
@@ -806,11 +1147,38 @@ var quizAIAdviceLimiter = &quizAdviceRateLimiter{
 	now:  time.Now,
 }
 
+// quizAIExplainLimiter guards POST /questions/ai-explain independently from the diagnosis
+// endpoint: one explanation is a two-stage model call, so exhausting it must never block a
+// diagnosis request (and vice versa).
+//
+// quizAIExplainLimiter 独立保护 POST /questions/ai-explain，与错因诊断互不占用预算：
+// 一次讲解是两段模型调用，耗尽其预算绝不应连带阻断诊断请求（反之亦然）。
+var quizAIExplainLimiter = &quizAdviceRateLimiter{
+	hits:   map[string][]time.Time{},
+	now:    time.Now,
+	window: quizQuestionAIExplainWindow,
+	limit:  quizQuestionAIExplainLimit,
+}
+
+// quizQuestionAILimiter is dedicated to POST /questions/ai-diagnosis.
+//
+// quizQuestionAILimiter 专用于 POST /questions/ai-diagnosis。
 var quizQuestionAILimiter = &quizAdviceRateLimiter{
 	hits:   map[string][]time.Time{},
 	now:    time.Now,
 	window: quizQuestionAIExplainWindow,
 	limit:  quizQuestionAIExplainLimit,
+}
+
+// quizFacetsLimiter caps per-IP cascading facet requests so rapid filter sweeps never
+// hammer SQLite aggregations.
+//
+// quizFacetsLimiter 限制按 IP 的级联分面查询速率，避免高频刷筛选接口持续打穿 SQLite 聚合。
+var quizFacetsLimiter = &quizAdviceRateLimiter{
+	hits:   map[string][]time.Time{},
+	now:    time.Now,
+	window: time.Minute,
+	limit:  120,
 }
 
 func (l *quizAdviceRateLimiter) allow(ip string) bool {
@@ -926,8 +1294,7 @@ func (h quizAPI) planAIAdvice(c *gin.Context) {
 		return
 	}
 	var in dto.QuizPlanAIAdviceReq
-	if err := c.ShouldBindJSON(&in); err != nil && !errors.Is(err, io.EOF) {
-		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+	if !bindQuizJSON(c, &in, true) {
 		return
 	}
 	if !quizAIAdviceLimiter.allow(c.ClientIP()) {
@@ -1048,8 +1415,7 @@ func (h quizAPI) generateQuestionAIExplain(c *gin.Context) {
 		return
 	}
 	var in dto.QuizQuestionAIExplainReq
-	if err := c.ShouldBindJSON(&in); err != nil {
-		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+	if !bindQuizJSON(c, &in, false) {
 		return
 	}
 	qid := strings.TrimSpace(in.QID)
@@ -1065,12 +1431,18 @@ func (h quizAPI) generateQuestionAIExplain(c *gin.Context) {
 	writeSSE := func(writeMu *sync.Mutex) func(service.QuizAIExplainEvent) {
 		flusher, canFlush := c.Writer.(http.Flusher)
 		w := c.Writer
+		rc := http.NewResponseController(c.Writer)
 		return func(ev service.QuizAIExplainEvent) {
 			payload, err := json.Marshal(ev)
 			if err != nil {
 				return
 			}
 			writeMu.Lock()
+			// Ops-1: renew the per-write deadline so a long model stream never trips the
+			// server's global 60s write timeout while frames are still flowing.
+			//
+			// Ops-1：每次写帧前续期写截止时间，使长模型流在仍有帧流动时不会撞上服务器全局 60 秒写超时。
+			_ = rc.SetWriteDeadline(time.Now().Add(45 * time.Second))
 			_, _ = w.Write([]byte("data: "))
 			_, _ = w.Write(payload)
 			_, _ = w.Write([]byte("\n\n"))
@@ -1103,7 +1475,7 @@ func (h quizAPI) generateQuestionAIExplain(c *gin.Context) {
 		return
 	}
 
-	if !quizQuestionAILimiter.allow(c.ClientIP()) {
+	if !quizAIExplainLimiter.allow(c.ClientIP()) {
 		quizFail(c, http.StatusTooManyRequests, "AI 讲解请求过于频繁，请稍后再试")
 		return
 	}
@@ -1121,7 +1493,12 @@ func (h quizAPI) generateQuestionAIExplain(c *gin.Context) {
 	defer cancel()
 
 	if wantStream {
-		if _, err := svc.GetQuestionByID(ctx, qid); err != nil {
+		// Profile-scoped existence check: custom-bank questions (c_*) belong to their owner only,
+		// so a foreign qid answers 404 before any SSE headers are written.
+		//
+		// 按档案校验题目存在：自定义题库题目（c_*）只属于其主人，因此他人的 qid 在写出任何 SSE
+		// 头之前就回答 404。
+		if _, err := svc.GetQuestionByIDForProfile(ctx, profileID, qid); err != nil {
 			if errors.Is(err, service.ErrQuizQuestionNotFound) {
 				quizFail(c, http.StatusNotFound, "题目不存在")
 				return
@@ -1132,7 +1509,25 @@ func (h quizAPI) generateQuestionAIExplain(c *gin.Context) {
 		var writeMu sync.Mutex
 		startSSEHeaders()
 		emit := writeSSE(&writeMu)
-		if _, err := svc.GetOrGenerateQuestionAIExplainStream(callCtx, routes, qid, profileID, selfVerify, emit); err != nil {
+		var drained atomic.Bool
+		stopDrain := make(chan struct{})
+		defer close(stopDrain)
+		if drainCh := blogAudioDrainSignal(); drainCh != nil {
+			go func() {
+				select {
+				case <-drainCh:
+					if drained.CompareAndSwap(false, true) {
+						cancel()
+					}
+				case <-stopDrain:
+				}
+			}()
+		}
+		if _, err := svc.GetOrGenerateQuestionAIExplainStreamForProfile(callCtx, routes, profileID, qid, selfVerify, emit); err != nil {
+			if drained.Load() {
+				emit(service.QuizAIExplainEvent{Type: "error", Message: "服务正在停机，请稍后重试"})
+				return
+			}
 			if lg := h.app.Logger(); lg != nil {
 				lg.Warn("quiz ai explain stream failed",
 					zap.String("qid", qid), zap.String("error", err.Error()))
@@ -1142,7 +1537,7 @@ func (h quizAPI) generateQuestionAIExplain(c *gin.Context) {
 		return
 	}
 
-	resp, err := svc.GetOrGenerateQuestionAIExplain(callCtx, routes, qid, profileID, selfVerify)
+	resp, err := svc.GetOrGenerateQuestionAIExplainForProfile(callCtx, routes, profileID, qid, selfVerify)
 	if err != nil {
 		if errors.Is(err, service.ErrQuizQuestionNotFound) {
 			quizFail(c, http.StatusNotFound, "题目不存在")
@@ -1156,6 +1551,214 @@ func (h quizAPI) generateQuestionAIExplain(c *gin.Context) {
 		return
 	}
 	quizJSON(c, http.StatusOK, resp)
+}
+
+// generateQuestionAIDiagnosis generates (or serves) the personal wrong-answer diagnosis of one
+// attempt. It is the second AI layer and shares nothing with the explanation cache above.
+//
+// Contract:
+//
+//	POST /api/blog/quiz/questions/ai-diagnosis
+//	body  {"qid":"...","attemptId":"..."}     attemptId 可省略（取该题最近一次作答）
+//	JSON  200 -> dto.QuizAIDiagnosisResp
+//	SSE   200 -> data: {"type":"stage"|"thinking"|"delta"|"done"|"error", ...}
+//	400   -> 这次作答不需要诊断（干净答对）或没有可诊断的作答
+//
+// Streaming is chosen the same way ai-explain chooses it: ?stream=1 or Accept: text/event-stream.
+// A cache hit is answered before the rate limiter is consulted, because a hit costs no tokens and
+// the second reader of the same attempt must not wait behind the first one's budget.
+//
+// generateQuestionAIDiagnosis 生成（或提供）某次作答的个人错因诊断。它是第二层 AI，与上面的讲解缓存
+// 不共享任何东西。
+//
+// 契约：
+//
+//	POST /api/blog/quiz/questions/ai-diagnosis
+//	body  {"qid":"...","attemptId":"..."}     attemptId 可省略（取该题最近一次作答）
+//	JSON  200 -> dto.QuizAIDiagnosisResp
+//	SSE   200 -> data: {"type":"stage"|"thinking"|"delta"|"done"|"error", ...}
+//	400   -> 这次作答不需要诊断（干净答对）或没有可诊断的作答
+//
+// 流式与否与 ai-explain 用同样的方式决定：?stream=1 或 Accept: text/event-stream。缓存命中在限流之前
+// 回答，因为命中不消耗 token，而同一次作答的第二位读者不该排在第一位的预算后面。
+func (h quizAPI) generateQuestionAIDiagnosis(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	var in dto.QuizAIDiagnosisReq
+	if !bindQuizJSON(c, &in, false) {
+		return
+	}
+	qid := strings.TrimSpace(in.QID)
+	if qid == "" {
+		quizFail(c, http.StatusBadRequest, "缺少题目 ID")
+		return
+	}
+
+	rawStream := strings.TrimSpace(c.Query("stream"))
+	wantStream := rawStream == "1" || strings.EqualFold(rawStream, "true") ||
+		strings.Contains(strings.ToLower(c.GetHeader("Accept")), "text/event-stream")
+
+	ctx := c.Request.Context()
+	if cached, found, err := svc.AIDiagnosisCachedWithStuck(ctx, profileID, in, in.StuckPoint); err != nil {
+		h.internal(c, "questions/ai-diagnosis", err)
+		return
+	} else if found {
+		if wantStream {
+			startQuizSSE(c)
+			emitQuizSSE(c, &sync.Mutex{}, service.QuizAIExplainEvent{Type: "done", Resp: &dto.QuizQuestionAIExplainResp{
+				QID: cached.QID, Content: cached.Content, Model: cached.Model, Cached: true,
+				CreatedAt: cached.CreatedAt,
+			}, Diag: cached})
+			return
+		}
+		quizJSON(c, http.StatusOK, cached)
+		return
+	}
+
+	if !quizQuestionAILimiter.allow(c.ClientIP()) {
+		quizFail(c, http.StatusTooManyRequests, "AI 诊断请求过于频繁，请稍后再试")
+		return
+	}
+	routes := quizAIRoutes(h.app)
+	if len(routes) == 0 {
+		quizFail(c, http.StatusServiceUnavailable, "AI 线路尚未配置")
+		return
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	defer cancel()
+
+	if wantStream {
+		startQuizSSE(c)
+		var writeMu sync.Mutex
+		emit := func(ev service.QuizAIExplainEvent) { emitQuizSSE(c, &writeMu, ev) }
+		var drained atomic.Bool
+		stopDrain := make(chan struct{})
+		defer close(stopDrain)
+		if drainCh := blogAudioDrainSignal(); drainCh != nil {
+			go func() {
+				select {
+				case <-drainCh:
+					if drained.CompareAndSwap(false, true) {
+						cancel()
+					}
+				case <-stopDrain:
+				}
+			}()
+		}
+		if _, err := svc.StreamQuestionAIDiagnosisWithStuck(callCtx, routes, profileID, in, in.StuckPoint, emit); err != nil {
+			if drained.Load() {
+				emit(service.QuizAIExplainEvent{Type: "error", Message: "服务正在停机，请稍后重试"})
+				return
+			}
+			if errors.Is(err, service.ErrQuizAIDiagnosisNoAttempt) ||
+				errors.Is(err, service.ErrQuizAIDiagnosisNotApplicable) {
+				emit(service.QuizAIExplainEvent{Type: "error", Message: "这次作答不需要错因诊断"})
+				return
+			}
+			if lg := h.app.Logger(); lg != nil {
+				lg.Warn("quiz ai diagnosis stream failed",
+					zap.String("qid", qid), zap.String("error", err.Error()))
+			}
+			emit(service.QuizAIExplainEvent{Type: "error", Message: "AI 错因诊断生成失败，请稍后重试"})
+		}
+		return
+	}
+
+	resp, err := svc.GetOrGenerateAIDiagnosisWithStuck(callCtx, routes, profileID, in, in.StuckPoint)
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrQuizAIDiagnosisNoAttempt):
+			quizFail(c, http.StatusBadRequest, "没有可诊断的作答，请先作答一次")
+			return
+		case errors.Is(err, service.ErrQuizAIDiagnosisNotApplicable):
+			quizFail(c, http.StatusBadRequest, "这次作答答对了，不需要错因诊断")
+			return
+		case errors.Is(err, service.ErrQuizQuestionNotFound):
+			quizFail(c, http.StatusNotFound, "题目不存在")
+			return
+		}
+		if lg := h.app.Logger(); lg != nil {
+			lg.Warn("quiz ai diagnosis failed",
+				zap.String("qid", qid), zap.String("error", err.Error()))
+		}
+		quizFail(c, http.StatusBadGateway, "AI 错因诊断生成失败，请稍后重试")
+		return
+	}
+	quizJSON(c, http.StatusOK, resp)
+}
+
+// questionRelatedNotes returns related notes or textbook slices for a question (or enabled:false when off).
+//
+// questionRelatedNotes 返回一道题的关联笔记或课本切片（关闭时直接返回 enabled:false 与空列表）。
+func (h quizAPI) questionRelatedNotes(c *gin.Context) {
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	qid := strings.TrimSpace(c.Param("qid"))
+	if qid == "" {
+		quizFail(c, http.StatusBadRequest, "缺少题目 ID")
+		return
+	}
+	out, err := svc.GetQuestionRelatedNotes(c.Request.Context(), profileID, qid)
+	if err != nil {
+		if errors.Is(err, service.ErrQuizQuestionNotFound) {
+			quizFail(c, http.StatusNotFound, "题目不存在")
+			return
+		}
+		h.internal(c, "questions/related-notes", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// startQuizSSE writes the headers of one Server-Sent Events response.
+//
+// startQuizSSE 写出一个 Server-Sent Events 响应的头。
+func startQuizSSE(c *gin.Context) {
+	c.Header("Content-Type", "text/event-stream; charset=utf-8")
+	c.Header("Cache-Control", "no-store")
+	c.Header("X-Accel-Buffering", "no")
+	c.Status(http.StatusOK)
+}
+
+// emitQuizSSE writes one event frame. The mutex is the caller's because a generation may emit from
+// more than one goroutine.
+//
+// emitQuizSSE 写出一帧事件。互斥锁由调用方提供，因为一次生成可能从多个 goroutine 发事件。
+func emitQuizSSE(c *gin.Context, writeMu *sync.Mutex, ev service.QuizAIExplainEvent) {
+	payload, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	rc := http.NewResponseController(c.Writer)
+	writeMu.Lock()
+	// Ops-1: renew the per-write deadline so a long diagnosis stream never trips the server's
+	// global 60s write timeout while frames are still flowing.
+	//
+	// Ops-1：每次写帧前续期写截止时间，使长诊断流在仍有帧流动时不会撞上服务器全局 60 秒写超时。
+	_ = rc.SetWriteDeadline(time.Now().Add(45 * time.Second))
+	_, _ = c.Writer.Write([]byte("data: "))
+	_, _ = c.Writer.Write(payload)
+	_, _ = c.Writer.Write([]byte("\n\n"))
+	if flusher, ok := c.Writer.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	writeMu.Unlock()
 }
 
 // leaderboard returns the cross-profile ranking. range and sort are validated by the service,
@@ -1194,8 +1797,7 @@ func (h quizAPI) startExam(c *gin.Context) {
 		return
 	}
 	var in dto.QuizExamStartReq
-	if err := c.ShouldBindJSON(&in); err != nil {
-		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+	if !bindQuizJSON(c, &in, false) {
 		return
 	}
 	out, err := svc.StartExam(c.Request.Context(), profileID, in)
@@ -1221,8 +1823,7 @@ func (h quizAPI) submitExam(c *gin.Context) {
 		return
 	}
 	var in dto.QuizExamSubmitReq
-	if err := c.ShouldBindJSON(&in); err != nil {
-		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+	if !bindQuizJSON(c, &in, false) {
 		return
 	}
 	out, err := svc.SubmitExam(c.Request.Context(), profileID, in)
@@ -1279,8 +1880,7 @@ func (h quizAPI) migrateLocal(c *gin.Context) {
 	var in struct {
 		Items []dto.QuizLocalMigrateItem `json:"items"`
 	}
-	if err := c.ShouldBindJSON(&in); err != nil {
-		quizFail(c, http.StatusBadRequest, "请求格式不正确")
+	if !bindQuizJSON(c, &in, false) {
 		return
 	}
 	out, err := svc.MigrateLocalWrongBook(c.Request.Context(), profileID, in.Items)
@@ -1330,6 +1930,527 @@ func (h quizAPI) exportMarkdown(c *gin.Context) {
 	c.Header("Content-Disposition", quizAttachment(name))
 	studyPrivateHeaders(c)
 	c.String(http.StatusOK, body)
+}
+
+// ── Custom banks ─────────────────────────────────────────────────────────────────────────
+
+// quizCustomUploadLimit caps one uploaded question-bank file. It is a memory bound, not a policy
+// one: the parser holds the whole payload to detect the format.
+//
+// quizCustomUploadLimit 限制单个上传的题库文件。它是内存上限而不是策略上限：解析器为了识别格式
+// 需要持有整份载荷。
+const quizCustomUploadLimit = 25 << 20
+
+// quizFojiaoWindow/Limit keep the 佛脚 download on its own budget. It is an outbound request to a
+// third-party CDN, so it must not share the answer budget or the AI budget.
+//
+// quizFojiaoWindow/Limit 让佛脚下载使用自己的预算。它是对第三方 CDN 的出站请求，因此不能与作答
+// 预算或 AI 预算共用。
+const (
+	quizFojiaoWindow = time.Minute
+	quizFojiaoLimit  = 8
+)
+
+var quizFojiaoLimiter = &quizAdviceRateLimiter{
+	hits:   map[string][]time.Time{},
+	now:    time.Now,
+	window: quizFojiaoWindow,
+	limit:  quizFojiaoLimit,
+}
+
+// listCustomBanks returns the reader's own banks and the quota they consume.
+//
+// listCustomBanks 返回读者自己的题库及它们占用的配额。
+func (h quizAPI) listCustomBanks(c *gin.Context) {
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	resp, err := svc.ListCustomBanks(c.Request.Context(), profileID)
+	if err != nil {
+		h.internal(c, "custom-banks", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, resp)
+}
+
+// previewCustomBank parses one upload and reports what committing it would do. The payload may
+// arrive as multipart/form-data (a file, or a pasted text field) or as JSON (a pasted text or a
+// 佛脚 code). Nothing is written here, so the reader can look before they commit.
+//
+// previewCustomBank 解析一次上传并报告提交它会做什么。载荷可以是 multipart/form-data（文件，或
+// 粘贴的文本字段）或 JSON（粘贴的文本或佛脚题库码）。这里不写入任何东西，因此读者可以先看再提交。
+func (h quizAPI) previewCustomBank(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+
+	var req dto.QuizCustomImportPreviewReq
+	var raw []byte
+	if strings.HasPrefix(strings.ToLower(c.GetHeader("Content-Type")), "multipart/form-data") {
+		if err := c.Request.ParseMultipartForm(4 << 20); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				quizFail(c, http.StatusRequestEntityTooLarge, "请求体超过大小限制")
+				return
+			}
+			quizFail(c, http.StatusBadRequest, "文件上传失败")
+			return
+		}
+		defer func() {
+			if c.Request.MultipartForm != nil {
+				_ = c.Request.MultipartForm.RemoveAll()
+			}
+		}()
+		file, err := c.FormFile("file")
+		if err != nil && !errors.Is(err, http.ErrMissingFile) {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				quizFail(c, http.StatusRequestEntityTooLarge, "请求体超过大小限制")
+				return
+			}
+			quizFail(c, http.StatusBadRequest, "文件上传失败")
+			return
+		}
+		if file != nil {
+			if file.Size > quizCustomUploadLimit {
+				quizFail(c, http.StatusRequestEntityTooLarge, "题库文件超过 25MB 上限")
+				return
+			}
+			opened, err := file.Open()
+			if err != nil {
+				quizFail(c, http.StatusBadRequest, "文件读取失败")
+				return
+			}
+			defer func() { _ = opened.Close() }()
+			raw, err = io.ReadAll(io.LimitReader(opened, quizCustomUploadLimit+1))
+			if err != nil {
+				quizFail(c, http.StatusBadRequest, "文件读取失败")
+				return
+			}
+			if len(raw) > quizCustomUploadLimit {
+				quizFail(c, http.StatusRequestEntityTooLarge, "题库文件超过 25MB 上限")
+				return
+			}
+			req.Filename = file.Filename
+		}
+		req.Source = c.PostForm("source")
+		req.Name = c.PostForm("name")
+		req.RawText = c.PostForm("rawText")
+		req.FojiaoCode = c.PostForm("fojiaoCode")
+		req.ChunkSize = quizIntParam(c.PostForm("chunkSize"))
+		if v := strings.TrimSpace(c.PostForm("stripLeadNumber")); v != "" {
+			b := v == "1" || strings.EqualFold(v, "true")
+			req.StripLeadNumber = &b
+		}
+	} else if !bindQuizJSON(c, &req, false) {
+		return
+	}
+	if len(req.RawText) > quizCustomUploadLimit {
+		quizFail(c, http.StatusRequestEntityTooLarge, "题库内容超过 25MB 上限")
+		return
+	}
+	if strings.TrimSpace(req.Source) == "" {
+		switch {
+		case strings.TrimSpace(req.FojiaoCode) != "":
+			req.Source = "fojiao"
+		case len(raw) > 0:
+			req.Source = "file"
+		default:
+			req.Source = "text"
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(req.Source), "fojiao") || strings.TrimSpace(req.FojiaoCode) != "" {
+		if !quizFojiaoLimiter.allow(c.ClientIP()) {
+			quizFail(c, http.StatusTooManyRequests, "佛脚题库拉取过于频繁，请稍后再试")
+			return
+		}
+	}
+	resp, err := svc.PreviewCustomBank(c.Request.Context(), profileID, raw, req)
+	if err != nil {
+		if lg := h.app.Logger(); lg != nil {
+			lg.Warn("quiz custom bank preview failed",
+				zap.String("profile", profileID), zap.Error(err))
+		}
+		// The parser's messages are the reader's only useful feedback here (wrong file, empty
+		// payload, dead 佛脚 code), so they are returned as-is.
+		//
+		// 解析器的提示是读者在这里唯一有用的反馈（文件不对、载荷为空、佛脚码失效），因此原样返回。
+		quizFail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	quizJSON(c, http.StatusOK, resp)
+}
+
+// commitCustomBankImport writes a previewed import.
+//
+// commitCustomBankImport 写入一次已预览的导入。
+func (h quizAPI) commitCustomBankImport(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	var in dto.QuizCustomImportCommitReq
+	if !bindQuizJSON(c, &in, false) {
+		return
+	}
+	resp, err := svc.CommitCustomBankImport(c.Request.Context(), profileID, in)
+	if err != nil {
+		if lg := h.app.Logger(); lg != nil {
+			lg.Warn("quiz custom bank import failed",
+				zap.String("profile", profileID), zap.Error(err))
+		}
+		quizFail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	quizJSON(c, http.StatusOK, resp)
+}
+
+// deleteCustomBank removes one imported bank and frees its quota.
+//
+// deleteCustomBank 删除一个已导入的题库并释放它的配额。
+func (h quizAPI) deleteCustomBank(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	bankKey := strings.TrimSpace(c.Param("bankKey"))
+	if bankKey == "" {
+		quizFail(c, http.StatusBadRequest, "缺少题库标识")
+		return
+	}
+	resp, err := svc.DeleteCustomBank(c.Request.Context(), profileID, bankKey)
+	if err != nil {
+		if lg := h.app.Logger(); lg != nil {
+			lg.Warn("quiz custom bank delete failed",
+				zap.String("profile", profileID), zap.String("bank", bankKey), zap.Error(err))
+		}
+		quizFail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	quizJSON(c, http.StatusOK, resp)
+}
+
+// renameCustomBank renames one imported bank.
+//
+// A rejected name (blank, too long) and a bank that is not the reader's own are both answered
+// with 400 rather than 404: the service's messages are the only thing the reader can act on, and
+// they are returned as-is, exactly as deleteCustomBank does.
+//
+// renameCustomBank 重命名一个已导入的题库。
+//
+// 被拒绝的名字（空白、过长）与不属于读者的题库都回答 400 而不是 404：服务的提示是读者唯一能
+// 据以行动的东西，因此原样返回，与 deleteCustomBank 完全一致。
+func (h quizAPI) renameCustomBank(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	bankKey := strings.TrimSpace(c.Param("bankKey"))
+	if bankKey == "" {
+		quizFail(c, http.StatusBadRequest, "缺少题库标识")
+		return
+	}
+	var in dto.QuizCustomBankRenameReq
+	if !bindQuizJSON(c, &in, false) {
+		return
+	}
+	resp, err := svc.RenameCustomBank(c.Request.Context(), profileID, bankKey, in.Name)
+	if err != nil {
+		if lg := h.app.Logger(); lg != nil {
+			lg.Warn("quiz custom bank rename failed",
+				zap.String("profile", profileID), zap.String("bank", bankKey), zap.Error(err))
+		}
+		quizFail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	quizJSON(c, http.StatusOK, resp)
+}
+
+// retractAnswer takes back one recorded answer (Ops-1 + #12).
+//
+// retractAnswer 撤回一次已记录的作答（Ops-1 + #12）。
+func (h quizAPI) retractAnswer(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	var in dto.QuizRetractReq
+	if !bindQuizJSON(c, &in, false) {
+		return
+	}
+	out, err := svc.RetractAnswer(c.Request.Context(), profileID, in)
+	if err != nil {
+		h.internal(c, "answer/retract", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// previewPlanStart aligns a start point to the reading order (#10).
+//
+// previewPlanStart 把一个起始点对齐到阅读顺序（#10）。
+func (h quizAPI) previewPlanStart(c *gin.Context) {
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	var in dto.QuizPlanPreviewStartReq
+	if !bindQuizJSON(c, &in, false) {
+		return
+	}
+	out, err := svc.PreviewPlanStart(c.Request.Context(), profileID, in)
+	if err != nil {
+		h.internal(c, "plans/preview-start", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// nextUnlimitedBatch advances the unlimited batch (#8).
+//
+// nextUnlimitedBatch 推进无限制批次（#8）。
+func (h quizAPI) nextUnlimitedBatch(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	out, err := svc.NextUnlimitedBatch(c.Request.Context(), profileID, c.Param("id"))
+	if err != nil {
+		quizFail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// getPlanWeeklySmart renders the seven-day schedule (#14).
+//
+// getPlanWeeklySmart 渲染七日课表（#14）。
+func (h quizAPI) getPlanWeeklySmart(c *gin.Context) {
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	out, err := svc.GetPlanWeeklySmart(c.Request.Context(), profileID, c.Param("id"))
+	if err != nil {
+		h.internal(c, "plans/weekly-smart", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// savePlanWeeklySmart writes the seven-day schedule (#14).
+//
+// savePlanWeeklySmart 写入七日课表（#14）。
+func (h quizAPI) savePlanWeeklySmart(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	var in dto.QuizWeeklySmartReq
+	if !bindQuizJSON(c, &in, false) {
+		return
+	}
+	out, err := svc.SavePlanWeeklySmart(c.Request.Context(), profileID, c.Param("id"), in)
+	if err != nil {
+		quizFail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// getPlanBackpressure reports the #13 warning.
+//
+// getPlanBackpressure 报告 #13 提醒。
+func (h quizAPI) getPlanBackpressure(c *gin.Context) {
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	out, err := svc.GetPlanBackpressure(c.Request.Context(), profileID, c.Param("id"))
+	if err != nil {
+		h.internal(c, "plans/backpressure", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// triggerPlanBackpressure applies the reader's confirmed adjustment or snoozes the warning (#13).
+//
+// triggerPlanBackpressure 应用读者确认的调整或让提醒静默（#13）。
+func (h quizAPI) triggerPlanBackpressure(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	var in dto.QuizBackpressureTriggerReq
+	if !bindQuizJSON(c, &in, false) {
+		return
+	}
+	out, err := svc.TriggerPlanBackpressure(c.Request.Context(), profileID, c.Param("id"), in)
+	if err != nil {
+		h.internal(c, "plans/backpressure", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// listFeedback reads the question-report inbox (#2).
+//
+// listFeedback 读取题目反馈收件箱（#2）。
+func (h quizAPI) listFeedback(c *gin.Context) {
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	scope := strings.TrimSpace(c.Query("scope"))
+	if strings.EqualFold(scope, "admin") && !IsOwnerProfile(svc, profileID) {
+		quizFail(c, http.StatusForbidden, "需要站主权限")
+		return
+	}
+	out, err := svc.ListFeedback(c.Request.Context(), profileID, scope, c.Query("status"),
+		quizIntParam(c.Query("limit")))
+	if err != nil {
+		h.internal(c, "feedback", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// submitFeedback files one question report (#2).
+//
+// submitFeedback 提交一条题目反馈（#2）。
+func (h quizAPI) submitFeedback(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	var in dto.QuizFeedbackReq
+	if !bindQuizJSON(c, &in, false) {
+		return
+	}
+	out, err := svc.SubmitFeedback(c.Request.Context(), profileID, in)
+	if err != nil {
+		quizFail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// patchFeedback resolves or reopens one report (#2).
+//
+// patchFeedback 解决或重新打开一条反馈（#2）。
+func (h quizAPI) patchFeedback(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(c.Param("id")), 10, 64)
+	if err != nil || id <= 0 {
+		quizFail(c, http.StatusBadRequest, "反馈编号不正确")
+		return
+	}
+	var in dto.QuizFeedbackPatchReq
+	if !bindQuizJSON(c, &in, false) {
+		return
+	}
+	out, err := svc.PatchFeedback(c.Request.Context(), profileID, id, in)
+	if err != nil {
+		quizFail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
 }
 
 // quizAttachment builds the Content-Disposition value for one download.
@@ -1404,6 +2525,51 @@ func quizIntList(raw string) []int {
 	return out
 }
 
+// quizQueueExcludeMax caps the number of qids one queue exclude parameter may carry, so a
+// hand-crafted URL cannot turn continuation into an unbounded scan.
+//
+// quizQueueExcludeMax 限制一次队列 exclude 参数最多携带的 qid 数，防止手写 URL 把续拉变成无界扫描。
+const quizQueueExcludeMax = 120
+
+// quizQIDList parses a comma-separated qid list: trims each item, drops empty and overlong
+// entries, removes duplicates while preserving order, and stops once max unique qids are kept.
+//
+// quizQIDList 解析逗号分隔的 qid 列表：逐项去空白、丢弃空项与超长项、保序去重，并在保留 max 个
+// 唯一 qid 后停止。
+func quizQIDList(raw string, max int) []string {
+	if max <= 0 {
+		max = quizQueueExcludeMax
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	var seen map[string]struct{}
+	start := 0
+	for i := 0; i <= len(raw); i++ {
+		if i < len(raw) && raw[i] != ',' {
+			continue
+		}
+		qid := strings.TrimSpace(raw[start:i])
+		start = i + 1
+		if qid == "" || len(qid) > 128 {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, 8)
+		}
+		if _, dup := seen[qid]; dup {
+			continue
+		}
+		seen[qid] = struct{}{}
+		out = append(out, qid)
+		if len(out) >= max {
+			break
+		}
+	}
+	return out
+}
+
 // quizStringList parses a comma-separated list of strings, dropping empty items.
 // quizStringList 解析逗号分隔的字符串列表，丢弃空项。
 func quizStringList(raw string) []string {
@@ -1417,4 +2583,143 @@ func quizStringList(raw string) []string {
 		return nil
 	}
 	return out
+}
+
+// WORKER_B_HOOK_ROUTES — annotation handlers (#6).
+
+// listAnnotations returns annotations anchored on the requested qids/groupKeys/anchorKey.
+//
+// listAnnotations 返回锚定在所请求 qids/groupKeys/anchorKey 上的批注。
+func (h quizAPI) listAnnotations(c *gin.Context) {
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	keys := make([]string, 0, 8)
+	keys = append(keys, quizStringList(c.Query("qids"))...)
+	keys = append(keys, quizStringList(c.Query("groupKeys"))...)
+	if anchorKey := strings.TrimSpace(c.Query("anchorKey")); anchorKey != "" {
+		keys = append(keys, anchorKey)
+	}
+	resp, err := svc.ListQuizAnnotations(c.Request.Context(), profileID, keys)
+	if err != nil {
+		h.internal(c, "annotations/list", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, resp)
+}
+
+// upsertAnnotation creates or updates one annotation.
+//
+// upsertAnnotation 新建或更新一条批注。
+func (h quizAPI) upsertAnnotation(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	var in dto.QuizAnnotationUpsertReq
+	if !bindQuizJSON(c, &in, false) {
+		return
+	}
+	out, err := svc.UpsertQuizAnnotation(c.Request.Context(), profileID, in)
+	if err != nil {
+		h.annotationError(c, "annotations/upsert", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// patchAnnotation updates color and/or note on one annotation.
+//
+// patchAnnotation 更新一条批注的 color 与/或 note。
+func (h quizAPI) patchAnnotation(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(c.Param("id")), 10, 64)
+	if err != nil || id <= 0 {
+		quizFail(c, http.StatusBadRequest, "批注编号不正确")
+		return
+	}
+	var in struct {
+		Color *string `json:"color"`
+		Note  *string `json:"note"`
+	}
+	if !bindQuizJSON(c, &in, false) {
+		return
+	}
+	out, err := svc.PatchQuizAnnotation(c.Request.Context(), profileID, id, in.Color, in.Note)
+	if err != nil {
+		h.annotationError(c, "annotations/patch", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, out)
+}
+
+// deleteAnnotation deletes one annotation owned by the current profile.
+//
+// deleteAnnotation 删除当前档案拥有的一条批注。
+func (h quizAPI) deleteAnnotation(c *gin.Context) {
+	if !h.writeAllowed(c) {
+		return
+	}
+	svc, ok := h.service(c)
+	if !ok {
+		return
+	}
+	profileID, ok := h.profile(c, svc)
+	if !ok {
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(c.Param("id")), 10, 64)
+	if err != nil || id <= 0 {
+		quizFail(c, http.StatusBadRequest, "批注编号不正确")
+		return
+	}
+	if err := svc.DeleteQuizAnnotation(c.Request.Context(), profileID, id); err != nil {
+		h.annotationError(c, "annotations/delete", err)
+		return
+	}
+	quizJSON(c, http.StatusOK, gin.H{"ok": true})
+}
+
+// annotationError maps annotation validation refusals to 400, missing rows to 404 and the rest to
+// the opaque 500 path.
+//
+// annotationError 把批注校验拒绝映射为 400、缺失行映射为 404，其余走不透明的 500 路径。
+func (h quizAPI) annotationError(c *gin.Context, endpoint string, err error) {
+	switch {
+	case errors.Is(err, service.ErrQuizAnnotationOverlap),
+		errors.Is(err, service.ErrQuizAnnotationInvalidField),
+		errors.Is(err, service.ErrQuizAnnotationTooLong),
+		errors.Is(err, service.ErrQuizAnnotationLimit),
+		errors.Is(err, service.ErrQuizAnnotationInvalidColor),
+		errors.Is(err, service.ErrQuizAnnotationMissingGroupKey),
+		errors.Is(err, service.ErrQuizAnnotationMissingQID),
+		errors.Is(err, service.ErrQuizAnnotationInvalidRange):
+		quizFail(c, http.StatusBadRequest, err.Error())
+	case errors.Is(err, service.ErrQuizAnnotationNotFound):
+		quizFail(c, http.StatusNotFound, err.Error())
+	default:
+		h.internal(c, endpoint, err)
+	}
 }

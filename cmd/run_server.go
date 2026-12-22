@@ -43,6 +43,19 @@ var defaultSecretKeys = []string{
 // DefaultShutdownTimeout 默认关闭超时时间
 const DefaultShutdownTimeout = 30 * time.Second
 
+// httpDrainTimeout is how long phase 1 may take to drain. It is longer than the old 5s because a
+// 5s ceiling on a long-running SSE stream or an in-flight upload guaranteed a truncated response:
+// Shutdown then returned context.DeadlineExceeded and the handler was killed mid-write.
+//
+// Phase 2 does not start until this returns, so the ceiling is also the worst-case extra delay
+// before the app container begins to close.
+//
+// httpDrainTimeout 是阶段一允许的排空时长。比旧的 5 秒长，因为给长连 SSE 或正在上传的请求 5 秒
+// 上限，等于保证响应被截断：Shutdown 随后返回 context.DeadlineExceeded，处理器写到一半被杀。
+//
+// 阶段二在它返回之前不会开始，因此这个上限也是应用容器开始关闭前最坏额外延迟。
+const httpDrainTimeout = 12 * time.Second
+
 type Server struct {
 	logger            *zap.Logger             // Logger // 日志对象
 	config            *internalApp.AppConfig  // App configuration (injected dependency) // 应用配置（注入的依赖）
@@ -114,6 +127,16 @@ func NewServer(runEnv *runFlags) (*Server, error) {
 		config: appConfig,
 		sc:     safe_close.NewSafeClose(),
 	}
+
+	// The drain signal is published before any router is built: the blog's bulk audio worker is
+	// created during route registration and must be able to subscribe to a value that already
+	// exists. Phase 1 of the shutdown closes it, which is what stops that worker from pulling a
+	// twenty-minute synthesis out of the queue while the database is being closed.
+	//
+	// 排水信号在任何路由构建之前发布：博客的批量音频协程在路由注册期间创建，必须能订阅到一个
+	// 已经存在的值。停机的阶段一关闭它，这正是阻止那个协程在数据库正在关闭时还从队列里取一条
+	// 二十分钟合成任务的原因。
+	routers.SetBlogDrainSignal(s.sc.DrainSignal())
 
 	// Initialize logger (using injected config)
 	// 初始化日志器（使用注入的配置）
@@ -195,7 +218,14 @@ func NewServer(runEnv *runFlags) (*Server, error) {
 			WriteTimeout:   time.Duration(appConfig.Server.WriteTimeout) * time.Second,
 			MaxHeaderBytes: 1 << 20,
 		}
-		s.sc.Attach(func(done func(), closeSignal <-chan struct{}) {
+		// Phase 1: the HTTP surface drains first. RegisterOnShutdown fires the instant Shutdown
+		// begins, which is what tells background workers (SSE fan-out, the bulk audio queue) to
+		// stop pulling work instead of discovering the closed database later.
+		//
+		// 阶段一：先排空 HTTP 面。Shutdown 一开始 RegisterOnShutdown 就触发，这正是通知后台协程
+		// （SSE 广播、批量音频队列）停止取任务的信号，而不是让它们稍后撞上已关闭的数据库。
+		s.httpServer.RegisterOnShutdown(s.sc.BeginDrain)
+		s.sc.AttachHTTP(func(done func(), closeSignal <-chan struct{}) {
 			defer done()
 			errChan := make(chan error, 1)
 			go func() {
@@ -207,7 +237,7 @@ func NewServer(runEnv *runFlags) (*Server, error) {
 				s.sc.SendCloseSignal(err)
 			case <-closeSignal:
 
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), httpDrainTimeout)
 				defer cancel()
 
 				// 停止HTTP服务器
@@ -231,7 +261,8 @@ func NewServer(runEnv *runFlags) (*Server, error) {
 			MaxHeaderBytes: 1 << 20,
 		}
 
-		s.sc.Attach(func(done func(), closeSignal <-chan struct{}) {
+		s.privateHttpServer.RegisterOnShutdown(s.sc.BeginDrain)
+		s.sc.AttachHTTP(func(done func(), closeSignal <-chan struct{}) {
 			defer done()
 			errChan := make(chan error, 1)
 			go func() {
@@ -245,7 +276,7 @@ func NewServer(runEnv *runFlags) (*Server, error) {
 
 				// _ = s.httpServer.Close()
 
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), httpDrainTimeout)
 				defer cancel()
 
 				// Stop HTTP server
@@ -268,7 +299,8 @@ func NewServer(runEnv *runFlags) (*Server, error) {
 			MaxHeaderBytes: 1 << 20,
 		}
 
-		s.sc.Attach(func(done func(), closeSignal <-chan struct{}) {
+		s.webGuiServer.RegisterOnShutdown(s.sc.BeginDrain)
+		s.sc.AttachHTTP(func(done func(), closeSignal <-chan struct{}) {
 			defer done()
 			errChan := make(chan error, 1)
 			go func() {
@@ -279,7 +311,7 @@ func NewServer(runEnv *runFlags) (*Server, error) {
 				s.logger.Error("webgui service err", zap.Error(err))
 				s.sc.SendCloseSignal(err)
 			case <-closeSignal:
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), httpDrainTimeout)
 				defer cancel()
 				if err := s.webGuiServer.Shutdown(ctx); err != nil {
 					s.logger.Error("webgui service shutdown error", zap.Error(err))
@@ -299,7 +331,8 @@ func NewServer(runEnv *runFlags) (*Server, error) {
 			MaxHeaderBytes: 1 << 20,
 		}
 
-		s.sc.Attach(func(done func(), closeSignal <-chan struct{}) {
+		s.shareServer.RegisterOnShutdown(s.sc.BeginDrain)
+		s.sc.AttachHTTP(func(done func(), closeSignal <-chan struct{}) {
 			defer done()
 			errChan := make(chan error, 1)
 			go func() {
@@ -310,7 +343,7 @@ func NewServer(runEnv *runFlags) (*Server, error) {
 				s.logger.Error("share service err", zap.Error(err))
 				s.sc.SendCloseSignal(err)
 			case <-closeSignal:
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), httpDrainTimeout)
 				defer cancel()
 				if err := s.shareServer.Shutdown(ctx); err != nil {
 					s.logger.Error("share service shutdown error", zap.Error(err))
@@ -321,9 +354,20 @@ func NewServer(runEnv *runFlags) (*Server, error) {
 
 	// Register App Container graceful shutdown (using Shutdown method)
 	// 注册 App Container 的优雅关闭（使用 Shutdown 方法）
+	//
+	// Phase 2. The barrier is WaitHTTPDrained: the write queue, the worker pool and the database
+	// handles must stay usable until the last in-flight request has finished with them. Without
+	// it this goroutine raced the HTTP servers and the process logged a burst of
+	// "write queue is closed" errors on every restart.
+	//
+	// 阶段二。屏障是 WaitHTTPDrained：写队列、工作池与数据库句柄必须一直可用，直到最后一个在途
+	// 请求用完它们。没有它，这个协程会与 HTTP 服务器赛跑，进程每次重启都刷一串「写队列已关闭」。
 	s.sc.Attach(func(done func(), closeSignal <-chan struct{}) {
 		defer done()
 		<-closeSignal
+		if err := s.sc.WaitHTTPDrained(); err != nil {
+			s.logger.Warn("close signal carried an error", zap.Error(err))
+		}
 		if s.app != nil {
 			// Use graceful shutdown with timeout
 			// 使用带超时的优雅关闭
@@ -337,8 +381,6 @@ func NewServer(runEnv *runFlags) (*Server, error) {
 			}
 		}
 	})
-
-
 
 	// Start Cloudflare tunnel if enabled
 	if appConfig.Cloudflare.Enabled && appConfig.Cloudflare.Token != "" {

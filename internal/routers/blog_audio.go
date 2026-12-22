@@ -15,7 +15,9 @@ package routers
 // 并更新清单，因此下一位访客（以及当前访客）随后都能直接播放。
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,6 +27,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
+	"github.com/haierkeys/fast-note-sync-service/internal/dto"
 	"github.com/haierkeys/fast-note-sync-service/internal/service"
 	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 )
@@ -50,6 +53,164 @@ type blogAudioManifestEntry struct {
 	TextHash string `json:"textHash"`
 	Duration int64  `json:"duration"`
 	Voice    string `json:"voice"`
+
+	// UID scopes the row to a blog owner. It is what lets the sweep of unpublished articles
+	// touch only this owner's rows; a row without it (written before this field existed) is never
+	// swept, which is the conservative direction.
+	//
+	// UID 把行限定到某个博客所有者。正是它让「不再公开的文章」的清理只碰自己的行；没有它的行
+	// （本字段存在之前写入的）永不清理，这是保守的方向。
+	UID int64 `json:"uid,omitempty"`
+	// Path is the source note path, so a note write can invalidate its audio row without listing
+	// every share first.
+	//
+	// Path 是来源笔记路径，使一次笔记写入无需先列举所有分享就能失效它自己的音频行。
+	Path string `json:"path,omitempty"`
+	// Stale records that the article changed after this audio was generated. It is persisted
+	// before the (debounced) job is enqueued, so a restart inside that window still knows the
+	// audio is out of date — that is the whole reason it is a field and not a memory flag.
+	//
+	// Stale 记录这份音频生成之后文章变过。它在（防抖后的）任务入队之前就已持久化，因此在该窗口内
+	// 重启仍知道音频过期——这正是它是字段而不是内存标记的全部原因。
+	Stale bool `json:"stale,omitempty"`
+	// Chunks is the ordered list of segment hashes this MP3 was concatenated from. It is the
+	// mark set of the orphan sweep: a segment is kept exactly as long as some entry names it.
+	//
+	// Chunks 是这份 MP3 拼接时用的有序分片哈希列表。它就是孤儿清理的标记集：只要还有条目点名，
+	// 分片就会被保留。
+	Chunks []string `json:"chunks,omitempty"`
+}
+
+// blogAudioManifestWriteMu serialises every read-modify-write of audio.json.
+//
+// There are three writers now — the generator, the stale marker on the note-write path, and the
+// sweep of unpublished rows — and each of them does fresh/read-modify/store. Without one lock the
+// last writer wins and a generation can silently erase the Stale flag of a note saved while it
+// ran (and the reverse).
+//
+// blogAudioManifestWriteMu 串行化 audio.json 的每一次读-改-写。
+//
+// 现在有三个写入方——生成器、笔记写入路径上的失效标记、不再公开行的清理——每个都是
+// fresh/读-改-/store。没有单一锁，最后一个写入方赢，一次生成可能静静抹掉它运行期间保存的笔记的
+// Stale 标记（反之亦然）。
+var blogAudioManifestWriteMu sync.Mutex
+
+// blogAudioManifestApply runs fn against a freshly read manifest and stores the result.
+//
+// blogAudioManifestApply 对刚读出的清单执行 fn，并把结果存回。
+func blogAudioManifestApply(a *app.App, fn func(*blogAudioManifest)) error {
+	blogAudioManifestWriteMu.Lock()
+	defer blogAudioManifestWriteMu.Unlock()
+	m := blogAudioManifestFresh(a)
+	fn(m)
+	return blogAudioManifestStore(a, m)
+}
+
+// blogAudioMarkStalePath marks the row whose source path matches. It reports whether a row
+// matched; no match is normal (most notes have no audio) and costs one file read.
+//
+// blogAudioMarkStalePath 标记来源路径匹配的那一行。它报告是否有行命中；没有命中是常态
+// （大部分笔记没有音频），代价是一次文件读。
+func blogAudioMarkStalePath(a *app.App, notePath string) bool {
+	notePath = strings.TrimSpace(notePath)
+	if notePath == "" {
+		return false
+	}
+	if _, err := os.Stat(blogAudioManifestPath(a)); err != nil {
+		return false
+	}
+	hit := false
+	_ = blogAudioManifestApply(a, func(m *blogAudioManifest) {
+		for slug, e := range m.Items {
+			if e.Path != notePath || e.Stale {
+				continue
+			}
+			e.Stale = true
+			m.Items[slug] = e
+			hit = true
+		}
+	})
+	return hit
+}
+
+// blogAudioMarkStaleSlugs marks the named rows stale.
+// blogAudioMarkStaleSlugs 把指名行标记为过期。
+func blogAudioMarkStaleSlugs(a *app.App, slugs []string) {
+	if len(slugs) == 0 {
+		return
+	}
+	if _, err := os.Stat(blogAudioManifestPath(a)); err != nil {
+		return
+	}
+	want := make(map[string]struct{}, len(slugs))
+	for _, s := range slugs {
+		want[s] = struct{}{}
+	}
+	_ = blogAudioManifestApply(a, func(m *blogAudioManifest) {
+		for slug, e := range m.Items {
+			if _, ok := want[slug]; !ok || e.Stale {
+				continue
+			}
+			e.Stale = true
+			m.Items[slug] = e
+		}
+	})
+}
+
+// blogAudioManifestDrop removes one row, files included.
+//
+// The MP3 and its timeline are deleted too: leaving them would keep an article that is no longer
+// public downloadable by URL.
+//
+// blogAudioManifestDrop 删掉一行，连同文件。
+//
+// MP3 与它的时间轴也一并删掉：留着它们等于让一篇不再公开的文章仍可按 URL 下载。
+func blogAudioManifestDrop(a *app.App, slug string) error {
+	if !blogAudioSlugRe.MatchString(slug) {
+		return fmt.Errorf("invalid slug")
+	}
+	err := blogAudioManifestApply(a, func(m *blogAudioManifest) {
+		delete(m.Items, slug)
+	})
+	for _, name := range []string{slug + ".mp3", slug + ".timings.json"} {
+		_ = os.Remove(filepath.Join(blogAudioDir(a), name))
+	}
+	return err
+}
+
+// blogAudioManifestDropUnpublished removes this owner's rows whose slug is no longer published.
+//
+// It is the other half of the publication trigger: revoking a share, deleting a note or locking
+// one behind a password all mean "this audio may no longer be served", and the manifest is the
+// only place that still knows the slug.
+//
+// blogAudioManifestDropUnpublished 删掉该所有者名下、slug 已不再公开的行。
+//
+// 它是发布触发器的另一半：撤销分享、删除笔记或加密码上锁，都意味着「这份音频不能再被提供」，
+// 而清单是唯一还记得 slug 的地方。
+func blogAudioManifestDropUnpublished(a *app.App, uid int64, live map[string]struct{}) int {
+	if _, err := os.Stat(blogAudioManifestPath(a)); err != nil {
+		return 0
+	}
+	dropped := make([]string, 0, 4)
+	_ = blogAudioManifestApply(a, func(m *blogAudioManifest) {
+		for slug, e := range m.Items {
+			if e.UID != uid || e.UID == 0 {
+				continue
+			}
+			if _, ok := live[slug]; ok {
+				continue
+			}
+			delete(m.Items, slug)
+			dropped = append(dropped, slug)
+		}
+	})
+	for _, slug := range dropped {
+		for _, name := range []string{slug + ".mp3", slug + ".timings.json"} {
+			_ = os.Remove(filepath.Join(blogAudioDir(a), name))
+		}
+	}
+	return len(dropped)
 }
 
 type blogAudioManifest struct {
@@ -201,7 +362,19 @@ func blogAudioReady(appContainer *app.App, slug string) *blogAudioStatusResponse
 // registerBlogAudioRoutes 注册音频入口。和其它字面端点一样，必须排在 "/blog/:slug" 之前：
 // 这些是接口，不是笔记。
 func registerBlogAudioRoutes(r *gin.RouterGroup, appContainer *app.App, shareSvc service.ShareService) {
-	gen := newBlogAudioGen(appContainer)
+	gen := blogAudioGenFor(appContainer)
+	// Background jobs render the note themselves, through the same share service the reader's
+	// page uses. A slug that no longer resolves is exactly how "the article stopped being public"
+	// reaches the generator.
+	//
+	// 后台任务自己通过读者页面用的同一个分享服务渲染笔记。slug 解析不到，正是「文章不再公开」
+	// 传到生成器的方式。
+	gen.render = func(ctx context.Context, slug string) (*dto.BlogPostDTO, error) {
+		return shareSvc.RenderBlogBySlug(ctx, slug)
+	}
+	// The upload-triggered lane: note writes and publication changes land here.
+	// 上传触发的通道：笔记写入与发布状态变更都落在这里。
+	blogAudioSyncHubFor(appContainer, gen, shareSvc.ListBlogEntries)
 
 	// The player bundle. Immutable like the other /blog/*.js files: the tag carries
 	// ?v=<process start> and the bundle is compiled into the binary, so a deploy changes the URL
@@ -254,7 +427,7 @@ func registerBlogAudioRoutes(r *gin.RouterGroup, appContainer *app.App, shareSvc
 		}
 		body := sanitizeImages(externalizeLinks(post.HTML))
 		_, body = extractTOC(body)
-		fullText, sentences := blogAudioExtract(body)
+		fullText, sentences, blocks := blogAudioExtractBlocks(body)
 		if strings.TrimSpace(fullText) == "" {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "no speakable text"})
 			return
@@ -289,6 +462,8 @@ func registerBlogAudioRoutes(r *gin.RouterGroup, appContainer *app.App, shareSvc
 			TextHash:  textHash,
 			Text:      fullText,
 			Sentences: sentences,
+			Blocks:    blocks,
+			Path:      post.Path,
 			Voice:     blogAudioDefaultVoice,
 			Estimate:  estimate,
 		}
@@ -409,41 +584,86 @@ func registerBlogAudioRoutes(r *gin.RouterGroup, appContainer *app.App, shareSvc
 			return
 		}
 
-		// Only flat, generated names. The regexp rejects separators and "..", so the route can
-		// never be talked into reading another file through the storage directory.
-		//
-		// 只接受扁平的生成文件名。正则拒绝分隔符与 ".."。
-		if !blogAudioFileRe.MatchString(name) {
-			c.Status(http.StatusNotFound)
-			return
-		}
-		p := filepath.Join(blogAudioDir(appContainer), name)
-		st, err := os.Stat(p)
-		if err != nil || st.IsDir() {
-			c.Status(http.StatusNotFound)
-			return
-		}
-
-		switch {
-		case strings.HasSuffix(name, ".mp3"):
-			// Immutable: the URL carries the first ten characters of the text hash, so a
-			// regenerated article gets a new URL and never serves a stale voice.
-			//
-			// 不可变：URL 带有正文哈希前 10 位，重新生成的文章会得到新 URL。
-			c.Header("Content-Type", "audio/mpeg")
-			c.Header("Cache-Control", "public, max-age=31536000, immutable")
-		case strings.HasSuffix(name, ".json"):
-			c.Header("Content-Type", "application/json; charset=utf-8")
-			c.Header("Cache-Control", "public, max-age=60")
-		default:
-			c.Status(http.StatusNotFound)
-			return
-		}
-
-		// ServeFile, not c.FileFromFS: the former implements Range, which every mobile audio
-		// element needs to seek without downloading the whole file again.
-		//
-		// 用 ServeFile 而不是 c.FileFromFS：前者实现 Range。
-		http.ServeFile(c.Writer, c.Request, p)
+		serveBlogAudioFile(c, appContainer)
 	})
+}
+
+// serveBlogAudioFile serves a flat generated audio asset (<slug>.mp3 or
+// <slug>.timings.json) only when audio.json currently references it.
+//
+// serveBlogAudioFile 仅当 audio.json 当前引用了该条目时，提供扁平的生成音频资源
+// （<slug>.mp3 或 <slug>.timings.json）。
+func serveBlogAudioFile(c *gin.Context, appContainer *app.App) {
+	name := c.Param("file")
+	// Only flat, generated names referenced by the manifest. Explicitly reject the manifest
+	// itself, path traversal, and any suffix other than .mp3 / .timings.json.
+	//
+	// 只接受被清单引用的扁平生成文件名。显式拒绝清单文件本身、路径穿越以及 .mp3 / .timings.json 以外的后缀。
+	if name == "audio.json" || strings.Contains(name, "..") || !blogAudioFileRe.MatchString(name) {
+		c.Status(http.StatusNotFound)
+		return
+	}
+	var slug string
+	var isMP3 bool
+	switch {
+	case strings.HasSuffix(name, ".mp3"):
+		slug = strings.TrimSuffix(name, ".mp3")
+		isMP3 = true
+	case strings.HasSuffix(name, ".timings.json"):
+		slug = strings.TrimSuffix(name, ".timings.json")
+	default:
+		c.Status(http.StatusNotFound)
+		return
+	}
+	if !blogAudioSlugRe.MatchString(slug) || strings.Contains(slug, "..") {
+		c.Status(http.StatusNotFound)
+		return
+	}
+
+	m := blogAudioManifestFresh(appContainer)
+	entry, ok := m.Items[slug]
+	if !ok || entry.File == "" {
+		c.Status(http.StatusNotFound)
+		return
+	}
+	if isMP3 {
+		if entry.File != name {
+			c.Status(http.StatusNotFound)
+			return
+		}
+	} else {
+		timings := entry.Timings
+		if timings == "" {
+			timings = strings.TrimSuffix(entry.File, filepath.Ext(entry.File)) + ".timings.json"
+		}
+		if timings != name {
+			c.Status(http.StatusNotFound)
+			return
+		}
+	}
+
+	p := filepath.Join(blogAudioDir(appContainer), name)
+	st, err := os.Stat(p)
+	if err != nil || st.IsDir() {
+		c.Status(http.StatusNotFound)
+		return
+	}
+
+	if isMP3 {
+		// Immutable: the URL carries the first ten characters of the text hash, so a
+		// regenerated article gets a new URL and never serves a stale voice.
+		//
+		// 不可变：URL 带有正文哈希前 10 位，重新生成的文章会得到新 URL。
+		c.Header("Content-Type", "audio/mpeg")
+		c.Header("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		c.Header("Content-Type", "application/json; charset=utf-8")
+		c.Header("Cache-Control", "public, max-age=60")
+	}
+
+	// ServeFile, not c.FileFromFS: the former implements Range, which every mobile audio
+	// element needs to seek without downloading the whole file again.
+	//
+	// 用 ServeFile 而不是 c.FileFromFS：前者实现 Range。
+	http.ServeFile(c.Writer, c.Request, p)
 }

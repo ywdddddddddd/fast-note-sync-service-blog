@@ -29,6 +29,16 @@ import (
 // 在决定展开某条之前看到的内容。
 const blogFeedSummaryChars = 180
 
+const (
+	// blogFeedMaxItems is the service-layer hard cap on feed entries.
+	// blogFeedMaxItems 是服务层对订阅源条目数的硬上限。
+	blogFeedMaxItems = 50
+
+	// blogFeedMaxHTMLBytes caps the total rendered HTML budget across all feed items.
+	// blogFeedMaxHTMLBytes 限制订阅源所有条目渲染 HTML 的总预算。
+	blogFeedMaxHTMLBytes = 16 << 20
+)
+
 // BlogFeedEntry is one finished feed item.
 //
 // ContentHTML is already absolute-ized: a relative /blog/... or /api/share/file?... in a reader
@@ -280,15 +290,13 @@ func (s *shareService) GetBlogFeed(ctx context.Context, uid int64, baseURL strin
 		sources = blogSourcesWithinDays(sources, opts.RecentDays)
 	}
 
-	limit := opts.MaxItems
-	if limit <= 0 || limit > len(sources) {
-		limit = len(sources)
-	}
+	limit := blogFeedLimit(opts.MaxItems, len(sources))
 
 	base := strings.TrimRight(baseURL, "/")
 	home := base + "/blog"
 
 	out := make([]*BlogFeedEntry, 0, limit)
+	renderedHTMLBytes := 0
 	for _, src := range sources {
 		if len(out) >= limit {
 			break
@@ -311,13 +319,28 @@ func (s *shareService) GetBlogFeed(ctx context.Context, uid int64, baseURL strin
 			Summary:   blogPlainTextParagraphs(src.Content, blogFeedSummaryChars),
 			Author:    src.Vault,
 		}
-		if body, rerr := s.renderBlogPostHTML(ctx, src.Slug); rerr == nil {
-			entry.ContentHTML = absolutizeBlogHTML(body, base)
+		if renderedHTMLBytes < blogFeedMaxHTMLBytes {
+			if body, rerr := s.renderBlogPostHTML(ctx, src.Slug); rerr == nil {
+				entry.ContentHTML = absolutizeBlogHTML(body, base)
+				renderedHTMLBytes += len(entry.ContentHTML)
+			}
 		}
 		feedCoverFor(entry, src.Cover, base)
 		out = append(out, entry)
 	}
 	return out, nil
+}
+
+// blogFeedLimit enforces the service-layer hard cap on feed entries.
+// blogFeedLimit 实施服务层订阅源条目数的硬上限。
+func blogFeedLimit(requested, available int) int {
+	if requested <= 0 || requested > blogFeedMaxItems {
+		requested = blogFeedMaxItems
+	}
+	if requested > available {
+		requested = available
+	}
+	return requested
 }
 
 // blogSourcesInSection keeps the notes whose blog section equals section.

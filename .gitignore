@@ -112,3 +112,6 @@ CLAUDE.md
 # env
 .env
 fast-note-sync-service
+
+__pycache__/
+*.pyc

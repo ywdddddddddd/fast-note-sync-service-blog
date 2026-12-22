@@ -313,3 +313,24 @@ func TestFeedCoverIgnoresUnresolvedDeclaration(t *testing.T) {
 		t.Errorf("未解析的封面挡住了正文图片: %q", entry.CoverURL)
 	}
 }
+
+// TestBlogFeedLimitEnforcesServiceCap pins the service-layer hard cap on feed entries.
+// TestBlogFeedLimitEnforcesServiceCap 钉住服务层订阅源条目的硬上限。
+func TestBlogFeedLimitEnforcesServiceCap(t *testing.T) {
+	cases := []struct {
+		requested, available, want int
+	}{
+		{0, 100, blogFeedMaxItems},
+		{-5, 100, blogFeedMaxItems},
+		{500, 100, blogFeedMaxItems},
+		{blogFeedMaxItems, 100, blogFeedMaxItems},
+		{10, 100, 10},
+		{10, 3, 3},
+		{blogFeedMaxItems, 0, 0},
+	}
+	for _, c := range cases {
+		if got := blogFeedLimit(c.requested, c.available); got != c.want {
+			t.Errorf("blogFeedLimit(%d, %d) = %d, want %d", c.requested, c.available, got, c.want)
+		}
+	}
+}

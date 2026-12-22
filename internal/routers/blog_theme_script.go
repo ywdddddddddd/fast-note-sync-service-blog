@@ -177,6 +177,7 @@ const blogThemeScript = `
       document.body.appendChild(bar);
 
       var span = 0;
+      var barScrolled = !!(topbar && topbar.classList.contains('is-scrolled'));
       function measure() {
         span = Math.max(0, docEl.scrollHeight - window.innerHeight);
         update();
@@ -194,7 +195,15 @@ const blogThemeScript = `
         if (topbar) {
           var e = Math.min(1, Math.max(0, (y - 8) / 56));
           topbar.style.setProperty('--tb-e', e.toFixed(3));
-          topbar.classList.toggle('is-scrolled', y > 8);
+          // 迟滞区间：向下超过 24px 才浮起，回到 8px 以内才落下。
+          // 避免在 8px 临界处来回抖动时每帧反复切换类名。
+          if (!barScrolled && y > 24) {
+            barScrolled = true;
+            topbar.classList.add('is-scrolled');
+          } else if (barScrolled && y < 8) {
+            barScrolled = false;
+            topbar.classList.remove('is-scrolled');
+          }
         }
       }
 
@@ -205,11 +214,21 @@ const blogThemeScript = `
       // 还在加载中的文档的滚动位置，并不是读者最后拿到的那个文档的滚动位置：
       // 图片、字体、图谱都会在 load 之后改变高度。所以不该相信第一次读数，
       // 而是只要文档尺寸变了就重量一次。
+      var measureRaf = 0;
+      function scheduleMeasure() {
+        if (measureRaf) { return; }
+        if (!window.requestAnimationFrame) { measure(); return; }
+        measureRaf = window.requestAnimationFrame(function () {
+          measureRaf = 0;
+          measure();
+        });
+      }
+
       window.addEventListener('scroll', update, { passive: true });
       window.addEventListener('resize', measure, { passive: true });
       window.addEventListener('load', measure);
       if (window.ResizeObserver) {
-        try { new ResizeObserver(measure).observe(docEl); } catch (e) {}
+        try { new ResizeObserver(scheduleMeasure).observe(docEl); } catch (e) {}
       }
       measure();
 
@@ -264,7 +283,7 @@ const blogThemeScript = `
       //
       // 列表页的卡片在 .cards 里，文章页是一整块 .card，资料页有它自己的列类名。
       // 凭角色去猜元素名会全部落空——这份清单来自实际渲染出来的 DOM，不是从 CSS 推的。
-      var SEL = '.cards > *, .post-card, .card, .post-body, .page-body, .aside, .rail, .footer,' +
+      var SEL = '.cards > *, .post-card, .card, .post-body, .page-body, .aside, .footer,' +
                 ' .shelf-col, .shelf-card';
       var nodes = Array.prototype.slice.call(document.querySelectorAll(SEL));
       if (!nodes.length) { return; }
@@ -570,7 +589,7 @@ const blogPostEnhanceJS = `
 
   // ── 1. 文末引文卡 ─────────────────────────────────────────────────────
   // 找文本含「延伸串联与站内参考」的 h2，把它与紧随的列表包进一张学术引文卡。
-  // 条目超过 6 条时默认折叠，底部给一个 ≥44px 的展开按钮。
+  // 参考列表始终全部展开，不做折叠。
   //
   // The closing reference section is a citation block, not a body section: it gets its own paper
   // tint, a hairline border and tighter leading, so the eye reads it as apparatus rather than prose.
@@ -595,99 +614,158 @@ const blogPostEnhanceJS = `
     head.parentNode.insertBefore(card, head);
     card.appendChild(head);
     if (list) { card.appendChild(list); }
-
-    var items = list ? list.children : [];
-    if (items.length <= 6) { return; }
-
-    // 从站内搜索跳过来、或 hash 指向该区时，读者要的正是那几条，不折叠。
-    var open = false;
-    if (location.hash) {
-      var id = location.hash.slice(1);
-      try { id = decodeURIComponent(id); } catch (e) {}
-      var target = document.getElementById(id);
-      if (target && card.contains(target)) { open = true; }
-    }
-    if (!open && /[?&](q|from=search)/.test(location.search)) { open = true; }
-    if (!open && document.referrer && document.referrer.indexOf('/blog/search') >= 0) { open = true; }
-    if (open) { return; }
-
-    card.classList.add('is-folded');
-    var more = document.createElement('button');
-    more.type = 'button';
-    more.className = 'refs-more';
-    more.setAttribute('aria-expanded', 'false');
-    more.textContent = '展开全部 ' + items.length + ' 条站内串联参考';
-    card.appendChild(more);
-    more.addEventListener('click', function () {
-      var on = !card.classList.contains('is-folded');
-      card.classList.toggle('is-folded', on);
-      more.setAttribute('aria-expanded', on ? 'false' : 'true');
-      more.textContent = on
-        ? '展开全部 ' + items.length + ' 条站内串联参考'
-        : '收起站内串联参考';
-    });
   })();
 
-  // ── 2. 宽对比表 ────────────────────────────────────────────────────────
-  // 每张表包进 .table-wrap-outer > .table-wrap，由外层承载横滚与阴影提示。
-  // 表格本身恢复 display:table，列宽才不会被「块级表格」压扁。
+  // ── 2. 正文折叠一律禁用 ───────────────────────────────────────────────
+  // 作者手写的 <details> 也强制展开：博客正文不允许任何折叠区块。
   //
-  // Each table gets a scroll shell. The table keeps its native layout; the shell owns the horizontal
-  // scroll, the edge shadows that say "there are more columns", and the fullscreen control.
-  (function () {
-    var tables = body.querySelectorAll('table');
-    if (!tables.length) { return; }
+  // Any author-written <details> in the body is forced open too: body folding is disabled.
+  var dets = body.querySelectorAll('details');
+  for (var di = 0; di < dets.length; di++) { dets[di].open = true; }
 
-    var layer = null;
-    function closeFull() {
-      if (!layer) { return; }
-      layer.hidden = true;
-      document.documentElement.classList.remove('table-full-open');
-      document.body.style.overflow = '';
-    }
-    function openFull(src) {
-      if (!layer) {
-        layer = document.createElement('div');
-        layer.className = 'table-full-layer';
-        layer.id = 'fns-table-full';
-        layer.hidden = true;
-        layer.innerHTML = '<div class="table-full-panel" role="dialog" aria-modal="true" aria-label="宽表对照">' +
-          '<div class="table-full-head"><span class="table-full-title">对比表 · 全屏对照</span>' +
-          '<button type="button" class="table-full-close" aria-label="关闭全屏对照">✕</button></div>' +
-          '<div class="table-full-body"></div></div>';
-        document.body.appendChild(layer);
-        layer.addEventListener('click', function (ev) {
-          if (ev.target === layer) { closeFull(); }
-        });
-        layer.querySelector('.table-full-close').addEventListener('click', closeFull);
-        document.addEventListener('keydown', function (ev) {
-          if (ev.key === 'Escape') { closeFull(); }
-        });
+  // ── 3. 宽对比表 → blogTableEnhanceJS ──────────────────────────────────
+  // 表格外壳现在由 blogTableEnhanceJS 统一负责：文章页与页面笔记都需要它，而原先这一段只跑在
+  // 文章页上，于是页面笔记里的宽表被 html 的 overflow-x:clip 直接裁掉右侧列。
+  //
+  // The table shell moved to blogTableEnhanceJS: both the article page and the page notes need
+  // it, and this copy only ran on the article page, which is why a wide table in a page note was
+  // clipped by html overflow-x:clip.
+})();
+`
+
+// blogTableEnhanceJS is the table shell for every reading page.
+//
+// Three jobs, one pass:
+//
+//  1. a scroll shell for tables too wide for the column, with an edge shadow that appears only on
+//     the side that actually has more to scroll;
+//  2. wrapping mode for tables that DO fit — a two-column table that has to be dragged sideways on
+//     a phone is a punishment, since its content already fits;
+//  3. the fullscreen comparison layer, with its own wrap toggle, for the 8–10 column parameter
+//     tables that never fit anywhere.
+//
+// The fit test is a width estimate, not a measurement of the scroll box: a wrapped table *always*
+// fits its box (it wraps), so measuring it would answer "fits" for every table, including the ten
+// column one that must keep scrolling.
+//
+// blogTableEnhanceJS 是所有阅读页共用的表格外壳。
+//
+// 一趟做三件事：
+//
+//  1. 为放不下的宽表加滚动外壳，边缘阴影只出现在真能滚的那一侧；
+//  2. 为确实放得下的表加折行模式——两列表在手机上还要横向拖，是在惩罚读者，因为内容本来就放得下；
+//  3. 全屏对照层（自带折行开关），给那些在哪都放不下的 8~10 列参数表。
+//
+// 判定用的是宽度估算，而不是量滚动盒子的宽度：折行后的表永远「放得下」（它折了），量它会给每张表
+// 都回答「放得下」，包括那张必须保持横滚的十列表。
+const blogTableEnhanceJS = `
+(function () {
+  var body = document.querySelector('.post-body');
+  if (!body) { return; }
+
+  // 正文禁止折叠：作者手写的 <details> 也强制展开（文章页与页面笔记共用这段脚本）。
+  //
+  // Body folding is disabled: force any author-written <details> open on both reading pages.
+  var dets = body.querySelectorAll('details');
+  for (var di = 0; di < dets.length; di++) { dets[di].open = true; }
+
+  // 一列可读宽度的估值（正文 14px 字号下的中文字宽 + 内边距）。
+  // 用于「折行还是横滚」这一个判断：n * 51.2 <= 正文栏宽 就折行。
+  var COL_PX = 51.2;
+  // 超过这个列数一律保持横滚：把 10 列压成每格一两个字，比横向滚动难读得多。
+  var MAX_FIT_COLS = 6;
+
+  function columnCount(table) {
+    var max = 0;
+    var rows = table.rows || [];
+    for (var i = 0; i < rows.length && i < 32; i++) {
+      var n = 0;
+      var cells = rows[i].cells || [];
+      for (var j = 0; j < cells.length; j++) {
+        n += cells[j].colSpan || 1;
       }
-      var holder = layer.querySelector('.table-full-body');
-      holder.innerHTML = '';
-      var clone = src.cloneNode(true);
-      clone.removeAttribute('style');
-      holder.appendChild(clone);
-      layer.hidden = false;
-      document.documentElement.classList.add('table-full-open');
-      document.body.style.overflow = 'hidden';
-      layer.querySelector('.table-full-close').focus();
+      if (n > max) { max = n; }
     }
+    return max;
+  }
 
-    Array.prototype.forEach.call(tables, function (table) {
-      var parent = table.parentNode;
-      if (parent && parent.classList && parent.classList.contains('table-wrap')) { return; }
+  var layer = null, holder = null, wrapBtn = null;
 
-      var outer = document.createElement('div');
+  function setFullWrap(on) {
+    if (!holder || !wrapBtn) { return; }
+    holder.classList.toggle('is-wrap', on);
+    wrapBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    wrapBtn.textContent = on ? '⇤ 取消折行' : '⇥ 一键折行';
+  }
+
+  function closeFull() {
+    if (!layer) { return; }
+    layer.hidden = true;
+    document.documentElement.classList.remove('table-full-open');
+    document.body.style.overflow = '';
+  }
+
+  function ensureLayer() {
+    if (layer) { return; }
+    layer = document.createElement('div');
+    layer.className = 'table-full-layer';
+    layer.id = 'fns-table-full';
+    layer.hidden = true;
+    layer.innerHTML = '<div class="table-full-panel" role="dialog" aria-modal="true" aria-label="宽表对照">' +
+      '<div class="table-full-head"><span class="table-full-title">对比表 · 全屏对照</span>' +
+      '<button type="button" class="table-full-wrap" aria-pressed="false">⇥ 一键折行</button>' +
+      '<button type="button" class="table-full-close" aria-label="关闭全屏对照">✕</button></div>' +
+      '<div class="table-full-body"></div></div>';
+    document.body.appendChild(layer);
+    holder = layer.querySelector('.table-full-body');
+    wrapBtn = layer.querySelector('.table-full-wrap');
+    wrapBtn.addEventListener('click', function () {
+      setFullWrap(!holder.classList.contains('is-wrap'));
+    });
+    layer.querySelector('.table-full-close').addEventListener('click', closeFull);
+    layer.addEventListener('click', function (ev) {
+      if (ev.target === layer) { closeFull(); }
+    });
+    document.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape') { closeFull(); }
+    });
+  }
+
+  function openFull(src) {
+    ensureLayer();
+    holder.innerHTML = '';
+    var clone = src.cloneNode(true);
+    clone.removeAttribute('style');
+    clone.classList.remove('table-fit');
+    holder.appendChild(clone);
+    // 窄屏默认折行：在 390px 上横滚一张参数表，读者只能看到半列。
+    setFullWrap(window.innerWidth <= 860);
+    holder.scrollLeft = 0;
+    layer.hidden = false;
+    document.documentElement.classList.add('table-full-open');
+    document.body.style.overflow = 'hidden';
+    layer.querySelector('.table-full-close').focus();
+  }
+
+  function enhance(table) {
+    var wrap = table.parentNode;
+    var outer = null;
+    if (wrap && wrap.classList && wrap.classList.contains('table-wrap')) {
+      outer = wrap.parentNode && wrap.parentNode.classList.contains('table-wrap-outer') ? wrap.parentNode : null;
+    }
+    if (!outer) {
+      outer = document.createElement('div');
       outer.className = 'table-wrap-outer';
-      var wrap = document.createElement('div');
+      wrap = document.createElement('div');
       wrap.className = 'table-wrap';
-      parent.insertBefore(outer, table);
+      table.parentNode.insertBefore(outer, table);
       outer.appendChild(wrap);
       wrap.appendChild(table);
+    }
 
-      var btn = document.createElement('button');
+    var btn = outer.querySelector(':scope > .table-full');
+    if (!btn) {
+      btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'table-full';
       btn.setAttribute('aria-label', '全屏展开这张对比表');
@@ -695,24 +773,443 @@ const blogPostEnhanceJS = `
       btn.hidden = true;
       btn.addEventListener('click', function () { openFull(table); });
       outer.appendChild(btn);
+    }
 
-      // 阴影只在真的有东西可滚的那一侧出现，用伪元素画，不占布局。
-      // A shadow appears only on a side that actually has more to scroll.
-      function sync() {
-        var max = wrap.scrollWidth - wrap.clientWidth;
-        outer.classList.toggle('can-scroll-l', wrap.scrollLeft > 2);
-        outer.classList.toggle('can-scroll-r', max > 2 && wrap.scrollLeft < max - 2);
-        btn.hidden = !(max > 8);
+    function sync() {
+      var n = columnCount(table);
+      var room = body.clientWidth || 0;
+      var fits = n > 0 && n <= MAX_FIT_COLS && n * COL_PX <= room;
+      table.classList.toggle('table-fit', fits);
+      // 量在切类之后：读 scrollWidth 会强制一次重排，拿到的就是折行后的宽度。
+      var max = wrap.scrollWidth - wrap.clientWidth;
+      outer.classList.toggle('can-scroll-l', wrap.scrollLeft > 2);
+      outer.classList.toggle('can-scroll-r', max > 2 && wrap.scrollLeft < max - 2);
+      btn.hidden = !(max > 8);
+    }
+
+    var syncRaf = 0;
+    function scheduleSync() {
+      if (syncRaf) { return; }
+      if (!window.requestAnimationFrame) { sync(); return; }
+      syncRaf = window.requestAnimationFrame(function () {
+        syncRaf = 0;
+        sync();
+      });
+    }
+
+    wrap.addEventListener('scroll', sync, { passive: true });
+    if (window.ResizeObserver) {
+      try { new ResizeObserver(scheduleSync).observe(wrap); } catch (e) {}
+    }
+    window.addEventListener('resize', sync, { passive: true });
+    // 图片落地、Callout 或手写 details 展开都会改变列宽，量两次：现在一次，load 之后再一次。
+    window.addEventListener('load', sync);
+    // <details> 默认收起时内部表格宽度为 0；第一次展开后必须重算，否则它永远停在「放不下」。
+    document.addEventListener('toggle', sync, true);
+    sync();
+  }
+
+  var tables = body.querySelectorAll('table');
+  for (var i = 0; i < tables.length; i++) { enhance(tables[i]); }
+})();
+`
+
+// blogImageLoaderJS is the site-wide image loader: a procedural halftone field that reveals each
+// image while it is still downloading, then hands the box back to the photo.
+//
+// Why WebGL and not a canvas filter: the field is per-pixel math (rotated grid, two travelling
+// diagonal wavefronts, chromatic dispersion between three dot grids), which a 2D context cannot do
+// without a lookup table per frame or a shader. It is also why this must never touch the image
+// itself: the source bitmap is NOT uploaded with texImage2D, so no cross-origin fetch happens, no
+// canvas is tainted, and a CDN-hosted cover cannot raise SecurityError. The shader owns every pixel
+// it draws.
+//
+// One offscreen GL canvas is shared by every slot, capped at 512px per side. Per slot the drawing
+// buffer is resized to that slot's real CSS size times min(dpr, 2), so a 90px thumbnail does not pay
+// for 512px of fragment work; the result is copied into the slot's own 2D canvas inside a try, so a
+// failed copy falls back to the CSS transition instead of leaving a broken slot.
+//
+// blogImageLoaderJS 是全站图片加载动效：一层程序化网点场，在图片还在下载时铺满盒子，下载完成后
+// 把盒子交还给照片。
+//
+// 为什么用 WebGL 而不是 2D 滤镜：网点场是逐像素的数学（旋转网格、两条对角行波、三色网点之间的
+// 色散），2D 上下文要么每帧查表、要么做不到。也正因如此，它绝不碰图片本身：源位图不会用
+// texImage2D 上传，因此不发生任何跨域抓取、没有画布被污染，CDN 上的封面也不可能抛出
+// SecurityError。每一像素都由着色器自己画。
+//
+// 所有槽位共用一个离屏 GL 画布，每边上限 512px。每个槽位的绘制缓冲按它真实的 CSS 尺寸乘
+// min(dpr,2) 重设，因此 90px 的缩略图不必为 512px 的逐片元计算买单；结果在 try 里拷进该槽位
+// 自己的 2D 画布，拷贝失败就退回纯 CSS 过渡，而不是留下一个坏掉的槽位。
+const blogImageLoaderJS = `
+(function () {
+  if (window.__fnsImgLoader) { return; }
+  window.__fnsImgLoader = 1;
+
+  // 减少动效：根本不调 getContext('webgl')，直接静态占位。
+  // 这不只是省电：某些低端设备上创建 GL 上下文本身就要几十毫秒，只在真要画的时候才付。
+  var mq = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+  if (mq && mq.matches) { return; }
+
+  var MAX_SIDE = 512;
+  var FRAME_BUDGET = 3;       // 每帧最多处理 3 张
+  var SLOT_TIMEOUT = 8000;    // 超过 8s 立即退出该槽位
+  var CACHE_GRACE = 80;       // 80ms 内已就绪的缓存图不启动闪烁
+
+  var glCanvas = null, gl = null, prog = null, uni = {};
+  var slots = [];
+  var raf = 0;
+  var lightMode = 0;
+
+  function readLightMode() {
+    var root = document.documentElement;
+    var cls = root.className || '';
+    if (/(^|\s)dark(\s|$)/.test(cls)) { return 0; }
+    if (/(^|\s)light(\s|$)/.test(cls)) { return 1; }
+    return (mqDark && mqDark.matches) ? 0 : 1;
+  }
+  var mqDark = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+  lightMode = readLightMode();
+
+  // 主题三路监听：站内自定义事件、<html class> 变化、系统偏好变化。
+  // 三条路都接上，是因为读者可能点站内主题键（第一条）、页面可能在首帧前由内联脚本改类（第二条），
+  // 也可能什么都不点而只改系统设置（第三条）。少接一条，就会有一批人停在错误的明暗档上。
+  window.addEventListener('fns:theme', function () { lightMode = readLightMode(); });
+  if (window.MutationObserver) {
+    try {
+      new MutationObserver(function () { lightMode = readLightMode(); })
+        .observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    } catch (e) {}
+  }
+  if (mqDark) {
+    if (mqDark.addEventListener) { mqDark.addEventListener('change', function () { lightMode = readLightMode(); }); }
+    else if (mqDark.addListener) { mqDark.addListener(function () { lightMode = readLightMode(); }); }
+  }
+
+  var VERT = 'attribute vec2 a;void main(){gl_Position=vec4(a,0.0,1.0);}';
+
+  // 网点场。u_density=80、u_dispersion=1.00、u_intensity=1.40 是站主在设计稿上定下的三档，
+  // 不是可以随手调的旋钮：密度决定网点在 512px 下约 6px 一格，正好在视网膜屏上看得见颗粒、
+  // 又不会密到糊成一片；色散 1.00 时三色分离约 0.06 个网格，是「银彩」而不是「故障」。
+  var FRAG = [
+    'precision mediump float;',
+    'uniform vec2 u_res;',
+    'uniform float u_time;',
+    'uniform float u_progress;',
+    'uniform float u_lightMode;',
+    'uniform float u_density;',
+    'uniform float u_dispersion;',
+    'uniform float u_intensity;',
+    'float dotAt(vec2 g, float radius, float soft){',
+    '  vec2 c = fract(g) - 0.5;',
+    '  float d = length(c);',
+    '  return 1.0 - smoothstep(radius - soft, radius + soft, d);',
+    '}',
+    'void main(){',
+    '  vec2 uv = gl_FragCoord.xy / u_res;',
+    '  float t = u_time;',
+    // 对角旅行双波：一正一斜两条波前，方向相反
+    '  float w1 = sin((uv.x + uv.y) * 6.2831 - t * 1.1);',
+    '  float w2 = sin((uv.x - uv.y) * 4.7124 + t * 0.8);',
+    '  float wave = 0.5 + 0.25 * (w1 + w2);',
+    '  float travel = 0.55 + 0.45 * wave;',
+    // 旋转 45 度的网格
+    '  vec2 g = vec2(uv.x + uv.y, uv.y - uv.x) * 0.7071 * u_density;',
+    '  float disp = (1.0 - u_progress) * u_dispersion * 0.06;',
+    '  float rad = 0.30 * travel * u_intensity;',
+    '  float r = dotAt(g + vec2(disp, disp), rad, 0.18);',
+    '  float m = dotAt(g, rad, 0.18);',
+    '  float b = dotAt(g - vec2(disp, disp), rad, 0.18);',
+    '  vec2 p = (gl_FragCoord.xy / u_res) - 0.5;',
+    '  p.x *= u_res.x / max(u_res.y, 1.0);',
+    '  float edgeSoft = 0.22;',
+    '  float reveal = clamp(u_progress * (1.0 + edgeSoft) - length(p) * 0.55 / edgeSoft, 0.0, 1.0);',
+    '  vec3 dots = vec3(r, m, b) * vec3(0.86, 0.90, 0.98);',
+    '  vec3 darkBg = vec3(0.078, 0.078, 0.086);',
+    '  vec3 lightBg = vec3(0.941, 0.933, 0.937);',
+    '  float lm = clamp(u_lightMode, 0.0, 1.0);',
+    '  vec3 bg = mix(darkBg, lightBg, lm);',
+    '  float amt = mix(1.0, 0.34, lm);',
+    '  vec3 col = bg + dots * amt * reveal * 1.15;',
+    // topLip：顶边一条极淡的高光，模拟纸卡的上沿
+    '  float lip = smoothstep(0.05, 0.0, uv.y) * (1.0 - lm);',
+    '  col += vec3(0.10, 0.12, 0.16) * lip * 0.8;',
+    '  gl_FragColor = vec4(col, 1.0);',
+    '}'
+  ].join('\n');
+
+  function compile(kind, src) {
+    var sh = gl.createShader(kind);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) { return null; }
+    return sh;
+  }
+
+  function ensureGL() {
+    if (gl !== null) { return !!gl; }
+    glCanvas = document.createElement('canvas');
+    glCanvas.width = MAX_SIDE;
+    glCanvas.height = MAX_SIDE;
+    try {
+      gl = glCanvas.getContext('webgl', { alpha: false, antialias: false, depth: false, preserveDrawingBuffer: true }) ||
+           glCanvas.getContext('experimental-webgl', { preserveDrawingBuffer: true });
+    } catch (e) { gl = null; }
+    if (!gl) { return false; }
+
+    var vs = compile(gl.VERTEX_SHADER, VERT);
+    var fs = compile(gl.FRAGMENT_SHADER, FRAG);
+    if (!vs || !fs) { gl = null; return false; }
+    prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { gl = null; return false; }
+    gl.useProgram(prog);
+
+    var buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    var loc = gl.getAttribLocation(prog, 'a');
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+    uni.res = gl.getUniformLocation(prog, 'u_res');
+    uni.time = gl.getUniformLocation(prog, 'u_time');
+    uni.progress = gl.getUniformLocation(prog, 'u_progress');
+    uni.light = gl.getUniformLocation(prog, 'u_lightMode');
+    uni.density = gl.getUniformLocation(prog, 'u_density');
+    uni.dispersion = gl.getUniformLocation(prog, 'u_dispersion');
+    uni.intensity = gl.getUniformLocation(prog, 'u_intensity');
+    gl.uniform1f(uni.density, 80.0);
+    gl.uniform1f(uni.dispersion, 1.00);
+    gl.uniform1f(uni.intensity, 1.40);
+    return true;
+  }
+
+  function dpr() { return Math.min(window.devicePixelRatio || 1, 2); }
+
+  function drawSlot(s, now) {
+    var w = Math.max(1, Math.round(s.cssW * dpr()));
+    var h = Math.max(1, Math.round(s.cssH * dpr()));
+    var scale = Math.min(1, MAX_SIDE / Math.max(w, h));
+    w = Math.max(1, Math.round(w * scale));
+    h = Math.max(1, Math.round(h * scale));
+    if (glCanvas.width !== w || glCanvas.height !== h) {
+      glCanvas.width = w;
+      glCanvas.height = h;
+    }
+    gl.viewport(0, 0, w, h);
+    gl.uniform2f(uni.res, w, h);
+    gl.uniform1f(uni.time, now * 0.001);
+    gl.uniform1f(uni.progress, s.progress);
+    gl.uniform1f(uni.light, lightMode);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.finish();
+    try {
+      s.ctx.clearRect(0, 0, s.canvas.width, s.canvas.height);
+      s.ctx.drawImage(glCanvas, 0, 0, s.canvas.width, s.canvas.height);
+    } catch (e) {
+      // 拷贝失败（极少数驱动/隐私模式）：立刻把槽位交给 CSS 过渡，不留一块空白。
+      // A failed copy (some drivers, some privacy modes): hand the slot back to the CSS
+      // transition immediately instead of leaving a blank rectangle.
+      finish(s, true);
+    }
+  }
+
+  function finish(s, immediate) {
+    if (!s || s.closed) { return; }
+    s.closed = true;
+    var card = s.card;
+    if (card) { card.classList.add('is-cover-ready'); }
+    if (s.wrap) { s.wrap.classList.add('is-ready'); }
+    if (immediate) {
+      if (s.canvas && s.canvas.parentNode) { s.canvas.parentNode.removeChild(s.canvas); }
+      return;
+    }
+    var c = s.canvas;
+    if (!c) { return; }
+    c.style.opacity = '0';
+    setTimeout(function () {
+      if (c.parentNode) { c.parentNode.removeChild(c); }
+    }, 320);
+  }
+
+  function frame(now) {
+    raf = 0;
+    var drawn = 0;
+    var i = 0;
+    while (i < slots.length) {
+      var s = slots[i];
+      if (!s || s.closed) { slots.splice(i, 1); continue; }
+      // 视口外的槽位不画：IntersectionObserver 还没回话时 visible 是 undefined，按可见处理。
+      if (s.visible === false) { i++; continue; }
+      if (s.ready || s.failed || now - s.t0 > SLOT_TIMEOUT) {
+        finish(s, false);
+        slots.splice(i, 1);
+        continue;
       }
-      wrap.addEventListener('scroll', sync, { passive: true });
-      if (window.ResizeObserver) {
-        try { new ResizeObserver(sync).observe(wrap); } catch (e) {}
+      // 逐帧收敛到 1：网点的色散在前 600ms 内收拢，之后是稳定的银彩颗粒，直到图片落地。
+      s.progress = Math.min(1, s.progress + 0.055);
+      if (drawn < FRAME_BUDGET) {
+        drawSlot(s, now);
+        drawn++;
       }
-      window.addEventListener('resize', sync, { passive: true });
-      // 图片落地会改变列宽，量两次：一次立即，一次在 load 之后。
-      sync();
-      window.addEventListener('load', sync);
-    });
-  })();
+      i++;
+    }
+    if (slots.length) { raf = requestAnimationFrame(frame); }
+  }
+
+  function kick() {
+    if (!raf && slots.length) { raf = requestAnimationFrame(frame); }
+  }
+
+  function makeCanvas(wrap) {
+    var c = document.createElement('canvas');
+    c.className = 'cover-gl';
+    c.setAttribute('aria-hidden', 'true');
+    var ctx = c.getContext('2d');
+    if (!ctx) { return null; }
+    return { canvas: c, ctx: ctx };
+  }
+
+  function slotFor(img) {
+    var card = img.closest ? img.closest('.post-card') : null;
+    var wrap = null;
+    var full = img.closest ? img.closest('a, .shelf-cover') : null;
+    if (!card && img.parentNode) { wrap = img.parentNode; }
+
+    if (card && !full) { return null; }
+
+    var made;
+    if (card) {
+      made = makeCanvas(card);
+      if (!made) { return null; }
+      // 封面画布插在链接里、img 之后：几何完全复用 .post-card .cover 的 60% 宽与遮罩。
+      (full || card).appendChild(made.canvas);
+    } else {
+      // 正文插图：外层 span 按原图 width/height 算 aspect-ratio，零 CLS。
+      var span = document.createElement('span');
+      span.className = 'img-gl';
+      var aw = parseInt(img.getAttribute('width') || '0', 10);
+      var ah = parseInt(img.getAttribute('height') || '0', 10);
+      if (aw > 0 && ah > 0) { span.style.aspectRatio = aw + ' / ' + ah; }
+      img.parentNode.insertBefore(span, img);
+      span.appendChild(img);
+      made = makeCanvas(span);
+      if (!made) { span.parentNode.insertBefore(img, span); span.parentNode.removeChild(span); return null; }
+      made.canvas.removeAttribute('class');
+      span.appendChild(made.canvas);
+      wrap = span;
+    }
+
+    var box = made.canvas.getBoundingClientRect();
+    var cssW = box.width || 0;
+    var cssH = box.height || 0;
+    if (!cssW || !cssH) {
+      made.canvas.parentNode.removeChild(made.canvas);
+      if (wrap && wrap.classList.contains('img-gl')) {
+        wrap.parentNode.insertBefore(img, wrap);
+        wrap.parentNode.removeChild(wrap);
+      }
+      return null;
+    }
+    made.canvas.width = Math.max(1, Math.round(cssW * dpr()));
+    made.canvas.height = Math.max(1, Math.round(cssH * dpr()));
+
+    return {
+      img: img,
+      canvas: made.canvas,
+      ctx: made.ctx,
+      card: card,
+      wrap: wrap && wrap.classList.contains('img-gl') ? wrap : null,
+      cssW: cssW,
+      cssH: cssH,
+      t0: performance.now ? performance.now() : Date.now(),
+      progress: 0,
+      ready: false,
+      failed: false,
+      closed: false
+    };
+  }
+
+  function attach(img) {
+    if (!img || img.getAttribute('data-gl-loader') === '1') { return; }
+    img.setAttribute('data-gl-loader', '1');
+    if (img.tagName !== 'IMG') { return; }
+
+    var done = function () {
+      var card = img.closest ? img.closest('.post-card') : null;
+      if (card) { card.classList.add('is-cover-ready'); }
+      // 图片已在浏览器缓存里（80ms 内就绪）：不启动闪烁动效，直接交还。
+      // 这不是优化，是正确性：一张已经解码完的图，读者看到的第一帧就该是图。
+      // The image is already decoded: skip the animation entirely.
+      for (var i = 0; i < slots.length; i++) {
+        if (slots[i].img === img) { slots[i].ready = true; kick(); return; }
+      }
+      if (card) { card.classList.add('is-cover-ready'); }
+    };
+    if (img.complete && img.naturalWidth > 0) {
+      var card0 = img.closest ? img.closest('.post-card') : null;
+      if (card0) { card0.classList.add('is-cover-ready'); }
+      return;
+    }
+    img.addEventListener('load', done);
+    img.addEventListener('error', function () { img.setAttribute('data-gl-loader-failed', '1'); done(); }, { once: true });
+  }
+
+  function scan() {
+    if (!ensureGL()) { return; }
+    var list = document.querySelectorAll('.post-card img.cover, .shelf-cover img, .post-body img');
+    var cands = [];
+    for (var i = 0; i < list.length; i++) {
+      var img = list[i];
+      if (cands.indexOf(img) < 0) { cands.push(img); }
+    }
+    for (var k = 0; k < cands.length; k++) {
+      var im = cands[k];
+      if (im.getAttribute('data-gl-loader') === '1') { continue; }
+      attach(im);
+      if (im.complete && im.naturalWidth > 0) { continue; }
+      if (im.getAttribute('data-gl-loader-failed') === '1') { continue; }
+      var s = slotFor(im);
+      if (s) { slots.push(s); }
+    }
+    // IntersectionObserver：只画视口内的槽位。没有它，一个 40 篇文章的列表会在首帧给 40 张图
+    // 同时开着 rAF —— 每一张都在算 1280×800 个片元的网点场。
+    if (slots.length && window.IntersectionObserver) {
+      try {
+        var io = new IntersectionObserver(function (entries) {
+          for (var j = 0; j < entries.length; j++) {
+            var e = entries[j];
+            for (var m = 0; m < slots.length; m++) {
+              if (slots[m].canvas === e.target) {
+                slots[m].visible = e.isIntersecting;
+              }
+            }
+          }
+        }, { rootMargin: '120px' });
+        for (var n = 0; n < slots.length; n++) { io.observe(slots[n].canvas); }
+      } catch (err) {}
+    }
+    kick();
+  }
+
+  var GRACE = CACHE_GRACE;
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function () { setTimeout(scan, GRACE); });
+  } else {
+    setTimeout(scan, GRACE);
+  }
+  // 站内导航（搜索面板、图谱面板里的图）会在首帧之后插入图片；一次 MutationObserver 覆盖它们，
+  // 而不是让每个组件各自记得调用加载动效。
+  if (window.MutationObserver) {
+    try {
+      var pending = 0;
+      new MutationObserver(function () {
+        if (pending) { return; }
+        pending = setTimeout(function () { pending = 0; scan(); }, 400);
+      }).observe(document.body, { childList: true, subtree: true });
+    } catch (e) {}
+  }
 })();
 `

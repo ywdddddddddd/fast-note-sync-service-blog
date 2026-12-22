@@ -1,6 +1,7 @@
 package routers
 
 import (
+	stdhtml "html"
 	"regexp"
 	"strconv"
 	"strings"
@@ -132,6 +133,7 @@ func extractTOCItems(html string) ([]tocItem, string) {
 	b.Grow(len(html) + 64)
 	lastEnd := 0
 	lastH2 := ""
+	lastH3 := ""
 	refsSeen := false
 
 	for _, m := range ms {
@@ -139,7 +141,15 @@ func extractTOCItems(html string) ([]tocItem, string) {
 		// 子匹配下标：m[0:2] 整体、m[2:4] 级别、m[4:6] 的 id、m[6:8] 的文本。
 		fullStart, fullEnd := m[0], m[1]
 		level := html[m[2]:m[3]]
-		text := strings.TrimSpace(tagStripRe.ReplaceAllString(html[m[6]:m[7]], ""))
+		// Goldmark escapes quotes and ampersands inside heading text (" becomes &quot;). Stripping
+		// the tags alone leaves that entity in the outline entry, and html/template then escapes
+		// the ampersand a second time: the reader sees a literal &quot;. Unescape once here so the
+		// template's own escaping is the only one the page ever applies.
+		//
+		// Goldmark 会把标题文本里的引号与 & 转义（" 变成 &quot;）。只去标签会把那个实体留在
+		// 大纲条目里，随后 html/template 再把 & 转义一次：读者看到的就是字面量 &quot;。
+		// 在这里反转义一次，使模板自己的转义成为页面唯一施加的那一次。
+		text := strings.TrimSpace(stdhtml.UnescapeString(tagStripRe.ReplaceAllString(html[m[6]:m[7]], "")))
 		if text == "" {
 			continue
 		}
@@ -195,11 +205,28 @@ func extractTOCItems(html string) ([]tocItem, string) {
 			// 参考区已收束：它的子标题是链接名，不是小节。
 			continue
 		}
+		// Three levels, one anchor each: an h2 opens a section, h3s hang under it, h4s hang under the
+		// nearest h3. Before this, every heading below h2 took the h2 as its parent, so an h4 that
+		// belonged to an h3 was drawn beside it and the outline lost the structure of a lecture note
+		// that nests three deep.
+		//
+		// 三层、一个锚点：h2 开启一节，h3 挂在它下面，h4 挂在最近的 h3 下面。在此之前，h2 以下的
+		// 每个标题都拿 h2 当父级，于是本该属于某个 h3 的 h4 被画在它旁边，一篇嵌到三层的讲义笔记
+		// 在大纲里丢掉了结构。
 		parent := ""
-		if lvl == 2 {
+		switch lvl {
+		case 2:
 			lastH2 = anchor
-		} else {
+			lastH3 = ""
+		case 3:
 			parent = lastH2
+			lastH3 = anchor
+		case 4:
+			if lastH3 != "" {
+				parent = lastH3
+			} else {
+				parent = lastH2
+			}
 		}
 		isRefs := strings.Contains(text, tocRefsMarker)
 		out = append(out, tocItem{

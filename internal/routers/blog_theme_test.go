@@ -3,6 +3,7 @@ package routers
 import (
 	"bytes"
 	"html/template"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -126,9 +127,14 @@ func TestBlogCSSTableLayout(t *testing.T) {
 		}
 	}
 	// The enhancement script is what wraps the tables; without it the CSS above does nothing.
+	// It lives in blogTableEnhanceJS now: the table shell is injected into the page-note template
+	// as well, because a wide table in a page note used to be clipped by html overflow-x:clip.
+	//
+	// 增强脚本负责包装表格；没有它上面的 CSS 什么都不做。它现在在 blogTableEnhanceJS 里：
+	// 表格外壳也注入页面笔记模板，因为页面笔记里的宽表曾被 html 的 overflow-x:clip 裁掉。
 	for _, want := range []string{"table-wrap-outer", "can-scroll-r", "table-full-layer"} {
-		if !strings.Contains(blogPostEnhanceJS, want) {
-			t.Errorf("blogPostEnhanceJS 缺少：%s", want)
+		if !strings.Contains(blogTableEnhanceJS, want) {
+			t.Errorf("blogTableEnhanceJS 缺少：%s", want)
 		}
 	}
 }
@@ -200,16 +206,22 @@ func TestBlogTOCGroups(t *testing.T) {
 	if !groups[2].Entry.IsRefsSection {
 		t.Error("「延伸串联与站内参考」没有被识别为参考区")
 	}
-	if !blogTOCShouldFold(items) == false {
-		// Six entries is short: folding it would cost a click to see what was already visible.
-		t.Error("六条大纲不应默认折叠")
+	if !blogTOCShouldFold(items) {
+		t.Error("带子标题的大纲应默认折叠到最高层级")
 	}
-	long := make([]tocEntry, 30)
-	for i := range long {
-		long[i] = tocEntry{ID: "x", Text: "节", Level: 2}
+	flat := make([]tocEntry, 30)
+	for i := range flat {
+		flat[i] = tocEntry{ID: "x", Text: "节", Level: 2}
 	}
-	if !blogTOCShouldFold(long) {
-		t.Error("三十条大纲应默认折叠")
+	if blogTOCShouldFold(flat) {
+		t.Error("三十条扁平 h2 大纲没有子级，不应默认折叠")
+	}
+	shortWithSub := []tocEntry{
+		{ID: "a", Text: "第一节", Level: 2},
+		{ID: "a1", Text: "小节", Level: 3, ParentID: "a"},
+	}
+	if !blogTOCShouldFold(shortWithSub) {
+		t.Error("短文章只要有子标题也应默认折叠")
 	}
 }
 
@@ -273,6 +285,15 @@ func TestBlogPostTemplateRendersNewFields(t *testing.T) {
 
 func TestBlogPostTemplateCarriesTheEnhancements(t *testing.T) {
 	post := blogPostTmpl.Tree.Root.String()
+	// The outline rows are rendered by the recursive tocnode template now, which is an associated
+	// template rather than part of the root tree; its attributes are still part of what the
+	// article page ships, so they are checked on that template.
+	//
+	// 大纲行现在由递归的 tocnode 模板渲染，它是关联模板而不是根树的一部分；它的属性仍然是文章页
+	// 发出的内容，因此在那个模板上检查。
+	if tn := blogPostTmpl.Lookup("tocnode"); tn != nil && tn.Tree != nil {
+		post += tn.Tree.Root.String()
+	}
 	for _, want := range []string{
 		"data-toc-fold",
 		"toc-fold",
@@ -311,8 +332,8 @@ func TestBlogPostTemplateCarriesTheEnhancements(t *testing.T) {
 	if !strings.Contains(blogPostEnhanceJS, "延伸串联与站内参考") {
 		t.Error("文章增强脚本没有识别文末参考区的标题")
 	}
-	if !strings.Contains(blogPostEnhanceJS, "refs-more") {
-		t.Error("文章增强脚本没有渲染展开按钮")
+	if strings.Contains(blogPostEnhanceJS, "refs-more") || strings.Contains(blogPostEnhanceJS, "is-folded") {
+		t.Error("文章增强脚本不应再折叠文末参考列表")
 	}
 	// The same trap as blog_injected_test: this constant is injected inside a script element, so a
 	// literal closing tag anywhere in it — even in a comment — is markup to the HTML parser.
@@ -599,6 +620,100 @@ func TestBlogThemeScriptBroadcastsTheme(t *testing.T) {
 	}
 }
 
+// TestBlogThemeBtnInPostAndPageTemplates 验证文章页与页面笔记都补齐独立 #fns-theme 按钮，
+// 且共用常量 blogThemeBtnPartial 拼入共享外壳与独立模板解析器。
+func TestBlogThemeBtnInPostAndPageTemplates(t *testing.T) {
+	if !strings.Contains(blogChromePartials, blogThemeBtnPartial) {
+		t.Error("blogChromePartials must embed blogThemeBtnPartial")
+	}
+	var postBuf, pageBuf bytes.Buffer
+	if err := blogPostTmpl.Execute(&postBuf, blogPostView{Title: "t · s", SiteName: "s", PostTitle: "标题", ActiveSlug: "slug"}); err != nil {
+		t.Fatalf("execute blogPostTmpl: %v", err)
+	}
+	if err := blogPageTmpl.Execute(&pageBuf, blogPageView{PageTitle: "友链", SiteName: "s", PageAlias: "friends"}); err != nil {
+		t.Fatalf("execute blogPageTmpl: %v", err)
+	}
+	if !strings.Contains(postBuf.String(), `id="fns-theme"`) {
+		t.Error("article page missing independent #fns-theme button")
+	}
+	if !strings.Contains(pageBuf.String(), `id="fns-theme"`) {
+		t.Error("page note missing independent #fns-theme button")
+	}
+	if !strings.Contains(blogThemeScript, "getElementById('fns-theme')") ||
+		!strings.Contains(blogThemeScript, "b.addEventListener('click'") {
+		t.Error("blogThemeScript must bind click handler on #fns-theme")
+	}
+	for _, want := range []string{
+		"function setInert(",
+		"function setHidden(",
+		"function focusDrawer(",
+		"window.addEventListener('resize'",
+		"syncMobileClosed()",
+	} {
+		if !strings.Contains(postBuf.String(), want) {
+			t.Errorf("article page drawer script missing %q", want)
+		}
+	}
+}
+
+// TestBlogRailPanelNotInRiseOrReveal 验证右侧 .rail>.panel 不再参与 fns-rise 延迟入场，
+// 也不在 .reveal 选择器中（首屏立即可见，不闪烁）。
+func TestBlogRailPanelNotInRiseOrReveal(t *testing.T) {
+	riseBody, ok := cssRuleBody(blogCSS, ".stats .stat,\n.list .item")
+	if !ok {
+		t.Fatal("找不到 fns-rise 入场规则")
+	}
+	if !strings.Contains(riseBody, "animation:fns-rise") {
+		t.Fatalf("fns-rise 规则内容异常：%s", riseBody)
+	}
+	if strings.Contains(riseBody, ".rail>.panel") {
+		t.Error("fns-rise 规则仍包含 .rail>.panel")
+	}
+	for _, bad := range []string{
+		".rail>.panel:nth-child(1)",
+		".rail>.panel:nth-child(2)",
+		".rail>.panel:nth-child(3)",
+	} {
+		if strings.Contains(blogCSS, bad) {
+			t.Errorf("blogCSS 仍保留右侧栏延迟规则 %s", bad)
+		}
+	}
+	if strings.Contains(blogThemeScript, ".aside, .rail, .footer") {
+		t.Error("blogThemeScript 的 .reveal 选择器仍包含 .rail")
+	}
+	if !strings.Contains(blogThemeScript, ".aside, .footer") {
+		t.Error("blogThemeScript 的 .reveal 选择器缺少 .aside/.footer 基线")
+	}
+}
+
+// TestBlogThemeScriptResizeObserverUsesRAFAndHysteresis 验证两处 ResizeObserver 均通过
+// requestAnimationFrame 合并执行以规避 loop 告警，且顶栏 is-scrolled 使用 24/8 迟滞阈值。
+func TestBlogThemeScriptResizeObserverUsesRAFAndHysteresis(t *testing.T) {
+	if !strings.Contains(blogThemeScript, "new ResizeObserver(scheduleMeasure).observe(docEl)") {
+		t.Error("docEl ResizeObserver 未走 requestAnimationFrame 合并回调")
+	}
+	if !strings.Contains(blogTableEnhanceJS, "new ResizeObserver(scheduleSync).observe(wrap)") {
+		t.Error("table-wrap ResizeObserver 未走 requestAnimationFrame 合并回调")
+	}
+	for _, want := range []string{
+		"window.requestAnimationFrame(function () {",
+		"if (!barScrolled && y > 24)",
+		"else if (barScrolled && y < 8)",
+	} {
+		if !strings.Contains(blogThemeScript, want) {
+			t.Errorf("blogThemeScript 缺少 %q", want)
+		}
+	}
+	for _, bad := range []string{
+		"new ResizeObserver(measure)",
+		"new ResizeObserver(sync)",
+	} {
+		if strings.Contains(blogThemeScript, bad) || strings.Contains(blogTableEnhanceJS, bad) {
+			t.Errorf("仍存在同步 ResizeObserver 回调：%s", bad)
+		}
+	}
+}
+
 // TestBlogCSSNavSearchBtnMatchesTopbar pins the top-bar three-piece alignment.
 //
 // The search button used to be 28px tall with an 8.8px radius and a 12px label, sitting between a
@@ -753,4 +868,133 @@ func TestBlogCSSImageRadiusAndScrims(t *testing.T) {
 			t.Errorf("prefers-reduced-motion 收尾总闸缺少 %q", want)
 		}
 	}
+}
+
+// TestBlogInlineScriptsCompile guards the failure that shipped in Stage 2: removing the old table
+// block from blogPostEnhanceJS left its outer IIFE unclosed, and every article page threw
+// "Uncaught SyntaxError: Unexpected end of input" at </script>. A string that merely looks like
+// JavaScript passes any substring check; only a parser catches an unclosed function expression.
+//
+// The test compiles each embedded script with node when it is available (it is on the dev and CI
+// hosts), and falls back to a bracket-balance check when it is not — so the guard still runs in a
+// bare environment.
+//
+// TestBlogInlineScriptsCompile 守住 Stage 2 上线的那次故障：从 blogPostEnhanceJS 拆走旧宽表代码时，
+// 外层 IIFE 的闭合漏掉了，于是每篇文章页都在 </script> 处抛出
+// "Uncaught SyntaxError: Unexpected end of input"。只是「看起来像 JS」的字符串能通过任何子串检查；
+// 只有解析器能抓到未闭合的函数表达式。
+//
+// 测试在 node 可用时用它编译每段内嵌脚本（开发机与 CI 上都有），不可用时退回括号配平检查——
+// 因此在裸环境里这条守卫仍然生效。
+func TestBlogInlineScriptsCompile(t *testing.T) {
+	scripts := []struct {
+		name string
+		src  string
+	}{
+		{"blogThemeScript", blogThemeScript},
+		{"blogPostEnhanceJS", blogPostEnhanceJS},
+		{"blogTableEnhanceJS", blogTableEnhanceJS},
+		{"blogImageLoaderJS", blogImageLoaderJS},
+		{"blogDockAwayJS", blogDockAwayJS},
+		{"blogReadProgJS", blogReadProgJS},
+		{"blogAudioScript", blogAudioScript},
+	}
+
+	node, nodeErr := exec.LookPath("node")
+	for _, sc := range scripts {
+		if strings.TrimSpace(sc.src) == "" {
+			t.Errorf("%s is empty", sc.name)
+			continue
+		}
+		if nodeErr == nil {
+			// `node --check` reads a file; -e runs it. new Function(src) compiles without running,
+			// which is exactly what a syntax check needs — no DOM, no side effects.
+			// `node --check` 读文件；-e 直接执行。new Function(src) 只编译不运行，正是语法检查需要的
+			// ——不需要 DOM，也没有副作用。
+			cmd := exec.Command(node, "-e", "new Function(require('fs').readFileSync(0,'utf8'))")
+			cmd.Stdin = strings.NewReader(sc.src)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Errorf("%s does not compile as JavaScript: %v\n%s", sc.name, err, out)
+			}
+			continue
+		}
+		if !jsBracesBalanced(sc.src) {
+			t.Errorf("%s has unbalanced braces/parens (and node is unavailable for a full parse)", sc.name)
+		}
+	}
+}
+
+// jsBracesBalanced is the node-less fallback: it counts (), {} and [] outside strings, comments
+// and regex literals. It is deliberately simple — it only has to catch an unclosed IIFE, which is
+// a depth that never returns to zero.
+//
+// jsBracesBalanced 是无 node 时的兜底：统计字符串、注释与正则字面量之外的 ()、{}、[]。
+// 它刻意简单——只需要抓到未闭合的 IIFE，也就是一个再没回到零的深度。
+func jsBracesBalanced(src string) bool {
+	var stack []byte
+	match := func(open byte) byte {
+		switch open {
+		case '(':
+			return ')'
+		case '{':
+			return '}'
+		case '[':
+			return ']'
+		}
+		return 0
+	}
+	inStr := byte(0)
+	inLineComment, inBlockComment := false, false
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if inLineComment {
+			if c == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
+		if inBlockComment {
+			if c == '*' && i+1 < len(src) && src[i+1] == '/' {
+				inBlockComment = false
+				i++
+			}
+			continue
+		}
+		if inStr != 0 {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == inStr {
+				inStr = 0
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(src) {
+			if src[i+1] == '/' {
+				inLineComment = true
+				i++
+				continue
+			}
+			if src[i+1] == '*' {
+				inBlockComment = true
+				i++
+				continue
+			}
+		}
+		if c == '\'' || c == '"' || c == '`' {
+			inStr = c
+			continue
+		}
+		switch c {
+		case '(', '{', '[':
+			stack = append(stack, match(c))
+		case ')', '}', ']':
+			if len(stack) == 0 || stack[len(stack)-1] != c {
+				return false
+			}
+			stack = stack[:len(stack)-1]
+		}
+	}
+	return len(stack) == 0 && inStr == 0 && !inBlockComment
 }

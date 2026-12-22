@@ -314,20 +314,46 @@ func TestFriendsPageApplyFormAndFlight(t *testing.T) {
 		`已收到你的申请，通过后会出现在上面。`,
 		`/blog/friends/apply`,
 		`id="warp-flight"`,
+		`id="warp-flight-wait"`,
+		`class="warp-flight-spin"`,
+		`id="warp-flight-target"`,
+		`正在前往友链站`,
 		`id="warp-flight-stage"`,
-		`id="warp-flight-title"`,
+		`id="warp-flight-skip"`,
+		`onReady: function`,
+		`is-3d-ready`,
+		`pageshow`,
 		`/blog/assets/warp-flight.js?v=`,
+		`/blog/assets/three-ocean.min.js?v=`,
+		`/blog/assets/ocean/clouds.webp?v=`,
+		`/blog/assets/ocean/sea.webp?v=`,
+		`/blog/assets/ocean/rays.webp?v=`,
 		`prefers-reduced-motion`,
-		`正在飞往（`,
-		`textContent`,
+		`theme: currentTheme()`,
+		`assetVer: ASSET_VER`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("friends page missing %q", want)
 		}
 	}
-	// 站名必须经 textContent 注入，不能拼进 HTML 字符串。
-	if !strings.Contains(out, "title.textContent = '正在飞往（' + name + '）的星球'") {
-		t.Error("flight title must be injected with textContent, not innerHTML")
+	// 加载层显示目标站点与加载圈；旧的纯享标题与把头像传给动画脚本的字段都应消失。
+	//
+	// The wait layer shows the target site and loading ring; the old caption id and passing the
+	// avatar into the animation script must be gone.
+	for _, forbidden := range []string{
+		`id="warp-flight-title"`,
+		`title.textContent`,
+		`avatar: avatar`,
+	} {
+		if strings.Contains(out, forbidden) {
+			t.Errorf("friends page must not render the old flight caption/avatar field %q", forbidden)
+		}
+	}
+	// 明暗主题必须在点击那一刻读一次：读者刚在页头切过主题，动画得跟着变。
+	//
+	// The theme is read at click time: a reader who just flipped the switch must get the right sky.
+	if !strings.Contains(out, "de.classList.contains('dark')") {
+		t.Error("flight must read the dark class before falling back to the system preference")
 	}
 	// 遮罩必须在取消 hidden 之前挂到 body：带 transform 的祖先会把 fixed 锚到祖先。
 	if !strings.Contains(out, "document.body.appendChild(overlay)") {
@@ -368,5 +394,52 @@ func TestFriendsPageEscapesAuthorText(t *testing.T) {
 	}
 	if strings.Contains(out, `<img src=x>`) {
 		t.Error("friend description was not escaped")
+	}
+}
+
+// TestFriendsPageThemeButtonAndConditionalDockTOC 验证页面笔记补齐独立主题按钮，
+// 无 TOC 的页面（如 /blog/friends）不渲染 #dock-toc，且脚本对 tabToc 有空保护。
+func TestFriendsPageThemeButtonAndConditionalDockTOC(t *testing.T) {
+	out := renderFriendsPage(t, blogPageView{
+		PageAlias:       "friends",
+		PageTitle:       "友链",
+		SiteName:        "Notes",
+		FriendGroups:    blogFriendGroups([]dto.BlogFriendDTO{{Name: "甲", URL: "https://jia.example.com"}}),
+		FriendsCopyText: "站名：Notes",
+	})
+	if !strings.Contains(out, `id="fns-theme"`) {
+		t.Error("friends page missing independent #fns-theme button")
+	}
+	if strings.Contains(out, `id="dock-toc"`) {
+		t.Error("friends page without TOC must not render #dock-toc")
+	}
+	if !strings.Contains(out, `if (tabToc)`) {
+		t.Error("page template script must guard tabToc with if (tabToc)")
+	}
+	// 抽屉焦点隔离与断点清理接线必须存在。
+	for _, want := range []string{
+		"function setInert(",
+		"function setHidden(",
+		"function focusDrawer(",
+		"window.addEventListener('resize'",
+		"syncMobileClosed()",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("friends page drawer script missing %q", want)
+		}
+	}
+
+	// 有 TOC 的页面笔记（如 /blog/about）仍渲染 #dock-toc 与主题按钮。
+	withTOC := renderFriendsPage(t, blogPageView{
+		PageAlias: "about",
+		PageTitle: "关于",
+		SiteName:  "Notes",
+		TOC:       []tocEntry{{ID: "a", Text: "第一节", Level: 2}},
+	})
+	if !strings.Contains(withTOC, `id="fns-theme"`) {
+		t.Error("about page missing independent #fns-theme button")
+	}
+	if !strings.Contains(withTOC, `id="dock-toc"`) {
+		t.Error("page with TOC must render #dock-toc")
 	}
 }

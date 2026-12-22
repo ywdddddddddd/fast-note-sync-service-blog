@@ -40,6 +40,15 @@ type askCandidate struct {
 	via    string  // how it was found, shown in the source list
 }
 
+func (s *shareService) askVectorStoreInstance() *askVectorStore {
+	s.askMu.Lock()
+	defer s.askMu.Unlock()
+	if s.askVectors == nil {
+		s.askVectors = newAskVectorStore()
+	}
+	return s.askVectors
+}
+
 // askVectorCandidates embeds the question and returns the closest passages.
 //
 // A build runs in the background on first use; while it is in flight this returns nothing and
@@ -58,18 +67,11 @@ func (s *shareService) askVectorCandidates(
 		return nil, nil
 	}
 
-	if s.askVectors == nil {
-		s.askMu.Lock()
-		if s.askVectors == nil {
-			s.askVectors = newAskVectorStore()
-		}
-		s.askMu.Unlock()
-	}
-
+	store := s.askVectorStoreInstance()
 	fingerprint := corpus.fingerprint()
-	idx := s.askVectors.get(opts.UID)
+	idx := store.get(opts.UID)
 	if idx == nil || idx.fingerprint != fingerprint {
-		if !s.askVectors.beginBuild(opts.UID) {
+		if !store.beginBuild(opts.UID) {
 			// Another question is already building it. Proceed on BM25 rather than wait.
 			// 另一个提问正在构建它。直接走 BM25，而不是等它。
 			return nil, nil
@@ -80,8 +82,8 @@ func (s *shareService) askVectorCandidates(
 		//
 		// 先尝试持久化副本：读约 1.9 MB 只要几毫秒，而重建要十来次嵌入往返、十几秒。
 		if loaded := s.loadAskVectorIndex(s.askVectorPath(opts.UID), corpus.notes, cfg, fingerprint); loaded != nil {
-			s.askVectors.put(opts.UID, loaded)
-			s.askVectors.endBuild(opts.UID)
+			store.put(opts.UID, loaded)
+			store.endBuild(opts.UID)
 			idx = loaded
 		} else {
 			notes := corpus.notes
@@ -109,13 +111,13 @@ func (s *shareService) askVectorCandidates(
 			// 堆栈也随之消失。safego.Go 会把 debug.Stack() 和 panic 值一起记下，
 			// 使下一次发生时不必重新编译就能定位。
 			safego.Go(s.logger, func() {
-				defer s.askVectors.endBuild(opts.UID)
+				defer store.endBuild(opts.UID)
 				built, err := s.buildVectorIndex(context.Background(), opts.UID, notes, cfg, fingerprint)
 				if err != nil {
 					s.logger.Warn("blog ask: vector index build failed, staying on BM25")
 					return
 				}
-				s.askVectors.put(opts.UID, built)
+				store.put(opts.UID, built)
 				if err := saveAskVectorIndex(s.askVectorPath(opts.UID), built); err != nil {
 					// Persistence is an optimisation, never a requirement: the index is
 					// already in memory and this question's answer is unaffected.

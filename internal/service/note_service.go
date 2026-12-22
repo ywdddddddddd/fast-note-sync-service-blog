@@ -153,24 +153,24 @@ type NoteService interface {
 // noteService implementation of NoteService interface
 // noteService 实现 NoteService 接口
 type noteService struct {
-	userRepo       domain.UserRepository      // User repository // 用户仓库
-	noteRepo       domain.NoteRepository      // Note repository // 笔记仓库
-	noteLinkRepo   domain.NoteLinkRepository  // Note link repository // 笔记链接仓库
-	fileRepo       domain.FileRepository      // File repository // 文件仓库
-	shareRepo      domain.UserShareRepository // Share repository for auto-revoke on delete // 分享仓库（删除时自动撤销）
+	userRepo       domain.UserRepository        // User repository // 用户仓库
+	noteRepo       domain.NoteRepository        // Note repository // 笔记仓库
+	noteLinkRepo   domain.NoteLinkRepository    // Note link repository // 笔记链接仓库
+	fileRepo       domain.FileRepository        // File repository // 文件仓库
+	shareRepo      domain.UserShareRepository   // Share repository for auto-revoke on delete // 分享仓库（删除时自动撤销）
 	historyRepo    domain.NoteHistoryRepository // Note history repository // 笔记历史仓库（rename 时迁移历史归属）
-	vaultService   VaultService               // Vault service // 仓库服务
-	folderService  FolderService              // Folder service // 文件夹服务
-	syncLogService SyncLogService             // Sync log service // 同步日志服务
-	sf             *singleflight.Group        // Singleflight group // 并发请求合并组
-	kmu            *keyedmutex.KeyedMutex     // Per-key mutex for write paths that must not share results across callers // 用于写路径的按 key 互斥锁，避免调用方之间共享结果
-	clientType     string                     // Client type // 客户端类型
-	clientName     string                     // Client name // 客户端名称
-	clientVer      string                     // Client version // 客户端版本
-	config         *ServiceConfig             // Service configuration // 服务配置
-	backupService  BackupService              // Backup service // 备份服务
-	gitSyncService GitSyncService             // Git sync service // Git 同步服务
-	countTimers    *sync.Map                  // Timers for CountSizeSum debounce // CountSizeSum 防抖计时器
+	vaultService   VaultService                 // Vault service // 仓库服务
+	folderService  FolderService                // Folder service // 文件夹服务
+	syncLogService SyncLogService               // Sync log service // 同步日志服务
+	sf             *singleflight.Group          // Singleflight group // 并发请求合并组
+	kmu            *keyedmutex.KeyedMutex       // Per-key mutex for write paths that must not share results across callers // 用于写路径的按 key 互斥锁，避免调用方之间共享结果
+	clientType     string                       // Client type // 客户端类型
+	clientName     string                       // Client name // 客户端名称
+	clientVer      string                       // Client version // 客户端版本
+	config         *ServiceConfig               // Service configuration // 服务配置
+	backupService  BackupService                // Backup service // 备份服务
+	gitSyncService GitSyncService               // Git sync service // Git 同步服务
+	countTimers    *sync.Map                    // Timers for CountSizeSum debounce // CountSizeSum 防抖计时器
 }
 
 // NewNoteService creates NoteService instance
@@ -503,6 +503,13 @@ func (s *noteService) ModifyOrCreate(ctx context.Context, uid int64, params *dto
 			// 笔记正文变了，因此由它构建的每个博客页面、来源清单与问答语料都已陈旧。
 			// 在返回前失效：下一个读者必须看到这次编辑，而不是编辑前缓存的页面。
 			InvalidateBlogCaches(uid)
+			// The text changed, so any audio generated from the previous version is stale. The
+			// blog persists that flag now, before its own debounce, so a restart in the next minute
+			// still knows to regenerate instead of serving the old voice.
+			//
+			// 正文变了，因此按上一版生成的音频过期。博客在（自己的防抖之前）立即持久化这个标记，
+			// 因此接下来一分钟内重启也仍知道要重新生成，而不是继续提供旧嗓音。
+			go triggerBlogArticleChange(uid, updated.Path)
 
 			return &result{isNew: isNew, dto: s.domainToDTO(updated)}, nil
 		}
@@ -551,6 +558,11 @@ func (s *noteService) ModifyOrCreate(ctx context.Context, uid int64, params *dto
 		//
 		// 新笔记可能已经被分享，它会改变索引、目录树与统计。刷新博客缓存的理由与修改路径相同。
 		InvalidateBlogCaches(uid)
+		// A newly created note may already be published (the share can exist before the note
+		// does), and it changes the text every audio entry for it was built from.
+		//
+		// 新建的笔记可能已经被发布（分享可以先于笔记存在），而它改变了为它构建的每份音频所依据的正文。
+		go triggerBlogArticleChange(uid, created.Path)
 
 		return &result{isNew: isNew, dto: s.domainToDTO(created)}, nil
 	}

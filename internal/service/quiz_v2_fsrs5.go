@@ -70,6 +70,14 @@ const (
 	fsrs5MaxDays = 365
 )
 
+// FSRS5AlgoSemver is the version stamped on every card and review-log row this path writes. It is
+// the label a later parameter fit (P2) and the ECE report (M12) group by, so two rows produced by
+// different formulas can never be averaged together by accident.
+//
+// FSRS5AlgoSemver 是这条路径写入每张卡片与每条复习日志的版本号。它是后续参数拟合（P2）与 ECE
+// 报告（M12）的分组标签，使两套公式产出的行绝不会被意外平均到一起。
+const FSRS5AlgoSemver = "v2.1.0"
+
 // The six business grades. The numbers are what the workbench sends, so they must not be
 // renumbered; fsrs5G is the only place that turns them into FSRS's own 1..4.
 //
@@ -200,25 +208,21 @@ func fsrs5DInit(fsrsG, bankDiff int) float64 {
 	return fsrsClamp(0.5*d0+0.5*prior, 1, 10)
 }
 
-// fsrs5UpdateD applies the FSRS-5 difficulty update: a linear drift by grade, a mean reversion
-// toward D0(good), and — when the bank knows how hard the question is — a fifth of that prior
-// blended back in so a card cannot drift away from what the question really costs.
+// fsrs5UpdateD applies the FSRS-5 difficulty update: a linear drift by grade and a mean reversion
+// toward D0(good). The bank's own difficulty is blended in by fsrs5DInit for a first learn only
+// (A6②): mixing 0.2*prior into every later review would keep pulling a card back to the label
+// printed on the question, so the difficulty dimension would never tell two readers apart.
 //
-// fsrs5UpdateD 应用 FSRS-5 的 difficulty 更新：按评分线性漂移、向 D0(good) 均值回归，并在题库
-// 知道题目难度时把该先验的五分之一混回去，使卡片的难度不会漂离题目真实的代价。
+// fsrs5UpdateD 应用 FSRS-5 的 difficulty 更新：按评分线性漂移、向 D0(good) 均值回归。题库难度只由
+// fsrs5DInit 在首学时融合（A6②）：每次复习都混入 0.2*prior 会不断把卡片拉回题目上印的标签，
+// 难度维度就永远区分不出两个读者。
 func fsrs5UpdateD(prev float64, fsrsG, bankDiff int) float64 {
 	g := qv2ClampInt(fsrsG, 1, 4)
-	d := prev
-	if d <= 0 {
-		d = fsrs5D0(g)
+	if prev <= 0 {
+		return fsrs5DInit(g, bankDiff)
 	}
-	d -= fsrs5W[6] * float64(g-3)
-	d = fsrs5W[7]*fsrs5D0(4) + (1-fsrs5W[7])*d
-	if bankDiff >= 1 && bankDiff <= 5 {
-		prior := 2.0 + 1.5*float64(bankDiff-1)
-		d = 0.8*d + 0.2*prior
-	}
-	return fsrsClamp(d, 1, 10)
+	d := prev - fsrs5W[6]*float64(g-3)
+	return fsrsClamp(fsrs5W[7]*fsrs5D0(4)+(1-fsrs5W[7])*d, 1, 10)
 }
 
 // fsrs5S0 is the stability a card gets from its very first answer. Again/Guess/Partial are the
@@ -366,29 +370,41 @@ type ScheduleTraceV2 struct {
 	Factors   []string
 }
 
-// FSRSScheduleV2 grades one card and returns the next card plus its trace.
+// FSRSScheduleV2Pure is the one scheduling pure function: the live grader, the AdjustSRS replay,
+// the M10 forward-load forecast and cmd/quizsim all call it, so the formulas exist exactly once.
+// Its arguments and return values are the ones FSRSScheduleV2 always had; that name is now a thin
+// alias kept for the call sites written against it.
 //
-// The four traps this function exists to close:
+// The rules a flashback obeys — and the reason this function is longer than the equations:
 //
-//  1. A flashback on an old card must never overwrite the multi-day interval the reader just
-//     earned by answering it correctly — otherwise three minutes of short-term memory erase a
-//     scheduling decision that was worth days.
-//  2. A flashback must drift difficulty gently (±0.1/±0.3) rather than run a full update: it
-//     is a same-sitting reinforcement, not a spaced review.
-//  3. The interval is anchored on nextRefresh, so "tomorrow" means the profile's next study
-//     day and not "24 hours from this second".
-//  4. A guessed answer never lengthens an interval: days = min(days, planned).
+//  1. A flashback on an old card never overwrites the multi-day interval or the last-review
+//     timestamp the reader just earned (A6①): three minutes of short-term memory must not erase
+//     a scheduling decision that was worth days.
+//  2. A flashback drifts difficulty gently (±0.1/±0.3) rather than running a full update: it is
+//     a same-sitting reinforcement, not a spaced review.
+//  3. The same-day ceiling (T-38): the positive gain fires at most once per study day, only for a
+//     card that failed today and has not been rescued yet, and it is capped at the stability the
+//     card held when that day started. A card that did not fail today only counts day_recovered.
+//  4. DayReps is consumed by a flashback and by nothing else, so one ordinary cross-day review
+//     cannot eat the day's three re-flashes.
+//  5. The interval is anchored on nextRefresh, so "tomorrow" means the profile's next study day
+//     and not "24 hours from this second"; a guessed answer never lengthens an interval.
 //
-// FSRSScheduleV2 为一张卡片判分并返回下一张卡片及其轨迹。
+// FSRSScheduleV2Pure 是唯一的调度纯函数：线上判分、AdjustSRS 重判、M10 前向负载推演与
+// cmd/quizsim 都调它，公式因此只有一份。参数与返回值与 FSRSScheduleV2 完全一致，后者现在是
+// 一层薄别名，留给按旧名字写的调用点。
 //
-// 这个函数存在的意义是堵住四个陷阱：
+// 回闪必须遵守的规则，也正是这个函数比方程更长的原因：
 //
-//  1. 老卡上的回闪绝不能覆盖读者刚刚靠答对挣来的多天间隔——否则三分钟的短期记忆会抹掉一个
-//     价值数天的调度决定。
+//  1. 老卡上的回闪绝不覆盖读者刚挣到的多天间隔与上次复习时间（A6①）：三分钟的短期记忆不该
+//     抹掉一个价值数天的调度决定。
 //  2. 回闪只让 difficulty 轻微漂移（±0.1/±0.3），而不是跑完整更新：它是当轮强化，不是间隔复习。
-//  3. 间隔锚定在 nextRefresh 上，因此「明天」指账号的下一个学习日，而不是「此刻起 24 小时」。
-//  4. 蒙对的答案绝不延长间隔：days = min(days, planned)。
-func FSRSScheduleV2(profileID, qid string, prev FSRSCard, grade int, h float64,
+//  3. 同日天花板（T-38）：正向增益每个学习日最多触发一次，只对今日曾失误且尚未补救的卡生效，
+//     并封顶在当日开始时的 stability。今日未失误的卡只记 day_recovered。
+//  4. DayReps 只由回闪消耗，别的都不消耗，因此一次普通的跨天复习吃不掉当天三次回闪额度。
+//  5. 间隔锚定在 nextRefresh 上，因此「明天」指账号的下一个学习日，而不是「此刻起 24 小时」；
+//     蒙对的答案绝不延长间隔。
+func FSRSScheduleV2Pure(profileID, qid string, prev FSRSCard, grade int, h float64,
 	now, nextRefresh int64, rTarget float64, bankDiff int, isFlashback bool, fuzzEnabled bool) (FSRSCard, ScheduleTraceV2) {
 
 	if grade < GradeAgain || grade > GradeMastered {
@@ -407,10 +423,8 @@ func FSRSScheduleV2(profileID, qid string, prev FSRSCard, grade int, h float64,
 
 	fsrsG := fsrs5G(grade)
 	next := prev
-	next.LastReviewAt = now
 	next.AlgoVer = 2
 	next.Grade = grade
-	next.DayReps++
 
 	s := prev.Stability
 	if s < 0 {
@@ -462,41 +476,61 @@ func FSRSScheduleV2(profileID, qid string, prev FSRSCard, grade int, h float64,
 
 	// ── Same-sitting flashback ────────────────────────────────────────────────────────────
 	if isFlashback {
-		if grade >= GradeGood {
-			if prev.DueAt > nextRefresh {
-				// Trap 1: the reader just earned a multi-day interval; a three-minute
-				// flashback must not spend it.
-				//
-				// 陷阱 1：读者刚挣到多天间隔，三分钟后的回闪不该花掉它。
-				next.DayRecovered++
-				next.LastR = r
-				next.LastH = h
-				trace.Days = planned
-				trace.Factors = append(trace.Factors, "回闪答对：保持原间隔不变")
-				return next, trace
-			}
-			s = fsrs5ShortTerm(s, 3)
-			d = fsrsClamp(d-0.1, 1, 10)
-			if next.State == FSRSStateNew {
-				next.State = FSRSStateLearning
-			}
-			next.DayRecovered++
-			trace.Factors = append(trace.Factors, "回闪答对：当轮强化")
-		} else {
+		// A flashback is the only thing that consumes the day's three re-flashes, and it is the
+		// only branch that may write LastReviewAt on a card that never had one (A6①).
+		//
+		// 回闪是当天三次额度唯一的消耗者，也是唯一可能给从未复习过的卡片写 LastReviewAt 的分支（A6①）。
+		next.DayReps++
+		if grade == GradeAgain {
 			s = fsrs5ShortTerm(s, 1)
 			d = fsrsClamp(d+0.3, 1, 10)
 			next.State = FSRSStateRelearning
 			next.DayFailed = 1
+			next.GraduatedReason = ""
+			next.DueAt = nextRefresh
+			next.LastInterval = 1
 			trace.Factors = append(trace.Factors, "回闪答错：回到明日复习")
+		} else {
+			if prev.DayFailed == 1 && prev.DayRecovered == 0 {
+				// One rescue per study day, capped at the stability the card held when the day
+				// started: re-flashing a card just failed must never beat answering it right
+				// the first time.
+				//
+				// 每个学习日只补救一次，并封顶在当日开始时的 stability：刚答错的卡靠回闪
+				// 绝不该赢过第一次就答对。
+				sRec := fsrs5ShortTerm(s, 3)
+				capS := fsrs5W[2]
+				if prev.StabilityBeforeDay > 0 {
+					capS = prev.StabilityBeforeDay
+				}
+				s = math.Min(sRec, capS)
+				d = fsrsClamp(d-0.1, 1, 10)
+				trace.Factors = append(trace.Factors, "回闪答对：当日首次补救")
+			} else {
+				// Nothing to rescue: the card either did not fail today (its multi-day interval
+				// is already scheduled) or has already been rescued once.
+				//
+				// 没有可补救的东西：卡片今日未失误（多天间隔已经排好），或已经补救过一次。
+				trace.Factors = append(trace.Factors, "回闪答对：不放大 S")
+			}
+			if prev.DueAt < nextRefresh {
+				next.DueAt = nextRefresh
+				next.LastInterval = 1
+			}
+			next.DayRecovered = prev.DayRecovered + 1
+			if next.State == FSRSStateNew {
+				next.State = FSRSStateLearning
+			}
+		}
+		if prev.LastReviewAt <= 0 {
+			next.LastReviewAt = now
 		}
 		next.Stability = fsrs5ClampS(s)
 		next.Difficulty = d
-		next.DueAt = nextRefresh
-		next.LastInterval = 1
 		next.FuzzPct = 0
 		next.LastR = r
 		next.LastH = h
-		trace.Days = 1
+		trace.Days = lastIntervalDays(next)
 		return next, trace
 	}
 
@@ -509,6 +543,7 @@ func FSRSScheduleV2(profileID, qid string, prev FSRSCard, grade int, h float64,
 		next.DueAt = now + int64(fsrs5MaxS)*fsrsDaySeconds
 		next.LastInterval = int(fsrs5MaxS)
 		next.FuzzPct = 0
+		next.LastReviewAt = now
 		next.LastR = r
 		next.LastH = h
 		trace.Days = int(fsrs5MaxS)
@@ -543,11 +578,13 @@ func FSRSScheduleV2(profileID, qid string, prev FSRSCard, grade int, h float64,
 		trace.Factors = append(trace.Factors, "遗忘：回到明日复习")
 
 	case firstLearn && grade <= GradePartial:
-		// A first "guess"/"partial" is not a multi-day memory yet.
+		// A first "guess"/"partial" is not a multi-day memory yet, but it is also not a failure:
+		// day_failed is only ever set by a lapse or by a wrong flashback, so this card does not
+		// earn the same-day rescue that a card answered wrong does.
 		//
-		// 首答的「蒙对」「部分会」还不是多天的记忆。
+		// 首答的「蒙对」「部分会」还不是多天的记忆，但也不是失误：day_failed 只由遗忘或回闪答错
+		// 置位，因此这张卡拿不到「答错卡」才有的同日补救。
 		next.State = FSRSStateLearning
-		next.DayFailed = 1
 		s = fsrs5S0(grade, bankDiff)
 		d = fsrs5DInit(fsrsG, bankDiff)
 		next.DueAt = nextRefresh
@@ -597,6 +634,12 @@ func FSRSScheduleV2(profileID, qid string, prev FSRSCard, grade int, h float64,
 	next.Difficulty = fsrsClamp(d, 1, 10)
 	next.LastR = r
 	next.LastH = h
+	// A cross-day review is the one place LastReviewAt is written unconditionally: it is what
+	// makes the next t a real elapsed time instead of an artefact of the flashback rule.
+	//
+	// 跨天复习是唯一无条件写 LastReviewAt 的地方：它使下一次的 t 是真实经过的时间，而不是回闪
+	// 规则留下的假象。
+	next.LastReviewAt = now
 	if next.Stability >= fsrs5MaxS {
 		trace.Factors = append(trace.Factors, "S 饱和")
 	}
@@ -606,6 +649,19 @@ func FSRSScheduleV2(profileID, qid string, prev FSRSCard, grade int, h float64,
 	}
 	trace.Factors = append(trace.Factors, fmt.Sprintf("难度 D=%.1f", next.Difficulty))
 	return next, trace
+}
+
+// FSRSScheduleV2 grades one card and returns the next card plus its trace. It is the name the
+// service and the tests were written against; the formulas live in FSRSScheduleV2Pure so that a
+// replay, a forecast and a live answer cannot drift apart.
+//
+// FSRSScheduleV2 为一张卡片判分并返回下一张卡片及其轨迹。它是服务与测试一直使用的名字；公式
+// 放在 FSRSScheduleV2Pure 里，使重判、推演与线上作答不会各自漂移。
+func FSRSScheduleV2(profileID, qid string, prev FSRSCard, grade int, h float64,
+	now, nextRefresh int64, rTarget float64, bankDiff int, isFlashback bool, fuzzEnabled bool) (FSRSCard, ScheduleTraceV2) {
+
+	return FSRSScheduleV2Pure(profileID, qid, prev, grade, h, now, nextRefresh, rTarget,
+		bankDiff, isFlashback, fuzzEnabled)
 }
 
 // fsrs5ClampRTarget bounds the desired retention to the range the settings panel offers. A
@@ -668,4 +724,209 @@ func FormatNextIntervalV2(now, dueAt, nextRefresh int64) string {
 		years = 1
 	}
 	return fmt.Sprintf("%d 年后复习", years)
+}
+
+// ── Per-study-day extension (#7/#12) ─────────────────────────────────
+
+// qv2CardDay is the per-study-day half of a card: the day streak, the day's difficulty drop, the
+// flashback sequence the server handed out, and the study day the wrong book was cleared on.
+//
+// It is a separate value rather than four more fields on FSRSCard because the cards themselves are
+// already persisted by qv2SaveCard, whose contract must not grow: a path that does not track the
+// day counters (a forecast, a re-grade of an old card) leaves them exactly as they were instead of
+// silently zeroing them.
+//
+// qv2CardDay 是卡片的按学习日那一半：当日连对、当日难度下降量、服务端下发的回闪序号，以及错题本被
+// 清除的那个学习日。
+//
+// 它是独立的值而不是 FSRSCard 上再加四个字段，因为卡片本身已由 qv2SaveCard 持久化，而那个契约不该
+// 变宽：不跟踪按日计数的路径（推演、对旧卡片重判）会让它们原样保留，而不是悄悄清零。
+type qv2CardDay struct {
+	DayStreak       int
+	DayDDrop        float64
+	FlashbackSeq    int
+	WrongClearedYmd string
+}
+
+const (
+	// qv2MaxSameDayRescues caps how many times one study day may rescue a card through the
+	// short-term update. One rescue per day is what keeps "answer it wrong, then re-flash it"
+	// from beating "answer it right the first time".
+	//
+	// qv2MaxSameDayRescues 限制一个学习日内可以通过短期更新补救同一张卡片的次数。每天一次，
+	// 正是它让「先答错再回闪」赢不过「一次答对」。
+	qv2MaxSameDayRescues = 1
+
+	// qv2MaxSameDayFlashbacks caps the consolidation loop of one card in one study day (#7).
+	// Six is three full chances at a three-in-a-row: enough to genuinely consolidate, few enough
+	// that a forged queue cannot grind a card's difficulty down by repetition.
+	//
+	// qv2MaxSameDayFlashbacks 限制同一张卡片在一个学习日内的巩固循环（#7）。六次是三轮完整的三连对
+	// 机会：足以真正巩固，又少到伪造的队列无法靠重复把卡片难度磨低。
+	qv2MaxSameDayFlashbacks = 6
+
+	// qv2DayStreakTarget is the "three in a row inside one study day" the consolidation loop is
+	// aiming at (#7). Reaching it is a real consolidation and lets the card leave today's queue.
+	//
+	// qv2DayStreakTarget 是巩固循环的目标「同一学习日内连对三次」（#7）。达到它就是真正的巩固，
+	// 卡片因此可以离开今日队列。
+	qv2DayStreakTarget = 3
+
+	// qv2DayDDropCap bounds how much difficulty one day may be credited with removing. The drop
+	// is a display/telemetry figure, so an anomalous pair of reviews must not report a whole
+	// point of "this got easier today".
+	//
+	// qv2DayDDropCap 限制一天可以被记为降低了多少难度。这个下降量是展示/遥测数字，因此一对异常
+	// 复习不能报告「今天这张卡简单了一整点」。
+	qv2DayDDropCap = 1.0
+)
+
+// qv2RolloverCardDay resets the per-day half when a card belongs to an earlier study day, and
+// records the stability the day starts with — the ceiling of the same-day rescue (T-38).
+//
+// It reports whether a rollover happened, so the caller can log it once instead of testing the day
+// key twice.
+//
+// qv2RolloverCardDay 在卡片属于更早的学习日时重置按日的那一半，并记下这一天开始时的
+// stability——也就是同日补救的天花板（T-38）。
+//
+// 它报告是否真的发生了跨日，使调用方只判一次日键、只记一条日志。
+func qv2RolloverCardDay(card *FSRSCard, day *qv2CardDay, dayYmd string) bool {
+	if card == nil || day == nil {
+		return false
+	}
+	if card.DayYmd == dayYmd {
+		return false
+	}
+	card.DayReps = 0
+	card.DayRecovered = 0
+	card.DayFailed = 0
+	card.DayYmd = dayYmd
+	card.StabilityBeforeDay = card.Stability
+	day.DayStreak = 0
+	day.DayDDrop = 0
+	day.FlashbackSeq = 0
+	day.WrongClearedYmd = ""
+	return true
+}
+
+// qv2ScheduleResult is what one extended schedule produced: the card, the per-day half, the trace,
+// and whether the day's consolidation loop hit its cap without reaching three in a row (#7).
+//
+// qv2ScheduleResult 是一次扩展调度产出的东西：卡片、按日的那一半、轨迹，以及当日巩固循环是否在
+// 没有连对三次的情况下触到上限（#7）。
+type qv2ScheduleResult struct {
+	Card                FSRSCard
+	Day                 qv2CardDay
+	Trace               ScheduleTraceV2
+	FlashbackCapReached bool
+}
+
+// FSRSScheduleV2Day schedules one review with the per-day bookkeeping of #7/#12 and returns every
+// piece the caller has to persist.
+//
+// The rule it adds on top of FSRSScheduleV2Pure is exactly the day streak:
+//
+//  1. A correct answer (grade >= Good) extends the day streak by one, a wrong one clears it.
+//  2. A flashback consumes one numbered slot, so the next flashback of the same card on the same
+//     day is only accepted with sequence n+1.
+//  3. When six flashbacks are spent and the streak still has not reached three, the card leaves
+//     today's queue gently — it falls due at the next study-day refresh — instead of being refused
+//     forever, and the caller is told so it can stop offering it (#7).
+//
+// FSRSScheduleV2Day 在 FSRSScheduleV2Pure 之上加上的规则恰好就是当日连对：
+//
+//  1. 答对（评分 >= Good）当日连对 +1，答错清零。
+//  2. 一次回闪消耗一个编号槽位，因此同一张卡同一天的下一次回闪只有在序号为 n+1 时才被接受。
+//  3. 六次回闪用尽且连对仍未达三次时，卡片温和地离开今日队列——到期日改为下一个学习日刷新点——
+//     而不是被永久拒绝，并把这件事告诉调用方，使它不再继续发这道题（#7）。
+func FSRSScheduleV2Day(profileID, qid string, prev FSRSCard, day qv2CardDay, grade int,
+	now, nextRefresh int64, rTarget float64, bankDiff int, isFlashback, fuzzEnabled bool) qv2ScheduleResult {
+
+	next, trace := FSRSScheduleV2Pure(profileID, qid, prev, grade, fsrs5H(grade), now, nextRefresh,
+		rTarget, bankDiff, isFlashback, fuzzEnabled)
+
+	out := qv2ScheduleResult{Card: next, Day: day, Trace: trace}
+	if grade >= GradeGood {
+		out.Day.DayStreak++
+	} else {
+		out.Day.DayStreak = 0
+	}
+	// The drop is measured against the difficulty the day started with, not against the previous
+	// review: two correct answers in a row must not report twice the improvement that happened
+	// once.
+	//
+	// 下降量对着这一天开始时的难度算，而不是对着上一次复习：连续两次答对不该把只发生过一次的
+	// 提升报告两遍。
+	startD := prev.Difficulty
+	if out.Day.DayDDrop < 0 {
+		out.Day.DayDDrop = 0
+	}
+	if startD > 0 && next.Difficulty > 0 && startD > next.Difficulty {
+		out.Day.DayDDrop = math.Min(qv2DayDDropCap, out.Day.DayDDrop+startD-next.Difficulty)
+	}
+	if isFlashback {
+		out.Day.FlashbackSeq++
+	}
+	if isFlashback && next.DayReps >= qv2MaxSameDayFlashbacks && out.Day.DayStreak < qv2DayStreakTarget {
+		// The consolidation loop is spent. A card that keeps being handed out and keeps not
+		// sticking must go back to tomorrow rather than loop forever inside one sitting.
+		//
+		// 巩固循环已用尽。一张反复发出却始终没记住的卡必须回到明天，而不是在一次自习里无限循环。
+		next.DueAt = nextRefresh
+		next.LastInterval = 1
+		out.Card = next
+		out.FlashbackCapReached = true
+		trace.Factors = append(trace.Factors,
+			fmt.Sprintf("今日回闪已满 %d 次（连对 %d/%d），明日再巩固",
+				qv2MaxSameDayFlashbacks, out.Day.DayStreak, qv2DayStreakTarget))
+		out.Trace = trace
+	}
+	return out
+}
+
+// qv2LearnedDay applies the 「已会」 rule (#12) to an extended schedule result: the reader says they
+// already know the question, so it is scheduled exactly like a FSRS "Good" answer, the day streak is
+// filled to the target (the consolidation the loop was chasing has happened), and the wrong book is
+// cleared for this study day.
+//
+// It deliberately does NOT graduate the card permanently: 「已会」 is a statement about today, not a
+// promise for ten years, and the 3650-day retirement stays reserved for the explicit 「掌握」 grade
+// and the clean-streak rule.
+//
+// qv2LearnedDay 把「已会」规则（#12）应用到一次扩展调度结果上：读者说这道题已经会了，因此它完全按
+// FSRS 的 Good 排期，当日连对被填到目标值（巩固循环一直在追的那件事已经发生），并且错题本在这个
+// 学习日被清除。
+//
+// 它刻意不让卡片永久毕业：「已会」是对今天的陈述，不是十年的许诺，3650 天的退役仍然只留给显式的
+// 「掌握」评分与全对连击规则。
+func qv2LearnedDay(res qv2ScheduleResult, dayYmd string) qv2ScheduleResult {
+	res.Day.DayStreak = qv2DayStreakTarget
+	res.Day.WrongClearedYmd = dayYmd
+	res.FlashbackCapReached = false
+	res.Trace.Factors = append(res.Trace.Factors, "已会：按 Good 排入复习，并清除错题本")
+	return res
+}
+
+// qv2CapStabilityForDay holds a card's stability at the value it started the day with, and re-derives
+// its due date from that capped stability.
+//
+// It exists for exactly one rule (#12): a card that failed earlier today and is now declared 「已会」
+// must not end the day stronger than it began it. Without the cap, one wrong answer plus one skip
+// would be worth more than answering it right the first time.
+//
+// qv2CapStabilityForDay 把卡片的 stability 压回这一天开始时的值，并按压过之后的 stability 重算到期日。
+//
+// 它只服务于一条规则（#12）：一张今天早些时候答错、现在被声明「已会」的卡片，不能在一天结束时比
+// 开始时更强。没有这个上限，一次答错加一次跳过会比一次答对更值钱。
+func qv2CapStabilityForDay(next *FSRSCard, capS, rTarget float64, nextRefresh int64) {
+	if next == nil || capS <= 0 || next.Stability <= capS {
+		return
+	}
+	next.Stability = fsrs5ClampS(capS)
+	days := int(math.Round(fsrs5Interval(next.Stability, fsrs5ClampRTarget(rTarget))))
+	days = qv2ClampInt(days, 1, fsrs5MaxDays)
+	next.DueAt = nextRefresh + int64(days-1)*fsrsDaySeconds
+	next.LastInterval = days
+	next.Explain = append(next.Explain, fmt.Sprintf("当日曾失误：S 封顶 %.1f 天", next.Stability))
 }

@@ -544,6 +544,11 @@ const blogGraphPageCSS = `
      配在 min-height:72dvh 的舞台上几乎不可见。 */
   box-shadow:0 24px 64px -12px #00000040,0 4px 16px -4px #00000026}
 .gs-stage .graph-svg{display:block;width:100%;height:100%;touch-action:none;user-select:none;-webkit-user-select:none}
+/* Canvas 渲染（触控设备）。与 .graph-svg 同一套盒子规则：引擎在手机上换 canvas、在电脑上继续用
+   SVG，两个元素的尺寸必须一致，否则同一页在两种设备上会得到两个高度。
+   touch-action:none 同样是硬要求——手指在图谱上滑动不该把外层抽屉一起拖着滚。 */
+.gs-stage .graph-canvas{display:block;width:100%;height:100%;touch-action:none;
+  user-select:none;-webkit-user-select:none}
 .gs-stage svg:not(.graph-svg){display:block;width:100%;height:auto}
 .gs-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;
   gap:.5rem;font-size:.875rem;color:var(--muted-foreground);text-align:center;

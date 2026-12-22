@@ -256,6 +256,13 @@ INDEX_SQL = [
     "CREATE INDEX idx_q_group ON quiz_questions(group_key, group_seq);",
     "CREATE INDEX idx_q_mode ON quiz_questions(bank_key, q_mode, type_str);",
     "CREATE INDEX idx_q_dup ON quiz_questions(dup_school_count DESC);",
+    # Scope + reading order in one covering index: a plan's scope filter and its
+    # bank/subject/chapter/sort_order ORDER BY are answered from index pages alone, so counting a
+    # scope and streaming new questions never touch the data pages that hold the question bodies.
+    #
+    # 范围与阅读顺序合一的一条覆盖索引：计划的范围筛选加上它按库/学科/章节/sort_order 的排序都
+    # 只读索引页即可完成，因此统计范围与流式取新题都不会碰到装着题干的那些数据页。
+    "CREATE INDEX idx_q_scope_order ON quiz_questions(bank_key, subject_id, chapter_id, sort_order, qid);",
 ]
 
 FTS_COLUMNS = "qid UNINDEXED, stem, explanation, restore_text"

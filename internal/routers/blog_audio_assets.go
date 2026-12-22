@@ -332,11 +332,45 @@ const blogAudioScript = `
     return ans;
   }
 
+  // unfoldFor expands any manual <details> block that contains the given Range's node.
+  //
+  // Body folding is disabled on the blog (no h3 section folding), so this is normally a no-op.
+  // It still opens author-written <details> ancestors: a sentence inside a closed block has no
+  // layout, and scrollIntoView on it does nothing. It never folds it back.
+  //
+  // unfoldFor 展开任何包含该 Range 节点的作者手写 <details> 块。
+  //
+  // 博客正文已禁止折叠（不再折叠 h3 小节），因此通常什么也不做。
+  // 它仍会展开作者自己写的 <details> 祖先：收起块里的句子没有布局，scrollIntoView 无效。
+  // 它不会自动合回。
+  function unfoldFor(range) {
+    if (!range || !range.startContainer) return;
+    var node = range.startContainer;
+    var el = node.nodeType === 1 ? node : node.parentElement;
+    if (!el || !el.closest) return;
+    var det = el.closest('details');
+    while (det) {
+      det.open = true;
+      det = det.parentElement && det.parentElement.closest ? det.parentElement.closest('details') : null;
+    }
+  }
+
   function scrollToCurrent(i) {
     if (Date.now() < followPausedUntil) return;
     var r = sentences[i] && sentences[i].range;
     if (!r) return;
+    // 折叠区里的句子先展开，再量：展开会改变布局，量在前一帧的矩形上只会把页面滚到错位置。
+    // Expand before measuring: the expansion changes layout, and a rect measured before it lands
+    // the scroll somewhere else entirely.
+    unfoldFor(r);
     var rect = r.getBoundingClientRect();
+    // 零矩形：句子在一个仍然隐藏（display:none）的祖先里。没有这一步，rect.top 是 0，
+    // top 算出负数被夹到 0，于是 window.scrollTo(0) 把页面弹回顶部——听全文每读到一句就把读者踢回开头。
+    //
+    // A zero rect means the sentence still sits under a display:none ancestor. Without this guard
+    // rect.top is 0, top goes negative, gets clamped to 0, and window.scrollTo(0) yanks the page
+    // back to the top on every sentence.
+    if (!rect.height && !rect.width) return;
     var h = window.innerHeight;
     if (rect.top >= h * 0.28 && rect.bottom <= h * 0.72) return;
     var top = window.scrollY + rect.top - h * 0.42;

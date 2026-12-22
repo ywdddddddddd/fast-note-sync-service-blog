@@ -792,10 +792,9 @@ func (s *shareService) loadBlogSources(ctx context.Context, uid int64) ([]*blogH
 		if ref, cover := parseBlogCover(note.Content, note.Path); cover != nil {
 			if file, cerr := s.resolveBlogCoverFile(ctx, uid, note.VaultID, note.Path, ref); cerr == nil && file != nil {
 				if s.ensureCoverResource(ctx, uid, sh, file) {
-					if token, terr := s.tokenManager.ShareGenerate(sh.ID, uid, sh.Resources); terr == nil {
-						cover.URL = buildSharedFileAPIURL(file.ID, token, "")
-						src.Cover = cover
-					}
+					imgs := blogBodyImages{sid: sh.ID, uid: uid, secret: s.stableFileTokenSecret()}
+					cover.URL = imgs.originURL(file)
+					src.Cover = cover
 				}
 			}
 		}

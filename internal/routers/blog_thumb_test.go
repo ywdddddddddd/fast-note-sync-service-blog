@@ -1,10 +1,13 @@
 package routers
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -305,4 +308,46 @@ func TestServeCachedFileLegacyIsNotImmutable(t *testing.T) {
 	assert.True(t, serveCachedFile(c, dst, "image/jpeg", cacheControlLegacy))
 	assert.NotContains(t, w.Header().Get("Cache-Control"), "immutable")
 	assert.Equal(t, "public, max-age=604800", w.Header().Get("Cache-Control"))
+}
+
+// TestServeBlogThumbRejectsUnauthorizedTokenBeforeCache pins that a cached thumbnail cannot be
+// served without a valid stable token for that exact file: both a forged legacy token and a
+// forged bf1 token must get 404 with an empty body, while a genuinely signed token serves the
+// cached file.
+//
+// TestServeBlogThumbRejectsUnauthorizedTokenBeforeCache 钉住缓存缩略图在缺少对应文件的真实令牌时
+// 不得投递：伪造的旧版令牌与伪造的 bf1 令牌都必须返回 404 且正文为空，而真实签名的令牌可以命中缓存。
+func TestServeBlogThumbRejectsUnauthorizedTokenBeforeCache(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	secret := "share-secret"
+	container := app.NewTestApp(&app.Services{})
+	container.Config().Security.ShareTokenKey = secret
+	enabled := true
+	container.Config().Blog.Enabled = &enabled
+	container.Config().Storage.LocalFS.SavePath = t.TempDir()
+
+	const fileID int64 = 42
+	const rev = "1700000000000"
+	idStr := strconv.FormatInt(fileID, 10)
+	cacheDir := blogImageCacheDir(container)
+	assert.NoError(t, os.MkdirAll(cacheDir, 0o755))
+	dst := filepath.Join(cacheDir, fmt.Sprintf("%s_%s_w%d_q%d.jpg", cacheKeyPart(idStr), rev, blogThumbWidth, blogThumbQuality))
+	assert.NoError(t, os.WriteFile(dst, []byte("cached-thumb"), 0o644))
+
+	for _, token := range []string{"legacy-forged-token", "bf1.42.7.42.forged"} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/blog/thumb?id="+idStr+"&v="+rev+"&share_token="+url.QueryEscape(token), nil)
+		serveBlogThumb(c, container)
+		assert.Equal(t, http.StatusNotFound, c.Writer.Status(), "token %q", token)
+		assert.Zero(t, w.Body.Len(), "token %q must not leak cached bytes", token)
+	}
+
+	good := pkgapp.GenerateStableBlogFileToken(42, 7, fileID, pkgapp.BlogFileTokenSecret(secret))
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/blog/thumb?id="+idStr+"&v="+rev+"&share_token="+url.QueryEscape(good), nil)
+	serveBlogThumb(c, container)
+	assert.Equal(t, http.StatusOK, c.Writer.Status())
+	assert.Equal(t, "cached-thumb", w.Body.String())
 }

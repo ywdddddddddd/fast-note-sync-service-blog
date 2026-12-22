@@ -13,6 +13,23 @@ import "html/template"
 //
 // 它是一份字符串而不是四份拷贝，因为四段 head 曾经各自漂移：首页带着一个文章页没有的
 // og:image，而改一个备案号要在每个模板里改一遍。片段不会与自己不一致。
+// blogThemeBtnPartial is the three-state theme button shared by the shared chrome and the
+// standalone article/page templates. It is a Go string constant rather than a {{define}} partial:
+// blogPostTmpl and blogPageTmpl are separate template.New() parsers, so a {{template "themebtn"}}
+// call without a matching definition in each parser would panic at startup.
+//
+// blogThemeBtnPartial 是共用外壳与独立文章页/页面笔记共用的三态主题按钮。
+// 它是 Go 字符串常量而不是 {{define}} 片段：blogPostTmpl 与 blogPageTmpl 是各自独立的
+// template.New() 解析器，在缺少定义的解析器里直接 {{template "themebtn"}} 会在启动时 panic。
+const blogThemeBtnPartial = `<button type="button" class="theme-btn" id="fns-theme" data-mode="system" aria-label="切换主题" title="主题：跟随系统">
+    <span class="tl tl-system" data-state="system" data-src="/blog/lottie/smartphone.json" aria-hidden="true"></span>
+    <span class="tl tl-dark" data-state="dark" data-src="/blog/lottie/moon.json" aria-hidden="true"></span>
+    <span class="tl tl-light" data-state="light" data-src="/blog/lottie/sun.json" aria-hidden="true"></span>
+    <svg class="ti ti-auto" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0a8 8 0 1 0 0 16A8 8 0 0 0 8 0Zm5.9 5h-2.3A13 13 0 0 0 10.3 1.6 6.5 6.5 0 0 1 13.9 5ZM8 1.6c.6.8 1.2 2 1.6 3.4H6.4C6.8 3.6 7.4 2.4 8 1.6ZM6.1 1.6A13 13 0 0 0 4.8 5H2.1a6.5 6.5 0 0 1 4-3.4ZM1.6 6.5h2.8a15 15 0 0 0 0 3H1.6a6.5 6.5 0 0 1 0-3Zm3 4.5c.2 1 .5 2 1 2.9a6.5 6.5 0 0 1-3.5-2.9h2.5Zm3.4 3.4a11 11 0 0 1-1.6-3.4h3.2a11 11 0 0 1-1.6 3.4Zm2.3-4.4c.1-1 .1-2 0-3H5.7a13 13 0 0 0 0 3h4.6Zm.6 3.9c.4-.9.7-1.9.9-2.9h2.5a6.5 6.5 0 0 1-3.4 2.9Zm1.1-4.4c.1-1 .1-2 0-3h2.8a6.5 6.5 0 0 1 0 3h-2.8Z"/></svg>
+    <svg class="ti ti-dark" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M9.6.75a.75.75 0 0 1 .44.87 5.5 5.5 0 0 0 6.68 6.68.75.75 0 0 1 .87.44 7 7 0 1 1-7.99-7.99Z"/></svg>
+    <svg class="ti ti-light" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm0 1.5a.75.75 0 0 1 .75.75v1a.75.75 0 0 1-1.5 0v-1A.75.75 0 0 1 8 13.5Zm0-12a.75.75 0 0 1 .75.75v1a.75.75 0 0 1-1.5 0v-1A.75.75 0 0 1 8 1.5Zm6.5 6.5a.75.75 0 0 1-.75.75h-1a.75.75 0 0 1 0-1.5h1a.75.75 0 0 1 .75.75Zm-12 0a.75.75 0 0 1-.75.75h-1a.75.75 0 0 1 0-1.5h1a.75.75 0 0 1 .75.75Zm10.6-4.6a.75.75 0 0 1 0 1.06l-.7.71a.75.75 0 1 1-1.06-1.06l.7-.71a.75.75 0 0 1 1.06 0ZM4.66 9.94a.75.75 0 0 1 0 1.06l-.7.71A.75.75 0 0 1 2.9 10.65l.7-.71a.75.75 0 0 1 1.06 0Zm8.6 2.77a.75.75 0 0 1-1.06 0l-.7-.71a.75.75 0 1 1 1.06-1.06l.7.7a.75.75 0 0 1 0 1.07ZM4.66 6.06a.75.75 0 0 1-1.06 0l-.7-.7A.75.75 0 1 1 3.96 4.3l.7.7a.75.75 0 0 1 0 1.06Z"/></svg>
+  </button>`
+
 var blogChromePartials = `
 {{define "bloghead"}}<!DOCTYPE html>
 <html lang="zh-CN">
@@ -47,6 +64,7 @@ var blogChromePartials = `
      there before the reader presses ⌘K. The token is searchAssetVer (blogSearchAssetVer): one
      constant to bump, and every page's URL changes with it. -->
 <script defer src="/blog/search.js?v={{searchAssetVer}}"></script>
+<script defer src="/blog/changelog.js?v={{changelogAssetVer}}"></script>
 <style>{{.CSS}}</style>
 </head>
 {{end}}
@@ -64,6 +82,7 @@ var blogChromePartials = `
         <a href="/blog/all">全部笔记</a>
         {{range .Sections}}<a href="/blog/c/{{.Slug}}">{{.Name}}<span class="dd-n">{{.Count}}</span></a>{{end}}
         <a href="/blog/archives">归档</a>
+        <a href="/blog/changelog">更新记录</a>
       </div>
     </div>
     <a href="/blog/graph">图谱</a>
@@ -89,14 +108,7 @@ var blogChromePartials = `
     <svg class="nav-search-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.4"/><path d="m10.4 10.4 3.1 3.1"/></svg>
     <span class="nav-search-k">⌘K</span>
   </button>
-  <button type="button" class="theme-btn" id="fns-theme" data-mode="system" aria-label="切换主题" title="主题：跟随系统">
-    <span class="tl tl-system" data-state="system" data-src="/blog/lottie/smartphone.json" aria-hidden="true"></span>
-    <span class="tl tl-dark" data-state="dark" data-src="/blog/lottie/moon.json" aria-hidden="true"></span>
-    <span class="tl tl-light" data-state="light" data-src="/blog/lottie/sun.json" aria-hidden="true"></span>
-    <svg class="ti ti-auto" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0a8 8 0 1 0 0 16A8 8 0 0 0 8 0Zm5.9 5h-2.3A13 13 0 0 0 10.3 1.6 6.5 6.5 0 0 1 13.9 5ZM8 1.6c.6.8 1.2 2 1.6 3.4H6.4C6.8 3.6 7.4 2.4 8 1.6ZM6.1 1.6A13 13 0 0 0 4.8 5H2.1a6.5 6.5 0 0 1 4-3.4ZM1.6 6.5h2.8a15 15 0 0 0 0 3H1.6a6.5 6.5 0 0 1 0-3Zm3 4.5c.2 1 .5 2 1 2.9a6.5 6.5 0 0 1-3.5-2.9h2.5Zm3.4 3.4a11 11 0 0 1-1.6-3.4h3.2a11 11 0 0 1-1.6 3.4Zm2.3-4.4c.1-1 .1-2 0-3H5.7a13 13 0 0 0 0 3h4.6Zm.6 3.9c.4-.9.7-1.9.9-2.9h2.5a6.5 6.5 0 0 1-3.4 2.9Zm1.1-4.4c.1-1 .1-2 0-3h2.8a6.5 6.5 0 0 1 0 3h-2.8Z"/></svg>
-    <svg class="ti ti-dark" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M9.6.75a.75.75 0 0 1 .44.87 5.5 5.5 0 0 0 6.68 6.68.75.75 0 0 1 .87.44 7 7 0 1 1-7.99-7.99Z"/></svg>
-    <svg class="ti ti-light" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm0 1.5a.75.75 0 0 1 .75.75v1a.75.75 0 0 1-1.5 0v-1A.75.75 0 0 1 8 13.5Zm0-12a.75.75 0 0 1 .75.75v1a.75.75 0 0 1-1.5 0v-1A.75.75 0 0 1 8 1.5Zm6.5 6.5a.75.75 0 0 1-.75.75h-1a.75.75 0 0 1 0-1.5h1a.75.75 0 0 1 .75.75Zm-12 0a.75.75 0 0 1-.75.75h-1a.75.75 0 0 1 0-1.5h1a.75.75 0 0 1 .75.75Zm10.6-4.6a.75.75 0 0 1 0 1.06l-.7.71a.75.75 0 1 1-1.06-1.06l.7-.71a.75.75 0 0 1 1.06 0ZM4.66 9.94a.75.75 0 0 1 0 1.06l-.7.71A.75.75 0 0 1 2.9 10.65l.7-.71a.75.75 0 0 1 1.06 0Zm8.6 2.77a.75.75 0 0 1-1.06 0l-.7-.71a.75.75 0 1 1 1.06-1.06l.7.7a.75.75 0 0 1 0 1.07ZM4.66 6.06a.75.75 0 0 1-1.06 0l-.7-.7A.75.75 0 1 1 3.96 4.3l.7.7a.75.75 0 0 1 0 1.06Z"/></svg>
-  </button>
+  ` + blogThemeBtnPartial + `
   <button type="button" class="burger" id="fns-burger" aria-label="菜单" aria-expanded="false" aria-controls="fns-mnav"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1 2.75A.75.75 0 0 1 1.75 2h12.5a.75.75 0 0 1 0 1.5H1.75A.75.75 0 0 1 1 2.75Zm0 5A.75.75 0 0 1 1.75 7h12.5a.75.75 0 0 1 0 1.5H1.75A.75.75 0 0 1 1 7.75ZM1.75 12h12.5a.75.75 0 0 1 0 1.5H1.75a.75.75 0 0 1 0-1.5Z"/></svg></button>
 </div></header>
 <div class="mnav" id="fns-mnav" hidden>
@@ -106,6 +118,7 @@ var blogChromePartials = `
   <a href="/blog/quiz">刷题</a>
   {{range .Sections}}<a href="/blog/c/{{.Slug}}">{{.Name}}<span class="dd-n">{{.Count}}</span></a>{{end}}
   <a href="/blog/archives">归档</a>
+  <a href="/blog/changelog">更新记录</a>
   <div class="mnav-title">页面</div>
   {{range .Pages}}<a href="{{.URL}}">{{.Title}}</a>{{end}}
   {{if .HasShelf}}<a href="/blog/shelf">资料</a>{{end}}
@@ -115,6 +128,7 @@ var blogChromePartials = `
 {{define "blogfooter"}}<footer class="footer footer-duo">
   <div class="footer-top">
     <a href="/blog/archives">归档</a>
+    <a href="/blog/changelog">更新记录</a>
     <a href="/blog/all">全部笔记</a>
     {{if and .Indexable .FeedURL}}<a href="{{.FeedURL}}">RSS</a>{{end}}
     <span class="footer-mark">由 <a href="https://obsidian.md" target="_blank" rel="noopener noreferrer">Obsidian</a> 提供内容支持</span>

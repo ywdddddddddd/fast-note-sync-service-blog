@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/sync/singleflight"
 )
 
 // Process-wide SSR render cache.
@@ -46,6 +47,18 @@ const (
 	// （一张名片页、每个版块与二级栏目各一页、每篇文章一页、两份订阅源），
 	// 因此这个上限只是防止病态的 URL 集合把 map 无限撑大。
 	blogRenderCacheMaxEntries = 512
+
+	// blogRenderCacheMaxBytes caps the total cached response bytes across all entries.
+	// blogRenderCacheMaxBytes 限制所有缓存条目的响应字节总量。
+	blogRenderCacheMaxBytes = 32 << 20
+
+	// blogRenderCacheMaxEntryBytes caps one cached response; larger pages are served without caching.
+	// blogRenderCacheMaxEntryBytes 限制单条缓存响应；更大的页面照常输出但不缓存。
+	blogRenderCacheMaxEntryBytes = 4 << 20
+
+	// maxCacheBufBytes is the capture limit of blogBufferedWriter before it flushes and streams.
+	// maxCacheBufBytes 是 blogBufferedWriter 在冲刷并转为流式输出前的捕获上限。
+	maxCacheBufBytes = 4 << 20
 
 	// blogRenderCacheTTL is the fallback lifetime. Active invalidation is the primary mechanism;
 	// the TTL only bounds staleness if a write path is ever missed, and it also releases memory
@@ -88,12 +101,16 @@ type BlogRenderEntry struct {
 // 是页面而不是一个键的工作集——持续被请求的页面在过期后的下一次未命中时会被重新插入，而那次
 // 未命中的代价只是一次渲染。真正的 LRU 要在每次命中时维护链表并移动节点，最多每十分钟省下一次渲染。
 type blogRenderCache struct {
-	mu      sync.Mutex
-	max     int
-	ttl     time.Duration
-	now     func() time.Time
-	entries map[string]*BlogRenderEntry
-	order   []string
+	mu         sync.Mutex
+	max        int
+	maxBytes   int64
+	ttl        time.Duration
+	now        func() time.Time
+	entries    map[string]*BlogRenderEntry
+	order      []string
+	totalBytes int64
+	genByUID   map[int64]uint64
+	group      singleflight.Group
 }
 
 func newBlogRenderCache(max int, ttl time.Duration) *blogRenderCache {
@@ -104,10 +121,12 @@ func newBlogRenderCache(max int, ttl time.Duration) *blogRenderCache {
 		ttl = blogRenderCacheTTL
 	}
 	return &blogRenderCache{
-		max:     max,
-		ttl:     ttl,
-		now:     time.Now,
-		entries: make(map[string]*BlogRenderEntry, max),
+		max:      max,
+		maxBytes: blogRenderCacheMaxBytes,
+		ttl:      ttl,
+		now:      time.Now,
+		entries:  make(map[string]*BlogRenderEntry, max),
+		genByUID: make(map[int64]uint64),
 	}
 }
 
@@ -131,10 +150,22 @@ func (c *blogRenderCache) get(uid int64, cacheKey string) *BlogRenderEntry {
 	}
 	if c.now().Sub(e.CreatedAt) >= c.ttl {
 		delete(c.entries, key)
+		c.totalBytes -= int64(len(e.Body))
+		if c.totalBytes < 0 {
+			c.totalBytes = 0
+		}
 		c.removeOrderLocked(key)
 		return nil
 	}
 	return e
+}
+
+// uidGen snapshots one user's invalidation generation.
+// uidGen 快照某个用户的失效代次。
+func (c *blogRenderCache) uidGen(uid int64) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.genByUID[uid]
 }
 
 // put inserts or replaces one entry and evicts the oldest insertions beyond the cap.
@@ -146,14 +177,54 @@ func (c *blogRenderCache) put(uid int64, cacheKey string, e *BlogRenderEntry) {
 	key := blogRenderCacheKey(uid, cacheKey)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, exists := c.entries[key]; !exists {
+	c.putLocked(key, e)
+}
+
+// putIfGen stores an entry only if the user was not invalidated since gen was captured.
+// putIfGen 仅在用户自捕获 gen 以来未被失效时才写入条目。
+func (c *blogRenderCache) putIfGen(uid int64, cacheKey string, e *BlogRenderEntry, gen uint64) bool {
+	if e == nil {
+		return false
+	}
+	key := blogRenderCacheKey(uid, cacheKey)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.genByUID[uid] != gen {
+		return false
+	}
+	c.putLocked(key, e)
+	return true
+}
+
+func (c *blogRenderCache) putLocked(key string, e *BlogRenderEntry) {
+	if len(e.Body) > blogRenderCacheMaxEntryBytes {
+		return
+	}
+	if old, exists := c.entries[key]; exists {
+		c.totalBytes -= int64(len(old.Body))
+	} else {
 		c.order = append(c.order, key)
 	}
 	c.entries[key] = e
-	for len(c.entries) > c.max && len(c.order) > 0 {
+	c.totalBytes += int64(len(e.Body))
+
+	maxBytes := c.maxBytes
+	if maxBytes <= 0 {
+		maxBytes = blogRenderCacheMaxBytes
+	}
+	for (len(c.entries) > c.max || c.totalBytes > maxBytes) && len(c.order) > 0 {
 		oldest := c.order[0]
 		c.order = c.order[1:]
-		delete(c.entries, oldest)
+		if old, ok := c.entries[oldest]; ok {
+			c.totalBytes -= int64(len(old.Body))
+			delete(c.entries, oldest)
+		}
+	}
+	if c.totalBytes < 0 {
+		c.totalBytes = 0
+	}
+	if len(c.order) == 0 {
+		c.order = nil
 	}
 }
 
@@ -170,15 +241,28 @@ func (c *blogRenderCache) invalidateUID(uid int64) {
 	prefix := strconv.FormatInt(uid, 10) + "|"
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.genByUID == nil {
+		c.genByUID = make(map[int64]uint64)
+	}
+	c.genByUID[uid]++
 	kept := c.order[:0]
 	for _, key := range c.order {
 		if strings.HasPrefix(key, prefix) {
+			if e, ok := c.entries[key]; ok {
+				c.totalBytes -= int64(len(e.Body))
+			}
 			delete(c.entries, key)
 			continue
 		}
 		kept = append(kept, key)
 	}
 	c.order = kept
+	if c.totalBytes < 0 {
+		c.totalBytes = 0
+	}
+	if len(c.order) == 0 {
+		c.order = nil
+	}
 }
 
 func (c *blogRenderCache) removeOrderLocked(key string) {
@@ -188,6 +272,15 @@ func (c *blogRenderCache) removeOrderLocked(key string) {
 			return
 		}
 	}
+}
+
+type blogRenderSharedResult struct {
+	entry        *BlogRenderEntry
+	body         []byte
+	contentType  string
+	cacheControl string
+	status       int
+	leaderCtx    *gin.Context
 }
 
 // ServeCachedOrRender serves a cached response, or calls renderFn and caches its result.
@@ -216,16 +309,47 @@ func (c *blogRenderCache) ServeCachedOrRender(
 		return
 	}
 
+	key := blogRenderCacheKey(uid, cacheKey)
+	v, _, _ := c.group.Do(key, func() (any, error) {
+		if e := c.get(uid, cacheKey); e != nil {
+			return &blogRenderSharedResult{entry: e, status: http.StatusOK}, nil
+		}
+		return c.renderAndCache(ctx, uid, cacheKey, renderFn), nil
+	})
+	if v == nil {
+		return
+	}
+	res := v.(*blogRenderSharedResult)
+	if res.status == 0 {
+		// Leader streamed/wrote directly to its own ctx.Writer; any joined waiter must fall back
+		// to rendering for its own response rather than emitting an empty 200.
+		if res.leaderCtx != nil && res.leaderCtx != ctx {
+			c.serveSharedResult(ctx, c.renderAndCache(ctx, uid, cacheKey, renderFn))
+		}
+		return
+	}
+	c.serveSharedResult(ctx, res)
+}
+
+func (c *blogRenderCache) renderAndCache(
+	ctx *gin.Context,
+	uid int64,
+	cacheKey string,
+	renderFn func() (body []byte, contentType string, cacheControl string, status int),
+) *blogRenderSharedResult {
+	startGen := c.uidGen(uid)
 	body, contentType, cacheControl, status := renderFn()
 	if status == 0 {
-		return
+		return &blogRenderSharedResult{status: 0, leaderCtx: ctx}
 	}
 	if status != http.StatusOK {
-		ctx.Status(status)
-		ctx.Writer.WriteHeaderNow()
-		return
+		return &blogRenderSharedResult{
+			body:         body,
+			contentType:  contentType,
+			cacheControl: cacheControl,
+			status:       status,
+		}
 	}
-
 	e := &BlogRenderEntry{
 		Body:         body,
 		ContentType:  contentType,
@@ -233,8 +357,32 @@ func (c *blogRenderCache) ServeCachedOrRender(
 		CacheControl: cacheControl,
 		CreatedAt:    c.now(),
 	}
-	c.put(uid, cacheKey, e)
-	c.writeEntry(ctx, e)
+	if len(body) <= blogRenderCacheMaxEntryBytes {
+		c.putIfGen(uid, cacheKey, e, startGen)
+	}
+	return &blogRenderSharedResult{entry: e, status: http.StatusOK}
+}
+
+func (c *blogRenderCache) serveSharedResult(ctx *gin.Context, res *blogRenderSharedResult) {
+	if res == nil || res.status == 0 {
+		return
+	}
+	if res.entry != nil {
+		c.writeEntry(ctx, res.entry)
+		return
+	}
+	if res.contentType != "" {
+		ctx.Header("Content-Type", res.contentType)
+	}
+	if res.cacheControl != "" {
+		ctx.Header("Cache-Control", res.cacheControl)
+	}
+	ctx.Status(res.status)
+	if len(res.body) > 0 {
+		_, _ = ctx.Writer.Write(res.body)
+		return
+	}
+	ctx.Writer.WriteHeaderNow()
 }
 
 func (c *blogRenderCache) writeEntry(ctx *gin.Context, e *BlogRenderEntry) {
@@ -305,9 +453,11 @@ func ServeBlogCachedOrRender(ctx *gin.Context, uid int64, cacheKey string, rende
 			render()
 		}()
 
-		if bw.Status() != http.StatusOK {
-			bw.replay()
+		if bw.streaming {
 			return nil, "", "", 0
+		}
+		if bw.Status() != http.StatusOK {
+			return bw.body.Bytes(), bw.Header().Get("Content-Type"), bw.Header().Get("Cache-Control"), bw.Status()
 		}
 		return bw.body.Bytes(), bw.Header().Get("Content-Type"), bw.Header().Get("Cache-Control"), http.StatusOK
 	})
@@ -326,11 +476,12 @@ func ServeBlogCachedOrRender(ctx *gin.Context, uid int64, cacheKey string, rende
 // 继承自真实 writer。
 type blogBufferedWriter struct {
 	gin.ResponseWriter
-	orig    gin.ResponseWriter
-	body    bytes.Buffer
-	status  int
-	written bool
-	size    int
+	orig      gin.ResponseWriter
+	body      bytes.Buffer
+	status    int
+	written   bool
+	size      int
+	streaming bool
 }
 
 func newBlogBufferedWriter(orig gin.ResponseWriter) *blogBufferedWriter {
@@ -359,9 +510,35 @@ func (w *blogBufferedWriter) Write(b []byte) (int, error) {
 	if !w.written {
 		w.WriteHeader(http.StatusOK)
 	}
+	if w.streaming {
+		n, err := w.orig.Write(b)
+		w.size += n
+		return n, err
+	}
+	if w.size+len(b) > maxCacheBufBytes {
+		w.startStreaming()
+		n, err := w.orig.Write(b)
+		w.size += n
+		return n, err
+	}
 	n, err := w.body.Write(b)
 	w.size += n
 	return n, err
+}
+
+// startStreaming flushes everything captured so far and switches to direct streaming.
+// startStreaming 冲刷已捕获内容并切换为直接流式输出。
+func (w *blogBufferedWriter) startStreaming() {
+	if w.streaming {
+		return
+	}
+	w.streaming = true
+	w.orig.WriteHeader(w.Status())
+	w.orig.WriteHeaderNow()
+	if w.body.Len() > 0 {
+		_, _ = w.orig.Write(w.body.Bytes())
+	}
+	w.body = bytes.Buffer{}
 }
 
 func (w *blogBufferedWriter) WriteString(s string) (int, error) {
@@ -386,9 +563,14 @@ func (w *blogBufferedWriter) Written() bool {
 // replay sends the captured response to the real writer.
 // replay 把捕获的响应发送给真实 writer。
 func (w *blogBufferedWriter) replay() {
+	if w.streaming {
+		return
+	}
 	w.orig.WriteHeader(w.Status())
 	if w.body.Len() > 0 {
 		_, _ = w.orig.Write(w.body.Bytes())
+	} else {
+		w.orig.WriteHeaderNow()
 	}
 }
 

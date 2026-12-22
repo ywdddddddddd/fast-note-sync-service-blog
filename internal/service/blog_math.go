@@ -29,9 +29,10 @@ import (
 // mathFenceRegex 识别围栏代码块的起始/结束，使代码示例里的 "$" 不被处理。
 var mathFenceRegex = regexp.MustCompile("^\\s*(```|~~~)")
 
-// mathBlockRegex matches a display formula: $$ … $$ possibly spanning lines.
-// mathBlockRegex 匹配独立公式：$$ … $$，可跨行。
-var mathBlockRegex = regexp.MustCompile(`(?s)\$\$(.+?)\$\$`)
+// mathMaxPlaceholders caps math rewrites per note so pathological inputs degrade gracefully
+// instead of allocating unboundedly.
+// mathMaxPlaceholders 限制单篇笔记改写公式的次数，使病态输入可优雅降级而不无限分配。
+const mathMaxPlaceholders = 10000
 
 // mathInlineRegex matches an inline formula.
 //
@@ -77,6 +78,10 @@ var mathInlineRegex = regexp.MustCompile(`(^|[^$A-Za-z0-9])\$([^\s$](?:[^$\n]{0,
 // 用占位符而不是 HTML 标签，使本函数不依赖渲染器：占位符在交给 goldmark 之前会被换回。
 const mathPlaceholderPrefix = "\x00math:"
 
+// mathBlockPrefix marks an extracted display formula placeholder.
+// mathBlockPrefix 标记已提取独立公式的占位符。
+const mathBlockPrefix = "\x00mathblock:"
+
 // preprocessMath rewrites $…$ and $$…$$ into elements the page can typeset.
 //
 // It runs before Markdown conversion. Fenced blocks and inline code spans are protected first,
@@ -91,53 +96,185 @@ func preprocessMath(content string) string {
 		return content
 	}
 
-	// Display formulas are extracted first and replaced by placeholders, because "$$x$$" would
-	// otherwise be shredded by the inline pass: it would match the text between the middle two
-	// dollars and leave the outer two behind.
-	//
-	// 独立公式先被提取并替换为占位符，否则 "$$x$$" 会被行内处理拆散：
-	// 它会匹配中间两个美元符号之间的内容，并把最外侧两个留在原地。
-	blocks := []string{}
-	content = mathBlockRegex.ReplaceAllStringFunc(content, func(m string) string {
-		body := strings.TrimSpace(m[2 : len(m)-2])
-		if body == "" {
-			return m
-		}
-		blocks = append(blocks, body)
-		return "\n\x00mathblock:" + itoaSmall(len(blocks)-1) + "\x00\n"
-	})
-
+	budget := mathMaxPlaceholders
+	blocks := make([]string, 0, 8)
 	lines := strings.Split(content, "\n")
+	out := make([]string, 0, len(lines))
+	pending := make([]string, 0, 16)
 	inFence := false
 	fenceMark := ""
 
-	for i, line := range lines {
+	flushPending := func() {
+		if len(pending) == 0 {
+			return
+		}
+		segment := strings.Join(pending, "\n")
+		pending = pending[:0]
+		segment = extractMathBlocks(segment, &blocks, &budget)
+		segLines := strings.Split(segment, "\n")
+		for i := range segLines {
+			segLines[i] = replaceMathOutsideCodeWithBudget(segLines[i], &budget)
+		}
+		out = append(out, segLines...)
+	}
+
+	for _, line := range lines {
 		if m := mathFenceRegex.FindStringSubmatch(line); m != nil {
 			if !inFence {
+				flushPending()
 				inFence, fenceMark = true, strings.TrimSpace(m[1])
 			} else if strings.HasPrefix(strings.TrimSpace(line), fenceMark) {
 				inFence, fenceMark = false, ""
 			}
+			out = append(out, line)
 			continue
 		}
 		if inFence {
+			out = append(out, line)
 			continue
 		}
-		lines[i] = replaceMathOutsideCode(line)
+		pending = append(pending, line)
 	}
+	flushPending()
 
-	joined := strings.Join(lines, "\n")
-
-	// Restore the display formulas extracted at the top.
-	// 还原开头提取出来的独立公式。
-	for i, body := range blocks {
-		joined = strings.Replace(joined,
-			"\x00mathblock:"+itoaSmall(i)+"\x00",
-			"<div class=\"math-block\" role=\"math\">"+htmlEscapeText(body)+"</div>",
-			1)
+	joined := strings.Join(out, "\n")
+	if len(blocks) > 0 {
+		replacements := make([]string, len(blocks))
+		for i, body := range blocks {
+			replacements[i] = "<div class=\"math-block\" role=\"math\">" + htmlEscapeText(body) + "</div>"
+		}
+		joined = restorePlaceholders(joined, mathBlockPrefix, replacements)
 	}
-
 	return joined
+}
+
+// extractMathBlocks replaces $$…$$ display formulas outside fenced blocks and inline code spans
+// with placeholders, returning the rewritten segment.
+// extractMathBlocks 将围栏代码块与行内代码之外的 $$…$$ 独立公式替换为占位符并返回改写后的片段。
+func extractMathBlocks(segment string, blocks *[]string, budget *int) string {
+	if !strings.Contains(segment, "$$") || *budget <= 0 {
+		return segment
+	}
+
+	var out strings.Builder
+	out.Grow(len(segment))
+	for i := 0; i < len(segment); {
+		if *budget <= 0 {
+			out.WriteString(segment[i:])
+			break
+		}
+		if segment[i] == '`' {
+			if end := inlineCodeSpanEnd(segment, i); end > i {
+				out.WriteString(segment[i:end])
+				i = end
+				continue
+			}
+			out.WriteByte('`')
+			i++
+			continue
+		}
+		if segment[i] == '$' && i+1 < len(segment) && segment[i+1] == '$' {
+			closing := findDisplayMathClose(segment, i+2)
+			if closing < 0 {
+				out.WriteString(segment[i:])
+				break
+			}
+			body := strings.TrimSpace(segment[i+2 : closing])
+			if body == "" {
+				out.WriteString(segment[i : closing+2])
+				i = closing + 2
+				continue
+			}
+			*blocks = append(*blocks, body)
+			*budget = *budget - 1
+			out.WriteString("\n")
+			out.WriteString(mathBlockPrefix)
+			out.WriteString(itoaSmall(len(*blocks) - 1))
+			out.WriteByte('\x00')
+			out.WriteString("\n")
+			i = closing + 2
+			continue
+		}
+		out.WriteByte(segment[i])
+		i++
+	}
+	return out.String()
+}
+
+// inlineCodeSpanEnd returns the end offset after a single-line `code span` starting at open,
+// or -1 when open does not begin one.
+// inlineCodeSpanEnd 返回从 open 开始的单行 `行内代码` 结束后的偏移，若不是则返回 -1。
+func inlineCodeSpanEnd(s string, open int) int {
+	j := open + 1
+	for j < len(s) && s[j] != '`' && s[j] != '\n' {
+		j++
+	}
+	if j < len(s) && s[j] == '`' && j > open+1 {
+		return j + 1
+	}
+	return -1
+}
+
+// findDisplayMathClose finds the closing "$$" for a display formula whose body begins at start.
+// It skips inline code spans and requires at least one body byte, matching the old regex's "$$(.+?)$$".
+// findDisplayMathClose 查找从 start 开始的公式体对应的结束 "$$"；会跳过行内代码并要求公式体至少一个字节。
+func findDisplayMathClose(s string, start int) int {
+	for k := start; k+1 < len(s); {
+		if s[k] == '`' {
+			if end := inlineCodeSpanEnd(s, k); end > k {
+				k = end
+				continue
+			}
+		}
+		if k > start && s[k] == '$' && s[k+1] == '$' {
+			return k
+		}
+		k++
+	}
+	return -1
+}
+
+// restorePlaceholders expands numeric placeholders with the given prefix in one pass.
+// restorePlaceholders 单遍展开带指定前缀的数字占位符。
+func restorePlaceholders(s, prefix string, replacements []string) string {
+	if len(replacements) == 0 || !strings.Contains(s, prefix) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	pos := 0
+	for pos < len(s) {
+		rel := strings.Index(s[pos:], prefix)
+		if rel < 0 {
+			b.WriteString(s[pos:])
+			break
+		}
+		idx := pos + rel
+		b.WriteString(s[pos:idx])
+		start := idx + len(prefix)
+		end := start
+		n := 0
+		valid := true
+		for end < len(s) && s[end] >= '0' && s[end] <= '9' {
+			n = n*10 + int(s[end]-'0')
+			if n >= len(replacements) {
+				valid = false
+				break
+			}
+			end++
+		}
+		if valid && end == start {
+			valid = false
+		}
+		if !valid || end >= len(s) || s[end] != '\x00' {
+			b.WriteString(s[idx : idx+len(prefix)])
+			pos = idx + len(prefix)
+			continue
+		}
+		b.WriteString(replacements[n])
+		pos = end + 1
+	}
+	return b.String()
 }
 
 // replaceMathOutsideCode handles one line: inline code spans are protected, then inline math is
@@ -145,38 +282,53 @@ func preprocessMath(content string) string {
 //
 // replaceMathOutsideCode 处理单行：先保护行内代码片段，再改写行内公式。
 func replaceMathOutsideCode(line string) string {
-	if !strings.Contains(line, "$") {
+	budget := mathMaxPlaceholders
+	return replaceMathOutsideCodeWithBudget(line, &budget)
+}
+
+func replaceMathOutsideCodeWithBudget(line string, budget *int) string {
+	if !strings.Contains(line, "$") || *budget <= 0 {
 		return line
 	}
 
 	// Protect `code spans` so their "$" is inert.
 	// 保护 `行内代码`，使其中的 "$" 不参与匹配。
-	protected := []string{}
+	protected := make([]string, 0, 4)
 	line = inlineCodeRegex.ReplaceAllStringFunc(line, func(m string) string {
+		if *budget <= 0 {
+			return m
+		}
+		*budget = *budget - 1
 		protected = append(protected, m)
 		return mathPlaceholderPrefix + itoaSmall(len(protected)-1) + "\x00"
 	})
 
-	line = mathInlineRegex.ReplaceAllStringFunc(line, func(m string) string {
-		// Group 1 is the required non-dollar prefix (possibly empty at line start); the body is
-		// everything between the two "$" that follow it.
-		//
-		// 第 1 组是必需的「非 $」前缀（行首时为空）；公式体是其后两个 "$" 之间的内容。
-		sub := mathInlineRegex.FindStringSubmatch(m)
-		if sub == nil {
-			return m
-		}
-		prefix, body := sub[1], sub[2]
-		if strings.TrimSpace(body) == "" {
-			return m
-		}
-		return prefix + "<span class=\"math-inline\" role=\"math\">" + htmlEscapeText(body) + "</span>"
-	})
+	if *budget > 0 {
+		line = mathInlineRegex.ReplaceAllStringFunc(line, func(m string) string {
+			if *budget <= 0 {
+				return m
+			}
+			// Group 1 is the required non-dollar prefix (possibly empty at line start); the body is
+			// everything between the two "$" that follow it.
+			//
+			// 第 1 组是必需的「非 $」前缀（行首时为空）；公式体是其后两个 "$" 之间的内容。
+			sub := mathInlineRegex.FindStringSubmatch(m)
+			if sub == nil {
+				return m
+			}
+			prefix, body := sub[1], sub[2]
+			if strings.TrimSpace(body) == "" {
+				return m
+			}
+			*budget = *budget - 1
+			return prefix + "<span class=\"math-inline\" role=\"math\">" + htmlEscapeText(body) + "</span>"
+		})
+	}
 
 	// Restore the protected code spans.
 	// 还原被保护的行内代码。
-	for i, original := range protected {
-		line = strings.Replace(line, mathPlaceholderPrefix+itoaSmall(i)+"\x00", original, 1)
+	if len(protected) > 0 {
+		line = restorePlaceholders(line, mathPlaceholderPrefix, protected)
 	}
 	return line
 }

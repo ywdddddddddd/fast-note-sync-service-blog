@@ -48,6 +48,7 @@ var blogAssetFuncs = template.FuncMap{
 	// 而 search.js 携带手工递增的令牌，使那一年的 immutable 缓存只在字节真的变化时才被打破。
 	// 共用 head 片段与两个阅读模板都从这里取它，这正是「一个常量就够」的原因。
 	"searchAssetVer": func() string { return blogSearchAssetVer },
+	"changelogAssetVer": func() string { return blogChangelogAssetVer },
 	// The theme script is a template function rather than a field on every view: there are six
 	// separate <head> blocks across four files, and adding a field would have meant touching six
 	// view structs — every one of which could be forgotten, leaving that page stuck in light mode
@@ -79,6 +80,26 @@ var blogAssetFuncs = template.FuncMap{
 	// postenhance 是文章页自己的增强：文末引文卡与宽表外壳。做成模板函数而不是 view 字段，
 	// 因为只有一个模板需要它，而字段意味着每个构造 blogPostView 的调用方都得把它穿进去。
 	"postenhance": func() template.JS { return template.JS(blogPostEnhanceJS) },
+	// tocnodes hands the outline tree to the recursive tocnode template together with the panel's
+	// fold state. A {{define}}d template cannot see `$`, so the one value the recursion needs from
+	// the page has to travel inside the data.
+	//
+	// tocnodes 把大纲树与面板的折叠状态一起交给递归的 tocnode 模板。{{define}} 模板看不到 `$`，
+	// 因此递归需要的那个来自页面的值必须随数据一起传。
+	"tocnodes": func(groups []tocGroup, folded bool) []*tocNodeView {
+		roots := make([]*tocGroup, len(groups))
+		for i := range groups {
+			roots[i] = &groups[i]
+		}
+		return tocNodeViews(roots, !folded)
+	},
+	// tablesjs is the table shell: horizontal scroll for wide tables, wrapping for narrow ones, and
+	// the fullscreen comparison layer. It is its own script because page notes have tables too and
+	// the article page's citation card has nothing to do with them.
+	//
+	// tablesjs 是表格外壳：宽表横滚、窄表折行，以及全屏对照层。它单独成脚本，因为页面笔记也有表格，
+	// 而文章页的引文卡与它们毫无关系。
+	"tablesjs": func() template.JS { return template.JS(blogTableEnhanceJS) },
 	"themejs": func() template.JS {
 		// Both halves travel together: the loader exists only to drive the three-state button that
 		// the first half owns. Splitting them would put a 164 KB downloader on pages that never
@@ -86,7 +107,7 @@ var blogAssetFuncs = template.FuncMap{
 		//
 		// 两半一起走：加载器的唯一用途是驱动前半段拥有的那个三态按钮。
 		// 把它们拆开，会让从不渲染按钮的页面也背上 164 KB 的下载器。
-		return template.JS(blogThemeScript + blogThemeLottieJS)
+		return template.JS(blogThemeScript + blogThemeLottieJS + blogImageLoaderJS)
 	},
 	// inkjs is the loading overlay, and it belongs in <head> rather than at the end of <body>.
 	//
@@ -172,49 +193,162 @@ type tocEntry struct {
 	IsRefsSection bool
 }
 
-// blogTOCShouldFold reports whether an outline is long enough to start folded.
+// blogTOCShouldFold reports whether an outline has nested sub-headings that should start folded.
 //
-// Twenty-five entries is roughly one screen of outline on a laptop. Below that, folding costs the
-// reader a click to see what was already visible; above it, the h3/h4 rows are what push the h2s
-// off the panel, so they are the ones that go behind a caret.
+// Folding is now keyed to heading hierarchy rather than a length threshold: whenever the outline
+// produces at least one group with children, the TOC starts folded to the highest heading level.
+// Flat outlines (no sub-headings) have nothing to fold and stay open.
 //
-// blogTOCShouldFold 判断大纲是否长到需要默认折叠。
+// blogTOCShouldFold 判断大纲是否存在需要默认折叠的子标题层级。
 //
-// 二十五条大约是笔记本上一屏的大纲。少于这个数，折叠等于让读者多点一次才看见本来就看得见的东西；
-// 多于这个数，把 h2 挤出面板的正是那些 h3/h4，于是收进折叠箭的也是它们。
-func blogTOCShouldFold(items []tocEntry) bool { return len(items) > 25 }
-
-// tocGroup is one h2 with the h3/h4 headings that belong under it.
-//
-// tocGroup 是一个 h2 以及它下属的 h3/h4 标题。
-type tocGroup struct {
-	Entry    tocEntry
-	Children []tocEntry
+// 折叠现在取决于标题层级而非长度阈值：只要大纲产生至少一个带子级的组，目录就默认折叠到最高标题层级。
+// 扁平大纲（没有子标题）无物可折，保持展开。
+func blogTOCShouldFold(items []tocEntry) bool {
+	for _, g := range blogTOCTree(items) {
+		if len(g.Children) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
-// blogTOCGroups folds a flat outline into h2 groups.
+// tocGroup is one heading with the headings that belong under it.
+//
+// It is recursive: an h2 owns its h3s, and an h3 owns its h4s. A leaf has no Children, which is
+// exactly the condition the template uses to decide whether to draw a fold caret — an empty caret
+// that folds nothing is worse than no caret at all.
+//
+// tocGroup 是一个标题以及属于它下面的标题。
+//
+// 它是递归的：h2 拥有它的 h3，h3 拥有它的 h4。叶子没有 Children，这正是模板用来判断是否画折叠箭的
+// 条件——一个什么都不折的空箭头，比没有箭头更糟。
+type tocGroup struct {
+	Entry    tocEntry
+	Children []*tocGroup
+}
+
+// blogTOCGroups folds a flat outline into a tree.
 //
 // The outline arrives flat because that is what a scroll-spy wants. The panel, however, has to
 // show a caret per section and collapse a whole branch at once, which needs the nesting. Doing it
-// here rather than in the template keeps the markup to one loop and makes the fallback testable.
+// here rather than in the template keeps the markup to one recursive loop and makes the fallback
+// testable.
 //
 // A heading deeper than h2 attaches to ParentID when that anchor is known, and otherwise to the
 // nearest preceding h2 — a heading with no parent is still shown, never dropped.
 //
-// blogTOCGroups 把扁平大纲折成 h2 分组。
+// The nodes are heap-allocated rather than taken as addresses inside a slice: appending to a
+// slice reallocates it, and every pointer stored in byID would then point at a stale copy of the
+// node it claims to name. That bug shows up as an outline that silently loses its third level.
+//
+// blogTOCGroups 把扁平大纲折成树。
 //
 // 大纲是扁平的，因为滚动高亮需要的正是扁平列表；而面板要给每个小节一个折叠箭、并且整枝收起，
-// 这需要层级。放在这里而不是模板里，使标记只剩一个循环，也让兜底逻辑可以被测试。
+// 这需要层级。放在这里而不是模板里，使标记只剩一个递归循环，也让兜底逻辑可以被测试。
 //
 // 比 h2 更深的标题在父锚点已知时挂到 ParentID 上，否则挂到最近的前一个 h2——
 // 没有父级的标题仍然显示，绝不会被丢掉。
+//
+// 节点在堆上单独分配，而不是取切片内元素的地址：向切片追加会重新分配，那时 byID 里存的每个指针
+// 都指向它声称指向的节点的陈旧副本。那个 bug 的表现是大纲静静地丢掉第三层。
+// tocNodeView is one outline node dressed for the template: the entry, its children, and the
+// fold state it should be rendered with.
+//
+// It exists because a {{define}}d template loses `$`: the recursive loop cannot reach the page's
+// TOCFold flag, and smuggling it through a global would make two panels on one page share a state
+// they do not share. The conversion happens once, in Go, where both values are in scope.
+//
+// tocNodeView 是给模板用的一个目录节点：条目、子节点，以及它该以什么折叠状态渲染。
+//
+// 之所以需要它，是因为 {{define}} 的模板会丢掉 `$`：递归循环拿不到页面的 TOCFold 标志，
+// 而用全局变量夹带它，会让同一页上的两个面板共享一个它们并不共享的状态。转换在 Go 里一次完成，
+// 两个值都在作用域内。
+type tocNodeView struct {
+	Entry    tocEntry
+	Children []*tocNodeView
+	Open     bool
+}
+
+// tocNodeViews converts the outline tree for rendering. open is !TOCFold: a folded outline renders
+// every branch closed, an unfolded one renders every branch open.
+//
+// tocNodeViews 把大纲树转换为渲染用的形式。open 即 !TOCFold：折叠的大纲每枝都渲染为收起，
+// 未折叠的每枝都渲染为展开。
+func tocNodeViews(groups []*tocGroup, open bool) []*tocNodeView {
+	if len(groups) == 0 {
+		return nil
+	}
+	out := make([]*tocNodeView, 0, len(groups))
+	for _, g := range groups {
+		if g == nil {
+			continue
+		}
+		out = append(out, &tocNodeView{
+			Entry:    g.Entry,
+			Children: tocNodeViews(g.Children, open),
+			Open:     open,
+		})
+	}
+	return out
+}
+
 func blogTOCGroups(items []tocEntry) []tocGroup {
+	roots := blogTOCTree(items)
+	if len(roots) == 0 {
+		return nil
+	}
+	// The top level is returned by value so the view structs keep a plain slice; the children stay
+	// pointers because the tree is recursive and a value slice cannot hold itself.
+	//
+	// 顶层按值返回，使视图结构体保持一个普通切片；子节点仍是指针，因为树是递归的、值切片装不下自己。
+	out := make([]tocGroup, len(roots))
+	for i, r := range roots {
+		out[i] = *r
+	}
+	return out
+}
+
+// blogTOCTree is the recursive builder behind blogTOCGroups.
+// blogTOCTree 是 blogTOCGroups 背后的递归构造器。
+func blogTOCTree(items []tocEntry) []*tocGroup {
 	if len(items) == 0 {
 		return nil
 	}
-	groups := make([]tocGroup, 0, len(items))
-	byID := make(map[string]int, len(items))
-	lastTop := ""
+	// Determine the highest heading level actually present (capped at 2 so an H1 in the body
+	// still treats H2 as a top-level section). Every heading at that level becomes a top-level
+	// root: an article whose highest heading is H3 keeps all its H3s at top level with their H4s
+	// folded underneath, and an orphan leading H3 before the first H2 still stays visible.
+	//
+	// 先找出大纲里实际出现的最高标题层级（封顶为 2，使正文里的 H1 仍让 H2 作为顶层小节）。
+	// 该层级的每个标题都成为顶层根：最高只有 H3 的文章会把全部 H3 留在顶层、H4 收在下面；
+	// 首个 H2 之前孤立的 H3 也仍然可见。
+	minLevel := 0
+	for _, it := range items {
+		if it.Level <= 2 {
+			minLevel = 2
+			break
+		}
+		if minLevel == 0 || it.Level < minLevel {
+			minLevel = it.Level
+		}
+	}
+	if minLevel == 0 {
+		minLevel = 2
+	}
+
+	groups := make([]*tocGroup, 0, len(items))
+	byID := make(map[string]*tocGroup, len(items))
+	stack := make([]*tocGroup, 0, 4)
+
+	attach := func(parent *tocGroup, it tocEntry) *tocGroup {
+		n := &tocGroup{Entry: it}
+		parent.Children = append(parent.Children, n)
+		if it.ID != "" {
+			byID[it.ID] = n
+		}
+		return n
+	}
+
 	for _, it := range items {
 		// The closing reference section is recognised by its text, not by a flag the outline may or
 		// may not have set: the heading is authored in the note, so the text is the only thing that
@@ -225,26 +359,38 @@ func blogTOCGroups(items []tocEntry) []tocGroup {
 		if !it.IsRefsSection && strings.Contains(it.Text, "延伸串联与站内参考") {
 			it.IsRefsSection = true
 		}
-		if it.Level <= 2 || len(groups) == 0 {
-			if it.Level <= 2 {
-				lastTop = it.ID
-			}
-			groups = append(groups, tocGroup{Entry: it})
+		for len(stack) > 0 && stack[len(stack)-1].Entry.Level >= it.Level {
+			stack = stack[:len(stack)-1]
+		}
+		if it.Level <= minLevel {
+			n := &tocGroup{Entry: it}
+			groups = append(groups, n)
 			if it.ID != "" {
-				byID[it.ID] = len(groups) - 1
+				byID[it.ID] = n
 			}
+			stack = append(stack, n)
 			continue
 		}
-		parent := it.ParentID
-		if parent == "" {
-			parent = lastTop
+		var parentNode *tocGroup
+		if it.ParentID != "" {
+			if p, ok := byID[it.ParentID]; ok && p.Entry.Level < it.Level {
+				parentNode = p
+			}
 		}
-		if gi, ok := byID[parent]; ok {
-			groups[gi].Children = append(groups[gi].Children, it)
+		if parentNode == nil && len(stack) > 0 && stack[len(stack)-1].Entry.Level < it.Level {
+			parentNode = stack[len(stack)-1]
+		}
+		if parentNode == nil {
+			n := &tocGroup{Entry: it}
+			groups = append(groups, n)
+			if it.ID != "" {
+				byID[it.ID] = n
+			}
+			stack = append(stack, n)
 			continue
 		}
-		last := len(groups) - 1
-		groups[last].Children = append(groups[last].Children, it)
+		n := attach(parentNode, it)
+		stack = append(stack, n)
 	}
 	return groups
 }
@@ -655,7 +801,7 @@ const blogNavPartial = `
 // 使三个改版页面共用一套片段，而不是三份相同的 head。
 var blogHomeTmpl = blogCardTmpl
 
-var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs).Parse(blogFooterLegal + `<!DOCTYPE html>
+var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs).Parse(blogFooterLegal + `{{define "tocnode"}}<div class="toc-grp{{if .Children}} has-sub{{if .Open}} is-open{{end}}{{end}}" data-grp="{{.Entry.ID}}">{{if .Children}}<button type="button" class="toc-fold" data-toc-fold-btn aria-expanded="{{if .Open}}true{{else}}false{{end}}" aria-label="展开或收起「{{.Entry.Text}}」的小节"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.4 4.4a.75.75 0 0 1 1.06 0L11.6 8.6a.75.75 0 0 1 0 1.06l-4.14 4.14a.75.75 0 1 1-1.06-1.06L9.9 9.13 6.4 5.46a.75.75 0 0 1 0-1.06Z"/></svg></button>{{end}}<a href="#{{.Entry.ID}}" class="toc-h{{.Entry.Level}}{{if .Entry.IsRefsSection}} toc-refs{{end}}" data-level="{{.Entry.Level}}"{{if .Entry.ParentID}} data-parent="{{.Entry.ParentID}}"{{end}}{{if .Entry.IsRefsSection}} data-refs="1"{{end}}><span class="t">{{.Entry.Text}}</span></a>{{if .Children}}<div class="toc-sub">{{range .Children}}{{template "tocnode" .}}{{end}}</div>{{end}}</div>{{end}}<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -721,6 +867,7 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
       <svg class="nav-search-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.4"/><path d="m10.4 10.4 3.1 3.1"/></svg>
       <span class="nav-search-k">⌘K</span>
     </button>
+    ` + blogThemeBtnPartial + `
     <nav class="crumb"><a href="/blog">首页</a><span>/</span><b>{{.PostTitle}}</b></nav>
   </div></header>
 
@@ -765,6 +912,7 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
              after the body so it runs while the parser is still here, not at DOMContentLoaded —
              by then the article has painted a frame and the insertion reads as a jump. -->
         <script>{{postenhance}}</script>
+    <script>{{tablesjs}}</script>
 
         <!-- Interaction bar.
              Server-rendered, so the counts are in the page before any script runs and a reader
@@ -899,17 +1047,7 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
 
                每个 h2 一组，h3/h4 收在组里。折叠箭是链接的兄弟而不是子元素：
                把按钮放进锚点等于一个命中区里两个控件，而且锚点自己的 overflow:hidden 本来就会把它裁掉。 -->
-          {{range .TOCGroups}}
-          <div class="toc-grp{{if .Children}} has-sub{{if not $.TOCFold}} is-open{{end}}{{end}}" data-grp="{{.Entry.ID}}">
-            {{if .Children}}<button type="button" class="toc-fold" data-toc-fold-btn aria-expanded="{{if $.TOCFold}}false{{else}}true{{end}}" aria-label="展开或收起「{{.Entry.Text}}」的小节"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.4 4.4a.75.75 0 0 1 1.06 0L11.6 8.6a.75.75 0 0 1 0 1.06l-4.14 4.14a.75.75 0 1 1-1.06-1.06L9.9 9.13 6.4 5.46a.75.75 0 0 1 0-1.06Z"/></svg></button>{{end}}
-            <a href="#{{.Entry.ID}}" class="toc-h{{.Entry.Level}}{{if .Entry.IsRefsSection}} toc-refs{{end}}" data-level="{{.Entry.Level}}"{{if .Entry.ParentID}} data-parent="{{.Entry.ParentID}}"{{end}}{{if .Entry.IsRefsSection}} data-refs="1"{{end}}><span class="t">{{.Entry.Text}}</span></a>
-            {{if .Children}}
-            <div class="toc-sub">
-              {{range .Children}}<a href="#{{.ID}}" class="toc-h{{.Level}}{{if .IsRefsSection}} toc-refs{{end}}" data-level="{{.Level}}"{{if .ParentID}} data-parent="{{.ParentID}}"{{end}}{{if .IsRefsSection}} data-refs="1"{{end}}><span class="t">{{.Text}}</span></a>{{end}}
-            </div>
-            {{end}}
-          </div>
-          {{end}}
+          {{range tocnodes .TOCGroups .TOCFold}}{{template "tocnode" .}}{{end}}
         {{else}}
           <div class="toc-empty">本文无小节标题</div>
         {{end}}
@@ -922,13 +1060,9 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
     {{template "footer-legal" .}}
   </footer>
 </div>
-<button type="button" class="read-prog" id="fns-prog" aria-label="阅读进度，点击回到顶部">
-  <svg viewBox="0 0 42 42" aria-hidden="true">
-    <circle class="rp-track" cx="21" cy="21" r="18"></circle>
-    <circle class="rp-bar" cx="21" cy="21" r="18"></circle>
-  </svg>
-  <svg class="rp-ico" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 3.5 3.5 8l.9.9L7.5 5.8V13h1V5.8l3.1 3.1.9-.9Z"/></svg>
-</button>
+<!-- 回顶只有这一枚：顶部正中央、半透明磨砂的向上箭头。
+     底部胶囊正上方那枚圆形进度环已按站主 2026-12-14 的决定彻底取消——它挡着正文最后一行字，
+     而「读了多少」对读者没有「回到顶部」有用。 -->
 <button type="button" class="to-top" id="fns-top" aria-label="回到顶部">
   <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 3.5 3.5 8l.9.9L7.5 5.8V13h1V5.8l3.1 3.1.9-.9Z"/></svg>
 </button>
@@ -965,16 +1099,16 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
   // 一个滚动监听同时喂三件事：顶栏进入「浮动」态、目录的已读标记、当前分支的展开。
   // 分成多个监听会让同一帧里读多次布局，而且判断阈值必须一致才有意义。
   //
-  // 阅读进度环与回顶按钮不在这里：它们由 blogReadProgJS 统一驱动（含让位与唤醒），
+  // 回顶按钮不在这里：它由 blogReadProgJS 统一驱动（含出现、让位与唤醒），
   // 那份脚本四种页面共用，并且和胶囊吃同一个 fns:dock-away 信号。
   //
   // One scroll listener feeds three things: the bar's floating state, the outline's read marks, and
   // which branch is open. Several listeners would read layout several times a frame, and the
   // thresholds have to agree for any of it to mean anything.
   //
-  // The progress ring and the back-to-top button are NOT here: blogReadProgJS drives both
-  // (including hide-and-wake), is shared by all four page kinds, and follows the same
-  // fns:dock-away signal the capsule dispatches.
+  // The back-to-top button is NOT here: blogReadProgJS drives it (including appear, hide-and-wake),
+  // is shared by all four page kinds, and follows the same fns:dock-away signal the capsule
+  // dispatches.
   var bar = document.querySelector('.topbar');
 
   // The outline scrolls inside its own column, never with the document. Finding that box once is
@@ -1012,7 +1146,18 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
   function setOpen(grp, on) {
     if (!grp) { return; }
     grp.classList.toggle('is-open', on);
-    var btn = grp.querySelector('[data-toc-fold-btn]');
+    // 只看自己的直接子按钮：嵌套之后 querySelector 会抓到深层组的按钮，
+    // 于是收一个 h2 组会把里面 h3 组的箭头也一起翻面。
+    //
+    // Only the group's own direct button: after nesting, querySelector would find a deeper
+    // group's button and flip its caret along with the outer group's.
+    var btn = grp.querySelector(':scope > [data-toc-fold-btn]');
+    if (!btn) {
+      var kids = grp.children || [];
+      for (var i = 0; i < kids.length; i++) {
+        if (kids[i].hasAttribute && kids[i].hasAttribute('data-toc-fold-btn')) { btn = kids[i]; break; }
+      }
+    }
     if (btn) { btn.setAttribute('aria-expanded', on ? 'true' : 'false'); }
   }
 
@@ -1031,19 +1176,42 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
     });
   }
 
-  // 默认折叠只在长讲义上开启（服务端写 data-toc-fold）。短大纲不需要多一次点击。
-  // Folding is opt-in per outline: the server writes data-toc-fold only for long ones.
+  // 默认折叠：服务端对任何带子标题的大纲写 data-toc-fold，目录默认只显示最高层级标题。
+  // Folding is driven by heading hierarchy: the server writes data-toc-fold whenever the outline
+  // has nested sub-headings, so the TOC starts folded to the highest heading level.
   var foldable = !!(toc && toc.getAttribute('data-toc-fold') === '1');
   var activeGrp = null;
+
+  // 祖先链：一个 h4 行被滚动高亮时，它上面每一层 h3/h2 组都必须保持展开，
+  // 否则高亮的那一行被藏在一个收起的子树里，目录看起来什么都没选中。
+  //
+  // The ancestor chain: when an h4 row is the active one, every h3/h2 group above it has to stay
+  // open, or the highlighted row sits inside a collapsed subtree and the outline looks like it
+  // selected nothing at all.
+  function ancestorsOf(grp) {
+    var out = [];
+    var p = grp && grp.parentElement ? grp.parentElement.closest('.toc-grp') : null;
+    while (p) {
+      out.push(p);
+      p = p.parentElement ? p.parentElement.closest('.toc-grp') : null;
+    }
+    return out;
+  }
+
+  // 自动展开只作用于读者没有亲手钉过的组；手工折叠过的组保持读者选择。
+  //
+  // Auto-expand only touches groups the reader has not manually pinned.
+  function setAutoOpen(grp, on) {
+    if (!grp || grp.getAttribute('data-manual') === '1') { return; }
+    setOpen(grp, on);
+  }
 
   function follow(grp) {
     if (!foldable || !grp || grp === activeGrp) { return; }
     activeGrp = grp;
+    var chain = [grp].concat(ancestorsOf(grp));
     Array.prototype.forEach.call(toc.querySelectorAll('.toc-grp.has-sub'), function (g) {
-      // 读者亲手钉过的组不动：自动展开是便利，不是纠正。
-      // A group the reader pinned stays as they left it: auto-expand is a convenience, not a correction.
-      if (g.getAttribute('data-manual') === '1') { return; }
-      setOpen(g, g === grp);
+      setAutoOpen(g, chain.indexOf(g) >= 0);
     });
   }
 
@@ -1063,6 +1231,7 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
   }
 
   var lastCur = -2;
+  var userScrolled = false;
   function onScroll() {
     var y = window.scrollY || document.documentElement.scrollTop || 0;
     if (bar) { bar.classList.toggle('is-scrolled', y > 8); }
@@ -1079,14 +1248,19 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
       else { pairs[j].a.removeAttribute('aria-current'); }
     }
     if (cur < 0) { return; }
-    follow(pairs[cur].grp);
+    // 初次进入页面（停在顶部、读者尚未滚动）不得让 follow 立刻展开第一枝：
+    // 只有读者真正滚动或页面已因锚点滚离顶部时才自动展开。
+    //
+    // Do not let follow() open the first branch on initial page load at the top: only expand
+    // once the reader has actually scrolled (or the page loaded scrolled to an anchor).
+    if (userScrolled || y > 8) { follow(pairs[cur].grp); }
     if (cur !== lastCur) {
       lastCur = cur;
       reveal(pairs[cur].a);
     }
   }
 
-  window.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('scroll', function () { userScrolled = true; onScroll(); }, { passive: true });
   window.addEventListener('resize', onScroll, { passive: true });
   onScroll();
 })();
@@ -1106,6 +1280,7 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
      each carry their own line. The token is searchAssetVer (blogSearchAssetVer), so bumping
      that one constant changes every page's URL at once. -->
 <script defer src="/blog/search.js?v={{searchAssetVer}}"></script>
+<script defer src="/blog/changelog.js?v={{changelogAssetVer}}"></script>
 
   <!-- Mobile edge tabs and their drawers.
        Only rendered on reading pages: the home page has no in-page outline, and its side columns
@@ -1177,7 +1352,28 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
   function setOpen(on) {
     dock.classList.toggle('is-open', on);
     orb.setAttribute('aria-expanded', on ? 'true' : 'false');
+    if (on) {
+      orb.inert = true;
+      orb.setAttribute('inert', '');
+      orb.setAttribute('tabindex', '-1');
+    } else {
+      orb.inert = false;
+      orb.removeAttribute('inert');
+      orb.removeAttribute('tabindex');
+    }
+    Array.prototype.forEach.call(dock.querySelectorAll('.dock-b'), function (btn) {
+      if (on) {
+        btn.inert = false;
+        btn.removeAttribute('inert');
+        btn.removeAttribute('tabindex');
+      } else {
+        btn.inert = true;
+        btn.setAttribute('inert', '');
+        btn.setAttribute('tabindex', '-1');
+      }
+    });
   }
+  setOpen(false);
   orb.addEventListener('click', function (ev) {
     ev.stopPropagation();
     var opening = !dock.classList.contains('is-open');
@@ -1209,6 +1405,51 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
     if (!dock || !tabToc || !scrim) return;
 
     var NAV = 'drawer-nav', TOC = 'drawer-toc';
+    var navBtn = document.getElementById('dock-nav');
+    var aside = document.querySelector('.aside');
+    var rail = document.querySelector('.rail');
+    var lastMode = null;
+    var lastTrigger = null;
+    var lastMobile = (window.innerWidth || 0) <= 860;
+
+    function setInert(el, on) {
+      if (!el) { return; }
+      el.inert = !!on;
+      if (on) { el.setAttribute('inert', ''); }
+      else { el.removeAttribute('inert'); }
+    }
+    function setHidden(el, hidden) {
+      if (!el) { return; }
+      if (hidden) { el.setAttribute('aria-hidden', 'true'); }
+      else { el.setAttribute('aria-hidden', 'false'); }
+    }
+    function clearHidden(el) {
+      if (!el) { return; }
+      el.removeAttribute('aria-hidden');
+    }
+    function focusDrawer(panel) {
+      if (!panel) { return; }
+      if (!panel.hasAttribute('tabindex')) { panel.setAttribute('tabindex', '-1'); }
+      try { panel.focus(); } catch (e) {}
+    }
+    function clearAllInert() {
+      setInert(dock, false); clearHidden(dock);
+      setInert(aside, false); clearHidden(aside);
+      setInert(rail, false); clearHidden(rail);
+    }
+    function syncMobileClosed() {
+      var mobile = (window.innerWidth || 0) <= 860;
+      lastMobile = mobile;
+      if (mobile) {
+        if (!lastMode) {
+          setInert(aside, true); setHidden(aside, true);
+          setInert(rail, true); setHidden(rail, true);
+          setInert(dock, false); clearHidden(dock);
+        }
+      } else {
+        clearAllInert();
+      }
+    }
     // 跨页进来时让胶囊自己重组一次：读者因此知道这一条的顺序与上一页不同。
     // 只在站内导航时播；首屏进入网站不播，那会显得页面一直在加载。
     (function () {
@@ -1232,18 +1473,48 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
     var SLIDE = 300;
 
     function set(mode) {
+      var wasOpen = !!lastMode;
+      var opening = !!mode;
+      if (opening && !lastMode) {
+        var active = document.activeElement;
+        if (active && active !== b && active !== document.documentElement) {
+          lastTrigger = active;
+        } else {
+          lastTrigger = mode === NAV ? navBtn : tabToc;
+        }
+      }
       b.classList.remove(NAV, TOC);
       if (mode) b.classList.add(mode);
       scrim.hidden = !mode;
-      tabToc.setAttribute('aria-expanded', mode === TOC ? 'true' : 'false');
-      var navBtn = document.getElementById('dock-nav');
+      if (tabToc) tabToc.setAttribute('aria-expanded', mode === TOC ? 'true' : 'false');
       if (navBtn) navBtn.setAttribute('aria-expanded', mode === NAV ? 'true' : 'false');
       // 抽屉打开时锁住身后页面。否则在遮罩上滑动会滚动下面的正文，
       // 看起来像抽屉在滑，而不是页面停在原地。
       b.style.overflow = mode ? 'hidden' : '';
-      // 告诉问答与图谱：我开了。
-      if (mode) {
+      if (opening) {
+        var panel = mode === NAV ? aside : rail;
+        var other = mode === NAV ? rail : aside;
+        // 顺序：先把焦点移入抽屉，再给背景胶囊设 inert / aria-hidden。
+        focusDrawer(panel);
+        setInert(dock, true); setHidden(dock, true);
+        setInert(panel, false); setHidden(panel, false);
+        setInert(other, true); setHidden(other, true);
+        lastMode = mode;
+        // 告诉问答与图谱：我开了。
         try { document.dispatchEvent(new CustomEvent('fns:panel-open', { detail: { who: 'drawer' } })); } catch (e) {}
+      } else {
+        // 关闭：先撤销面板与背景的 inert / aria-hidden，再把焦点还给触发按钮。
+        setInert(dock, false); clearHidden(dock);
+        setInert(aside, false); clearHidden(aside);
+        setInert(rail, false); clearHidden(rail);
+        var restore = lastTrigger;
+        if (!restore || !restore.isConnected) { restore = lastMode === NAV ? navBtn : tabToc; }
+        lastMode = null;
+        lastTrigger = null;
+        if (wasOpen && restore && typeof restore.focus === 'function') {
+          try { restore.focus(); } catch (e) {}
+        }
+        syncMobileClosed();
       }
     }
     function slide(i) { dock.style.setProperty('--slot', i); ripple(); }
@@ -1303,6 +1574,27 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
     Array.prototype.forEach.call(links, function (a) {
       a.addEventListener('click', function () { setTimeout(function () { set(null); }, 60); });
     });
+
+    syncMobileClosed();
+    window.addEventListener('resize', function () {
+      var mobile = (window.innerWidth || 0) <= 860;
+      if (mobile === lastMobile) { return; }
+      lastMobile = mobile;
+      if (mobile) {
+        if (!lastMode) { syncMobileClosed(); }
+      } else {
+        clearAllInert();
+        if (lastMode) {
+          b.classList.remove(NAV, TOC);
+          scrim.hidden = true;
+          if (tabToc) tabToc.setAttribute('aria-expanded', 'false');
+          if (navBtn) navBtn.setAttribute('aria-expanded', 'false');
+          b.style.overflow = '';
+          lastMode = null;
+          lastTrigger = null;
+        }
+      }
+    }, { passive: true });
   })();
   </script>
 <script>
@@ -1508,7 +1800,7 @@ type blogPageView struct {
 //  1. 不调用 "nav" 模板，因此没有目录树，宽度归中栏。目录树是通往文章的入口，
 //     而页面是读者专程来读一件事的地方。
 //  2. 中栏带 .layout-page，打印样式表以此为据去掉页面家具、把内容按文档排版。
-var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs).Parse(blogFooterLegal + `<!DOCTYPE html>
+var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs).Parse(blogFooterLegal + `{{define "tocnode"}}<div class="toc-grp{{if .Children}} has-sub{{if .Open}} is-open{{end}}{{end}}" data-grp="{{.Entry.ID}}">{{if .Children}}<button type="button" class="toc-fold" data-toc-fold-btn aria-expanded="{{if .Open}}true{{else}}false{{end}}" aria-label="展开或收起「{{.Entry.Text}}」的小节"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.4 4.4a.75.75 0 0 1 1.06 0L11.6 8.6a.75.75 0 0 1 0 1.06l-4.14 4.14a.75.75 0 1 1-1.06-1.06L9.9 9.13 6.4 5.46a.75.75 0 0 1 0-1.06Z"/></svg></button>{{end}}<a href="#{{.Entry.ID}}" class="toc-h{{.Entry.Level}}{{if .Entry.IsRefsSection}} toc-refs{{end}}" data-level="{{.Entry.Level}}"{{if .Entry.ParentID}} data-parent="{{.Entry.ParentID}}"{{end}}{{if .Entry.IsRefsSection}} data-refs="1"{{end}}><span class="t">{{.Entry.Text}}</span></a>{{if .Children}}<div class="toc-sub">{{range .Children}}{{template "tocnode" .}}{{end}}</div>{{end}}</div>{{end}}<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -1564,6 +1856,7 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
       <svg class="nav-search-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.4"/><path d="m10.4 10.4 3.1 3.1"/></svg>
       <span class="nav-search-k">⌘K</span>
     </button>
+    ` + blogThemeBtnPartial + `
     <nav class="crumb"><a href="/blog">首页</a><span>/</span><b>{{.PageTitle}}</b></nav>
   </div></header>
 
@@ -1575,6 +1868,10 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
         <h1 class="pt">{{.PageTitle}}</h1>
         {{if .UpdatedAt}}<div class="page-meta"><span>最后更新 {{.UpdatedAt}}</span></div>{{end}}
         <div class="page-body post-body">{{.Body}}</div>
+        <!-- 页面笔记也是正文：表格外壳在这里同样生效。
+             原先宽表外壳只随文章页注入，页面笔记里的宽表因此被 html 的
+             overflow-x:clip 直接裁掉右侧列——这是 #18 报告的那个 bug。 -->
+        <script>{{tablesjs}}</script>
         {{if eq .PageAlias "friends"}}
         <div class="friends">
           {{range .FriendGroups}}
@@ -1733,17 +2030,25 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
              .shell 上，而 fixed 元素在带 transform 的祖先里会锚到该祖先（只剩文章列宽）。
              先挂 body 再取消 hidden，量到的才是视口尺寸。 -->
         <div class="warp-flight" id="warp-flight" hidden aria-hidden="true">
+          <div class="warp-flight-wait" id="warp-flight-wait">
+            <span class="warp-flight-spin" aria-hidden="true"></span>
+            <div class="warp-flight-meta">
+              <div class="warp-flight-label">正在前往友链站</div>
+              <div class="warp-flight-target" id="warp-flight-target"></div>
+            </div>
+          </div>
           <div class="warp-flight-stage" id="warp-flight-stage"></div>
-          <div class="warp-flight-title" id="warp-flight-title"></div>
+          <button type="button" class="warp-flight-skip" id="warp-flight-skip" aria-label="跳过动画并前往站点">跳过</button>
         </div>
         <script>
-        /* 点击友链卡片 → 播放「星际穿越」→ 飞行结束后在新标签打开对方站点。
-           页面只负责遮罩、艺术字与加载器；动画本体在 /blog/assets/warp-flight.js。
+        /* 点击友链卡片 → 播放「海上列车疾驰进站」→ 结束后在新标签打开对方站点。
+           页面只负责遮罩与加载器；动画本体在 /blog/assets/warp-flight.js，
+           它自己再去拉 three-ocean.min.js 与三张海面贴图。
            任何一步失败都直接跳转：过渡是锦上添花，不能成为去不了对方站点的原因。
-           reduced-motion 直接跳转，不下载 3.2 MB 的动画包。
+           reduced-motion 直接跳转，不下载约 840 KB 的动画与贴图。
 
            为什么结束才开新标签：站主要的是「去别人家但别丢掉自己这一页」。窗口拦截器只认
-           用户激活后的几秒，而这段飞行是 5 秒——Chrome 的窗口正好 5 秒，Safari 更短，
+           用户激活后的几秒，而这段飞行是 3.8 秒——Chrome 的窗口刚好 5 秒，Safari 更短，
            所以被拦是常态而不是意外。被拦时退回同标签跳转：人是要求去那一页的，
            停在原地比换标签更糟。onDone 回调让动画脚本把「结束」交回这里，
            否则它自己去 location.href，这一页就会被覆盖。 */
@@ -1751,11 +2056,33 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
           var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
           var overlay = document.getElementById('warp-flight');
           var stage = document.getElementById('warp-flight-stage');
-          var title = document.getElementById('warp-flight-title');
+          var skipBtn = document.getElementById('warp-flight-skip');
+          var targetEl = document.getElementById('warp-flight-target');
           var cards = document.querySelectorAll('.friend-card');
-          if (!overlay || !stage || !title || !cards.length) return;
+          if (!overlay || !stage || !cards.length) return;
 
+          var ASSET_VER = '{{assetVer}}';
+          var FLIGHT_SRC = '/blog/assets/warp-flight.js?v=' + ASSET_VER;
+          var THREE_SRC = '/blog/assets/three-ocean.min.js?v=' + ASSET_VER;
+          var TEX_SRCS = [
+            '/blog/assets/ocean/clouds.webp?v=' + ASSET_VER,
+            '/blog/assets/ocean/sea.webp?v=' + ASSET_VER,
+            '/blog/assets/ocean/rays.webp?v=' + ASSET_VER
+          ];
           var loading = false, failed = false, current = null, flying = false;
+          var loadTimer = null;
+          function clearLoadTimer() {
+            if (loadTimer) { window.clearTimeout(loadTimer); loadTimer = null; }
+          }
+          // Every flight gets a sequence number. A reader who presses 「跳过」 while the bundle is
+          // still downloading goes straight to the site — and that load then completes with a live
+          // callback pointing at a flight nobody is watching. Without this guard it replayed the
+          // animation over the page the reader had already left and opened the tab a second time.
+          //
+          // 每趟飞行都有一个序号。读者在动画包还在下载时按「跳过」，会直接去对方站点——
+          // 而那次加载随后完成，带着一个指向「已经没人看的飞行」的回调。
+          // 少了这道守卫，它会在读者已经离开的页面上重播动画，并再开一次窗口。
+          var seq = 0;
 
           /* 开新标签：只有 window.open 抛错（被直接拒绝）才在这里导航。
              返回值 null 不是被拦截的证据——Chrome 拦截时返回 null，内嵌 webview 成功开标签
@@ -1775,17 +2102,51 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
 
           function lock(on) { document.body.classList.toggle('warp-flight-lock', !!on); }
 
+          /* 把遮罩与 body 的锁一起复位。动画结束、读者跳过、以及任何一步失败都走这里——
+             否则遮罩与锁会留在原地，读者回来时看到一张盖住的页面。 */
+          function reset() {
+            clearLoadTimer();
+            overlay.classList.remove('is-on');
+            overlay.classList.remove('is-3d-ready');
+            overlay.hidden = true;
+            overlay.setAttribute('aria-hidden', 'true');
+            overlay.style.backgroundColor = '';
+            lock(false);
+            flying = false;
+          }
+
+          /* 跳过。飞行中交给动画脚本自己收尾（它会触发 onDone），
+             还没开始或加载失败时直接复位并前往目标——跳过永远要有个去处。 */
+          function skip() {
+            if (window.__WFLIGHT && window.__WFLIGHT.skip) { window.__WFLIGHT.skip(); return; }
+            var url = current;
+            reset();
+            go(url);
+          }
+
           function ensureFlight(cb) {
             if (window.__WFLIGHT) { cb(true); return; }
             if (failed) { cb(false); return; }
             if (loading) return;
             loading = true;
             var s = document.createElement('script');
-            s.src = '/blog/assets/warp-flight.js?v={{assetVer}}';
+            s.src = FLIGHT_SRC;
             s.async = true;
             s.onload = function () { loading = false; cb(!!window.__WFLIGHT); };
             s.onerror = function () { failed = true; loading = false; cb(false); };
             document.head.appendChild(s);
+          }
+
+          /* 主题在点击那一刻读一次：读者可能刚在页头切过明暗，动画必须跟着变。
+             顺序与动画脚本一致：<html class="dark"> 优先，没有 light 类时才看系统偏好。 */
+          function currentTheme() {
+            var de = document.documentElement;
+            if (de && de.classList) {
+              if (de.classList.contains('dark')) return 'dark';
+              if (de.classList.contains('light')) return 'light';
+            }
+            if (window.matchMedia && window.matchMedia('(prefers-color-scheme:dark)').matches) return 'dark';
+            return 'light';
           }
 
           function fly(card) {
@@ -1799,20 +2160,35 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
             // 也是防止两趟飞行共用一块画布的那道门。
             if (flying) return;
             var name = card.getAttribute('data-name') || '';
-            var avatar = card.getAttribute('data-avatar') || '';
+            var host = '';
+            try { host = new URL(url, location.href).host; } catch (e) { host = url; }
             if (still) { go(url); return; }
             current = url;
             flying = true;
+            var flightSeq = ++seq;
+            clearLoadTimer();
+            if (targetEl) { targetEl.textContent = name || host; }
             /* .shell 上可能残留「穿越抵达」的缩放 transform。带 transform 的祖先会让
                position:fixed 锚到祖先而不是视口，遮罩会缩成文章列宽、艺术字被裁掉。
                先挂到 body，再取消 hidden / 开始测量，遮罩才是整屏。 */
             if (overlay.parentNode !== document.body) document.body.appendChild(overlay);
-            title.textContent = '正在飞往（' + name + '）的星球';
+            overlay.classList.remove('is-3d-ready');
             overlay.hidden = false;
+            overlay.setAttribute('aria-hidden', 'false');
             overlay.classList.add('is-on');
             lock(true);
+            /* 4 秒安全超时：脚本或 3D 场景迟迟不就绪时，不让读者卡在加载遮罩上。 */
+            loadTimer = window.setTimeout(function () {
+              if (flying && flightSeq === seq) {
+                reset();
+                go(url);
+              }
+            }, 4000);
             ensureFlight(function (ok) {
-              if (!ok) { flying = false; go(url); return; }
+              // Skipped, or a newer flight took over while this one was loading: do nothing at all.
+              // 已跳过，或加载期间已有新一趟飞行接手：什么都不做。
+              if (!flying || flightSeq !== seq) { return; }
+              if (!ok) { clearLoadTimer(); reset(); go(url); return; }
               try {
                 /* onDone 交回本页面：动画脚本自己会在没有 onDone 时用 location.href 覆盖当前页，
                    而这里要的是「这一页留着，对方站点去新标签」。回调里先复位遮罩状态再开窗，
@@ -1821,17 +2197,26 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
                    flying 也必须在这里复位：源页现在会留下来，不复位的话第二次点击会被
                    上面那道守卫永久吞掉——那会把「能播一次」变成「只能播一次」。 */
                 window.__WFLIGHT.start({
-                  name: name, url: url, avatar: avatar,
+                  name: name, url: url,
+                  theme: currentTheme(), assetVer: ASSET_VER,
+                  onReady: function () {
+                    if (flying && flightSeq === seq) {
+                      clearLoadTimer();
+                      overlay.classList.add('is-3d-ready');
+                    }
+                  },
                   onDone: function () {
-                    overlay.classList.remove('is-on');
-                    overlay.hidden = true;
-                    lock(false);
-                    flying = false;
+                    clearLoadTimer();
+                    reset();
                     go(url);
                   }
                 });
               } catch (e) {
-                flying = false;
+                // reset(), not just flying = false: a throw here left the black overlay covering the
+                // page with no way to dismiss it.
+                //
+                // 调 reset() 而不是只把 flying 置回 false：这里抛错会把黑色遮罩留在页面上、关不掉。
+                reset();
                 go(url);
               }
             });
@@ -1846,12 +2231,53 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
             });
           });
 
+          /* 右上角那枚显式按钮：按下它不能被遮罩的点击处理器再算一次，因此截住传播。 */
+          if (skipBtn) {
+            skipBtn.addEventListener('click', function (ev) {
+              ev.stopPropagation();
+              skip();
+            });
+          }
+
+          /* Escape 是键盘用户的跳过键，只在遮罩打开时生效。 */
+          document.addEventListener('keydown', function (ev) {
+            if (ev.key !== 'Escape' || overlay.hidden) return;
+            ev.preventDefault();
+            skip();
+          });
+
           /* 点击画面随时跳过；skip 在 start 之前调用也安全——
              动画脚本会看到 SKIPPED，并在 init 完成时直接触发完成回调。 */
-          overlay.addEventListener('click', function () {
-            if (window.__WFLIGHT && window.__WFLIGHT.skip) { window.__WFLIGHT.skip(); }
-            else { go(current); }
+          overlay.addEventListener('click', function () { skip(); });
+
+          /* 从浏览器往返缓存（BFCache）返回时复位遮罩，避免残留旧状态。 */
+          window.addEventListener('pageshow', function (ev) {
+            if (ev && ev.persisted) { reset(); }
           });
+
+          /* 轻量预加载：读者还在读友链列表时就把运行时与贴图拉进 HTTP 缓存，
+             点卡片几乎没有网络等待。用 prefetch 而不是直接把脚本挂上去执行：
+             没点卡片的人不该为这段动画付解析与初始化的代价。
+             运行时与贴图分开预取，是因为 three.js 那份 175 KB（gzip）才是大头，
+             而三张 WebP 加起来 372 KB——两者都在空闲时段发，不抢首屏。
+             reduced-motion 的读者永远不会飞，因此不为他们下载。 */
+          function prefetch(as, href) {
+            var link = document.createElement('link');
+            link.rel = 'prefetch';
+            link.as = as;
+            link.href = href;
+            document.head.appendChild(link);
+          }
+          function preload() {
+            if (window.__WFLIGHT || failed) return;
+            prefetch('script', FLIGHT_SRC);
+            prefetch('script', THREE_SRC);
+            for (var i = 0; i < TEX_SRCS.length; i++) prefetch('image', TEX_SRCS[i]);
+          }
+          if (!still) {
+            if (window.requestIdleCallback) { window.requestIdleCallback(preload, { timeout: 2000 }); }
+            else { window.setTimeout(preload, 500); }
+          }
         })();
         </script>
         {{end}}
@@ -1863,17 +2289,7 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
       <div class="panel sticky toc"{{if .TOCFold}} data-toc-fold="1"{{end}} data-toc-ready="1">
         <div class="nav-title">本页目录</div>
         {{if .TOCGroups}}
-          {{range .TOCGroups}}
-          <div class="toc-grp{{if .Children}} has-sub{{if not $.TOCFold}} is-open{{end}}{{end}}" data-grp="{{.Entry.ID}}">
-            {{if .Children}}<button type="button" class="toc-fold" data-toc-fold-btn aria-expanded="{{if $.TOCFold}}false{{else}}true{{end}}" aria-label="展开或收起「{{.Entry.Text}}」的小节"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.4 4.4a.75.75 0 0 1 1.06 0L11.6 8.6a.75.75 0 0 1 0 1.06l-4.14 4.14a.75.75 0 1 1-1.06-1.06L9.9 9.13 6.4 5.46a.75.75 0 0 1 0-1.06Z"/></svg></button>{{end}}
-            <a href="#{{.Entry.ID}}" class="toc-h{{.Entry.Level}}{{if .Entry.IsRefsSection}} toc-refs{{end}}" data-level="{{.Entry.Level}}"{{if .Entry.ParentID}} data-parent="{{.Entry.ParentID}}"{{end}}{{if .Entry.IsRefsSection}} data-refs="1"{{end}}><span class="t">{{.Entry.Text}}</span></a>
-            {{if .Children}}
-            <div class="toc-sub">
-              {{range .Children}}<a href="#{{.ID}}" class="toc-h{{.Level}}{{if .IsRefsSection}} toc-refs{{end}}" data-level="{{.Level}}"{{if .ParentID}} data-parent="{{.ParentID}}"{{end}}{{if .IsRefsSection}} data-refs="1"{{end}}><span class="t">{{.Text}}</span></a>{{end}}
-            </div>
-            {{end}}
-          </div>
-          {{end}}
+          {{range tocnodes .TOCGroups .TOCFold}}{{template "tocnode" .}}{{end}}
         {{else}}
           {{range .TOC}}<a href="#{{.ID}}" class="toc-h{{.Level}}"><span class="t">{{.Text}}</span></a>{{end}}
         {{end}}
@@ -1931,7 +2347,13 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
   function setOpen(grp, on) {
     if (!grp) return;
     grp.classList.toggle('is-open', on);
-    var btn = grp.querySelector('[data-toc-fold-btn]');
+    var btn = grp.querySelector(':scope > [data-toc-fold-btn]');
+    if (!btn) {
+      var kids = grp.children || [];
+      for (var i = 0; i < kids.length; i++) {
+        if (kids[i].hasAttribute && kids[i].hasAttribute('data-toc-fold-btn')) { btn = kids[i]; break; }
+      }
+    }
     if (btn) btn.setAttribute('aria-expanded', on ? 'true' : 'false');
   }
 
@@ -1950,12 +2372,25 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
 
   var foldable = !!(toc && toc.getAttribute('data-toc-fold') === '1');
   var activeGrp = null;
+  function ancestorsOf(grp) {
+    var out = [];
+    var p = grp && grp.parentElement ? grp.parentElement.closest('.toc-grp') : null;
+    while (p) {
+      out.push(p);
+      p = p.parentElement ? p.parentElement.closest('.toc-grp') : null;
+    }
+    return out;
+  }
+  function setAutoOpen(grp, on) {
+    if (!grp || grp.getAttribute('data-manual') === '1') return;
+    setOpen(grp, on);
+  }
   function follow(grp) {
     if (!foldable || !grp || grp === activeGrp) return;
     activeGrp = grp;
+    var chain = [grp].concat(ancestorsOf(grp));
     Array.prototype.forEach.call(toc.querySelectorAll('.toc-grp.has-sub'), function (g) {
-      if (g.getAttribute('data-manual') === '1') return;
-      setOpen(g, g === grp);
+      setAutoOpen(g, chain.indexOf(g) >= 0);
     });
   }
 
@@ -1971,10 +2406,12 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
   }
 
   var lastCur = -2;
+  var userScrolled = false;
   var spy = function () {
-    var y = window.scrollY + 130, cur = -1;
+    var y = window.scrollY || document.documentElement.scrollTop || 0;
+    var probe = y + 130, cur = -1;
     for (var i = 0; i < pairs.length; i++) {
-      if (pairs[i].el.getBoundingClientRect().top + window.scrollY <= y) cur = i;
+      if (pairs[i].el.getBoundingClientRect().top + y <= probe) cur = i;
     }
     for (var j = 0; j < pairs.length; j++) {
       var on = j === cur;
@@ -1983,10 +2420,10 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
       else pairs[j].a.removeAttribute('aria-current');
     }
     if (cur < 0) return;
-    follow(pairs[cur].grp);
+    if (userScrolled || y > 8) follow(pairs[cur].grp);
     if (cur !== lastCur) { lastCur = cur; reveal(pairs[cur].a); }
   };
-  window.addEventListener('scroll', spy, { passive: true });
+  window.addEventListener('scroll', function () { userScrolled = true; spy(); }, { passive: true });
   spy();
 })();
 </script>{{end}}
@@ -2002,6 +2439,7 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
      Site search. A page note does not use the shared head partial, so it carries its own line.
      The token is searchAssetVer too, the same constant bloghead and the article page use. -->
 <script defer src="/blog/search.js?v={{searchAssetVer}}"></script>
+<script defer src="/blog/changelog.js?v={{changelogAssetVer}}"></script>
 
   <!-- Mobile edge tabs and their drawers.
        Only rendered on reading pages: the home page has no in-page outline, and its side columns
@@ -2023,7 +2461,7 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
   <!-- 页面笔记的三点胶囊：首页 · 漫游 · 问道。
        比阅读页少两格，因为这两种东西在这一页上不存在 —— 全局目录没有（页面是终点），
        局部图谱也没有（本页不携带图谱）。少两格比给对方一个点了没反应的键诚实。 -->
-  <div class="dock dock-collapsible" id="fns-dock" role="group" aria-label="页面入口" data-slot="0" style="--dock-n:3">
+  <div class="dock dock-collapsible" id="fns-dock" role="group" aria-label="页面入口" data-slot="0" style="--dock-n:{{if .TOC}}3{{else}}2{{end}}">
     <button type="button" class="dock-orb" id="fns-orb" aria-label="展开页面入口" aria-expanded="false">
       <span class="taiji-lottie" data-lottie="code">
         <svg class="taiji" viewBox="0 0 24 24" aria-hidden="true">
@@ -2035,9 +2473,9 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
       </span>
     </button>
     <span class="dock-thumb" aria-hidden="true"></span>
-    <button type="button" class="dock-b" data-i="0" id="dock-toc" aria-label="本页大纲" aria-expanded="false">
+    {{if .TOC}}<button type="button" class="dock-b" data-i="0" id="dock-toc" aria-label="本页大纲" aria-expanded="false">
       <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M5.75 2.5h8.5a.75.75 0 0 1 0 1.5h-8.5a.75.75 0 0 1 0-1.5Zm0 5h8.5a.75.75 0 0 1 0 1.5h-8.5a.75.75 0 0 1 0-1.5Zm0 5h8.5a.75.75 0 0 1 0 1.5h-8.5a.75.75 0 0 1 0-1.5ZM2 14a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm1-6a1 1 0 1 1-2 0 1 1 0 0 1 2 0ZM2 4a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"/></svg>
-    </button>
+    </button>{{end}}
     <button type="button" class="dock-b" data-i="1" id="dock-home" aria-label="回首页">
       <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.906.664a1.749 1.749 0 0 1 2.187 0l5.25 4.2c.415.332.657.835.657 1.367v7.019A1.75 1.75 0 0 1 13.25 15h-3.5a.75.75 0 0 1-.75-.75V9H7v5.25a.75.75 0 0 1-.75.75h-3.5A1.75 1.75 0 0 1 1 13.25V6.23c0-.531.242-1.034.657-1.366l5.25-4.2Zm1.25 1.171a.25.25 0 0 0-.312 0l-5.25 4.2a.25.25 0 0 0-.094.196v7.019c0 .138.112.25.25.25H5.5V8.25a.75.75 0 0 1 .75-.75h3.5a.75.75 0 0 1 .75.75v5.25h2.75a.25.25 0 0 0 .25-.25V6.23a.25.25 0 0 0-.094-.195Z"/></svg>
     </button>
@@ -2048,12 +2486,12 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
   <script>
   (function () {
     var b = document.body;
+    var dock = document.getElementById('fns-dock');
     var tabToc = document.getElementById('dock-toc');
     var scrim = document.getElementById('fns-scrim');
-    if (!tabToc || !scrim) return;
+    if (!dock || !scrim) return;
 
     var TOC = 'drawer-toc';
-    var dock = document.getElementById('fns-dock');
 // Collapsed capsule, same behaviour as the card page: one round key until asked, and it closes
 // again the moment a click lands outside it.
 // 收起的胶囊，与名片页同一套行为：在读者要之前只是一个圆键，而任何落在它外面的点击都会让它收回。
@@ -2063,7 +2501,28 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
   function setOpen(on) {
     dock.classList.toggle('is-open', on);
     orb.setAttribute('aria-expanded', on ? 'true' : 'false');
+    if (on) {
+      orb.inert = true;
+      orb.setAttribute('inert', '');
+      orb.setAttribute('tabindex', '-1');
+    } else {
+      orb.inert = false;
+      orb.removeAttribute('inert');
+      orb.removeAttribute('tabindex');
+    }
+    Array.prototype.forEach.call(dock.querySelectorAll('.dock-b'), function (btn) {
+      if (on) {
+        btn.inert = false;
+        btn.removeAttribute('inert');
+        btn.removeAttribute('tabindex');
+      } else {
+        btn.inert = true;
+        btn.setAttribute('inert', '');
+        btn.setAttribute('tabindex', '-1');
+      }
+    });
   }
+  setOpen(false);
   orb.addEventListener('click', function (ev) {
     ev.stopPropagation();
     var opening = !dock.classList.contains('is-open');
@@ -2144,12 +2603,64 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
     // 问道由 ask 脚本的 data-ask-open 接管，这里只管滑块与震动。
     bind('dock-ask', 2, null);
 
+    var rail = document.querySelector('.rail');
+    var lastMode = null;
+    var lastTrigger = null;
+    var lastMobile = (window.innerWidth || 0) <= 860;
+
+    function setInert(el, on) {
+      if (!el) { return; }
+      el.inert = !!on;
+      if (on) { el.setAttribute('inert', ''); }
+      else { el.removeAttribute('inert'); }
+    }
+    function setHidden(el, hidden) {
+      if (!el) { return; }
+      if (hidden) { el.setAttribute('aria-hidden', 'true'); }
+      else { el.setAttribute('aria-hidden', 'false'); }
+    }
+    function clearHidden(el) {
+      if (!el) { return; }
+      el.removeAttribute('aria-hidden');
+    }
+    function focusDrawer(panel) {
+      if (!panel) { return; }
+      if (!panel.hasAttribute('tabindex')) { panel.setAttribute('tabindex', '-1'); }
+      try { panel.focus(); } catch (e) {}
+    }
+    function clearAllInert() {
+      setInert(dock, false); clearHidden(dock);
+      setInert(rail, false); clearHidden(rail);
+    }
+    function syncMobileClosed() {
+      var mobile = (window.innerWidth || 0) <= 860;
+      lastMobile = mobile;
+      if (mobile) {
+        if (!lastMode) {
+          setInert(rail, true); setHidden(rail, true);
+          setInert(dock, false); clearHidden(dock);
+        }
+      } else {
+        clearAllInert();
+      }
+    }
+
     function set(open) {
+      var wasOpen = !!lastMode;
+      var opening = !!open;
+      if (opening && !lastMode) {
+        var active = document.activeElement;
+        if (active && active !== b && active !== document.documentElement) {
+          lastTrigger = active;
+        } else {
+          lastTrigger = tabToc;
+        }
+      }
       b.classList.remove(TOC);
       if (open) b.classList.add(TOC);
 
       scrim.hidden = !open;
-      tabToc.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (tabToc) tabToc.setAttribute('aria-expanded', open ? 'true' : 'false');
 
       // Lock the page behind the drawer. Without it a swipe on the scrim scrolls the article
       // underneath, which reads as the drawer sliding rather than the page staying put.
@@ -2157,15 +2668,34 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
       // 抽屉打开时锁住身后的页面。否则在遮罩上滑动会滚动下面的正文,
       // 看起来像抽屉在滑,而不是页面停在原地。
       b.style.overflow = open ? 'hidden' : '';
-      // 告诉问答与图谱：我开了。
-      if (open) {
+      if (opening) {
+        // 顺序：先把焦点移入抽屉，再给背景胶囊设 inert / aria-hidden。
+        focusDrawer(rail);
+        setInert(dock, true); setHidden(dock, true);
+        setInert(rail, false); setHidden(rail, false);
+        lastMode = TOC;
+        // 告诉问答与图谱：我开了。
         try { document.dispatchEvent(new CustomEvent('fns:panel-open', { detail: { who: 'drawer' } })); } catch (e) {}
+      } else {
+        // 关闭：先撤销面板与背景的 inert / aria-hidden，再把焦点还给触发按钮。
+        setInert(dock, false); clearHidden(dock);
+        setInert(rail, false); clearHidden(rail);
+        var restore = lastTrigger;
+        if (!restore || !restore.isConnected) { restore = tabToc; }
+        lastMode = null;
+        lastTrigger = null;
+        if (wasOpen && restore && typeof restore.focus === 'function') {
+          try { restore.focus(); } catch (e) {}
+        }
+        syncMobileClosed();
       }
     }
 
-    tabToc.addEventListener('click', function () {
-      set(!b.classList.contains(TOC));
-    });
+    if (tabToc) {
+      tabToc.addEventListener('click', function () {
+        set(!b.classList.contains(TOC));
+      });
+    }
   // 别人打开了，我收自己。
   document.addEventListener('fns:panel-open', function (ev) {
     var who = ev && ev.detail ? ev.detail.who : '';
@@ -2189,8 +2719,35 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
     Array.prototype.forEach.call(links, function (a) {
       a.addEventListener('click', function () { setTimeout(function () { set(null); }, 60); });
     });
+
+    syncMobileClosed();
+    window.addEventListener('resize', function () {
+      var mobile = (window.innerWidth || 0) <= 860;
+      if (mobile === lastMobile) { return; }
+      lastMobile = mobile;
+      if (mobile) {
+        if (!lastMode) { syncMobileClosed(); }
+      } else {
+        clearAllInert();
+        if (lastMode) {
+          b.classList.remove(TOC);
+          scrim.hidden = true;
+          if (tabToc) tabToc.setAttribute('aria-expanded', 'false');
+          b.style.overflow = '';
+          lastMode = null;
+          lastTrigger = null;
+        }
+      }
+    }, { passive: true });
   })();
   </script>
+<!-- 回顶按钮：与文章页同一枚、同一位置（顶部正中央）。页面笔记也是长文，读者滚到深处同样需要
+     一条回去的路；脚本就是共用的那一份 blogReadProgJS，因此这里不会长出第二套行为。
+     底部胶囊正上方那枚进度环在文章页已经撤掉，这一页从来没有过——两页现在一致。 -->
+<button type="button" class="to-top" id="fns-top" aria-label="回到顶部">
+  <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 3.5 3.5 8l.9.9L7.5 5.8V13h1V5.8l3.1 3.1.9-.9Z"/></svg>
+</button>
+<script>{{readprogjs}}</script>
 </body>
 </html>` + blogTopNav))
 
@@ -2220,7 +2777,7 @@ type blogErrorView struct {
 //
 // blogErrorTmpl 渲染公共错误页。骨架与首页、文章页模板相同（点阵背景 / 顶栏 / 页脚，
 // 同一套设计令牌），使失效链接落在一个仍然像本站的页面上，而不是一行裸文本。
-var blogErrorTmpl = template.Must(template.New("blog-error").Funcs(blogAssetFuncs).Parse(blogFooterLegal + `<!DOCTYPE html>
+var blogErrorTmpl = template.Must(template.New("blog-error").Funcs(blogAssetFuncs).Parse(blogFooterLegal + `{{define "tocnode"}}<div class="toc-grp{{if .Children}} has-sub{{if .Open}} is-open{{end}}{{end}}" data-grp="{{.Entry.ID}}">{{if .Children}}<button type="button" class="toc-fold" data-toc-fold-btn aria-expanded="{{if .Open}}true{{else}}false{{end}}" aria-label="展开或收起「{{.Entry.Text}}」的小节"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.4 4.4a.75.75 0 0 1 1.06 0L11.6 8.6a.75.75 0 0 1 0 1.06l-4.14 4.14a.75.75 0 1 1-1.06-1.06L9.9 9.13 6.4 5.46a.75.75 0 0 1 0-1.06Z"/></svg></button>{{end}}<a href="#{{.Entry.ID}}" class="toc-h{{.Entry.Level}}{{if .Entry.IsRefsSection}} toc-refs{{end}}" data-level="{{.Entry.Level}}"{{if .Entry.ParentID}} data-parent="{{.Entry.ParentID}}"{{end}}{{if .Entry.IsRefsSection}} data-refs="1"{{end}}><span class="t">{{.Entry.Text}}</span></a>{{if .Children}}<div class="toc-sub">{{range .Children}}{{template "tocnode" .}}{{end}}</div>{{end}}</div>{{end}}<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">

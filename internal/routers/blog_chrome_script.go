@@ -135,107 +135,78 @@ const blogDockAwayJS = `
       if (!away) { return; }
       if (ev.clientY < window.innerHeight - 96) { return; }
       var t = ev.target;
-      if (t && t.closest && t.closest('a,button,.ask-fab,.graph-fab,.read-prog')) { return; }
+      if (t && t.closest && t.closest('a,button,.ask-fab,.graph-fab,.to-top')) { return; }
       hide(false);
     }, { passive: true });
   })();
 `
 
-// blogReadProgJS is the reading-progress ring (and the desktop back-to-top button).
+// blogReadProgJS drives the single back-to-top button (#fns-top).
 //
-// Two controls, one signal. Both live in the bottom-right column; both fade out on the way down
-// and rise back on the way up, driven by the same `fns:dock-away` event the capsule dispatches, so
-// they can never disagree with the row about whether the reader is reading or browsing. They are
-// separate elements because the desktop one is a labelled button in the top bar's reach while the
-// mobile one is a thumb-reachable circle above the capsule.
+// One control, one signal. The button sits at the top centre of the viewport on both phone and
+// desktop (the owner's 2026-12-14 decision): the bottom-right circle and the reading-progress ring
+// that used to sit right above the capsule are gone, because the ring covered the last line of the
+// text being read and "how much is left" is worth less to a reader than "take me back".
 //
-// On mobile the ring is CENTRED, 48px, semi-transparent and animated (the owner's 2026-12-05
-// request): centred so it does not cover the end of a line, above the capsule so the two never
-// touch, and hidden-then-woken on scroll so it is not a permanent dot in the reader's field.
+// Three states, all decided here:
+//   is-on          y > 260 and the page can actually scroll — the first screenful keeps the title
+//                  clean;
+//   is-on.is-away  the reader is scrolling down (the capsule's fns:dock-away signal, or the same
+//                  three direction rules repeated when there is no capsule on the page). The
+//                  button only dims a little: it stays where it is and stays clickable, because
+//                  it is the only way back up while the reader is deep in the article;
+//   neither        back at the top, where the button hides itself.
 //
-// blogReadProgJS 是阅读进度环（以及桌面端的回顶按钮）。
+// blogReadProgJS 驱动唯一那枚回顶按钮（#fns-top）。
 //
-// 两个控件，一个信号。它们都在右下那一列；都随下滚淡出、上滚升回，吃的是胶囊派发的同一个
-// `fns:dock-away` 事件，因此不可能和胶囊对「读者是在读还是在逛」产生分歧。
-// 做成两个元素，是因为桌面那个要能被顶栏一带够到，移动端那个要是拇指够得到的圆钮。
+// 一个控件，一个信号。按钮在手机与桌面上都停在视口顶部正中央（站主 2026-12-14 的决定）：
+// 右下角那枚圆钮、以及排在底部胶囊正上方的阅读进度环都已撤掉——
+// 那枚环压着正在读的最后一行字，而「还剩多少」对读者远不如「把我送回去」有用。
 //
-// 移动端按站主 2026-12-05 的要求：居中、48px、半透明、带动效——居中是为了不挡住一行的行尾，
-// 排在胶囊上方是为了两者永不接触，隐藏-唤醒是为了它不成为视野里一颗常驻的点。
+// 三个状态都在这里决定：
+//   is-on          下滑超过 260px 且页面确实还能滚——首屏不挂控件，标题保持干净；
+//   is-on.is-away  读者正在往下走（胶囊派发的 fns:dock-away，或本页没有胶囊时复述的同样三条方向规则）。
+//                  按钮只是稍微变淡：位置不动、依然可点——读者在文章深处时，它是唯一向上的路；
+//   都不是         已回到顶部，按钮自己隐去。
 const blogReadProgJS = `
   (function () {
-    var prog = document.getElementById('fns-prog');
     var top = document.getElementById('fns-top');
-    if (!prog && !top) { return; }
+    if (!top) { return; }
 
     var away = false;
     var span = 1;
 
-    // The dash array has to be set before any progress can be drawn: the ring's circumference is
-    // what strokeDashoffset is measured against. The template only ships the two circles, so this
-    // script owns the setup — leaving it to the template is how the ring silently stayed at
-    // opacity 0 in the first version of this file.
-    //
-    // 画进度之前必须先设好 dash 数组：strokeDashoffset 是相对周长算的。模板只给两个圆，
-    // 初始化由这份脚本负责——把它留给模板，正是这个文件第一版里进度环一直停在 opacity 0 的原因。
-    if (prog) {
-      var circle = prog.querySelector('.rp-bar');
-      if (circle) {
-        var R = parseFloat(circle.getAttribute('r')) || 18;
-        var C = 2 * Math.PI * R;
-        circle.style.strokeDasharray = C.toFixed(2);
-        circle.style.strokeDashoffset = C.toFixed(2);
-      }
-    }
-
-    function ring(y) {
-      // The ring only appears once the reader has committed to reading; showing it on the first
-      // screenful puts a control over the title for no reason.
-      // 环形只在读者真的读进去了之后出现；在第一屏就挂上去，等于无缘无故压着标题。
-      var on = y > 240 && span > 0;
-      prog.classList.toggle('is-on', on);
-      if (!on && !away) { prog.classList.remove('is-woken'); }
-      if (top) { top.classList.toggle('is-on', y > 600 && span > 0); }
-    }
-
-    function paint(y) {
-      if (!prog) { return; }
-      var bar = prog.querySelector('.rp-bar');
-      if (!bar) { return; }
-      var p = Math.min(1, Math.max(0, y / Math.max(1, span)));
-      var C = parseFloat(bar.style.strokeDasharray || '0');
-      if (C > 0) { bar.style.strokeDashoffset = (C * (1 - p)).toFixed(2); }
-    }
-
     function measure() {
       span = document.documentElement.scrollHeight - window.innerHeight;
+    }
+
+    // The button only appears once the reader has committed to reading. Showing it on the first
+    // screenful would put a control over the title for no reason.
+    //
+    // 按钮只在读者真的读进去了之后出现。在第一屏就挂上去，等于无缘无故压着标题。
+    function sync(y) {
+      var on = y > 260 && span > 0;
+      top.classList.toggle('is-on', on);
+      // Back at the top the away state has to go too: leaving it would make the next appearance
+      // start from the faded-out position and read as a button that failed to arrive.
+      // 回到顶部时让位态也要清掉：留着它，下一次出现会从淡出的位置起步，读起来像按钮没到位。
+      if (!on) { top.classList.remove('is-away'); away = false; }
     }
 
     function onScroll() {
       // 与胶囊同一条夹紧：iOS 橡皮筋会把 scrollY 拉成负数。
       // Same clamp as the capsule: iOS rubber-banding makes scrollY negative.
       var y = Math.max(0, window.scrollY || document.documentElement.scrollTop || 0);
-      ring(y);
-      paint(y);
+      sync(y);
     }
 
-    // The capsule owns the away decision (direction, thresholds, drawer state). The ring and the
-    // back-to-top button just follow it, so there is exactly one place that decides.
+    // The capsule owns the away decision (direction, thresholds, drawer state). The button just
+    // follows it, so there is exactly one place that decides.
     //
-    // 让位由胶囊决定（方向、阈值、抽屉状态）。环与回顶按钮只跟随它，于是「谁来判定」只有一处。
+    // 让位由胶囊决定（方向、阈值、抽屉状态）。按钮只跟随它，于是「谁来判定」只有一处。
     document.addEventListener('fns:dock-away', function (ev) {
       away = !!(ev && ev.detail && ev.detail.away);
-      if (!prog) { return; }
-      prog.classList.toggle('is-away', away);
-      // Wake-up: the same overshoot-and-settle the capsule gets, so the two movements read as one
-      // gesture rather than two controls independently deciding to reappear.
-      //
-      // 唤醒：与胶囊同一套过冲-回落，两次动作读起来是一个手势，而不是两个控件各自决定重新出现。
-      if (!away && prog.classList.contains('is-on')) {
-        prog.classList.remove('is-woken');
-        void prog.offsetWidth;
-        prog.classList.add('is-woken');
-        window.setTimeout(function () { prog.classList.remove('is-woken'); }, 620);
-      }
+      top.classList.toggle('is-away', away);
     });
 
     window.addEventListener('scroll', onScroll, { passive: true });
@@ -243,43 +214,33 @@ const blogReadProgJS = `
     measure();
     onScroll();
 
-    function toTop() {
+    top.addEventListener('click', function () {
       var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
-    }
-    if (prog) { prog.addEventListener('click', toTop); }
-    if (top) { top.addEventListener('click', toTop); }
+    });
 
-    // The scroll timeline: the capsule's logic runs on scroll, but it may not be on this page
-    // (the article page has one; a page note does too; the 404 does not). When there is no
-    // capsule, this file still has to keep the controls honest about direction, so it repeats the
-    // same three rules. hasDock decides which of the two owns the state.
+    // The scroll timeline: the capsule's logic runs on scroll, but it may not be on this page —
+    // the desktop has no capsule at all. When there is no capsule, this file still has to keep the
+    // button honest about direction, so it repeats the same three rules. hasDock decides which of
+    // the two owns the state.
     //
-    // 滚动时间线：胶囊的逻辑跑在 scroll 上，但它不一定在这一页（文章页与页面笔记有，
-    // 404 没有）。没有胶囊时，本文件仍要让两个控件按方向正确出现，于是复述同样三条规则。
+    // 滚动时间线：胶囊的逻辑跑在 scroll 上，但它不一定在这一页——桌面根本没有胶囊。
+    // 没有胶囊时，本文件仍要让按钮按方向正确出现，于是复述同样三条规则。
     // hasDock 决定由谁拥有状态。
     var hasDock = !!document.getElementById('fns-dock');
     if (!hasDock) {
       var lastY = window.scrollY || 0;
       window.addEventListener('scroll', function () {
         var y = Math.max(0, window.scrollY || 0);
-        var on;
-        if (y < 80) { on = false; }
-        else if (y > lastY + 6 && y > 160) { on = true; }
-        else if (y < lastY - 6) { on = false; }
-        else { on = away; }
+        var next;
+        if (y < 80) { next = false; }
+        else if (y > lastY + 6 && y > 160) { next = true; }
+        else if (y < lastY - 6) { next = false; }
+        else { next = away; }
         lastY = y;
-        if (on !== away) {
-          away = on;
-          if (prog) {
-            prog.classList.toggle('is-away', on);
-            if (!on && prog.classList.contains('is-on')) {
-              prog.classList.remove('is-woken');
-              void prog.offsetWidth;
-              prog.classList.add('is-woken');
-              window.setTimeout(function () { prog.classList.remove('is-woken'); }, 620);
-            }
-          }
+        if (next !== away) {
+          away = next;
+          top.classList.toggle('is-away', next);
         }
       }, { passive: true });
     }

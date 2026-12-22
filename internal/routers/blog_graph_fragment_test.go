@@ -654,6 +654,152 @@ func TestGraphEngineJSSyntax(t *testing.T) {
 	nodeCheckModule(t, "blogGraphEngineJS", string(graphEngineJS()))
 }
 
+// TestGraphEngineZeroIdleAndCanvasPath pins the 2026-12-14 performance work: the idle rAF loop is
+// gone, and a touch device renders through 2D canvas with inertia, pinch zoom and a reset button.
+//
+// Why these are text assertions: the engine is a Go raw string. A missing raf = null compiles,
+// renders, and quietly burns a phone's battery at sixty frames a second forever; a canvas path that
+// hands 'var(--card)' to fillStyle compiles, renders, and paints nothing. Neither shows up in any
+// other test in this package.
+//
+// TestGraphEngineZeroIdleAndCanvasPath 钉住 2026-12-14 的性能工作：空转的 rAF 循环已经消失，
+// 触控设备改走 2D canvas，并带惯性、捏合缩放与复位按钮。
+//
+// 为什么用文本断言：引擎是一段 Go 原始字符串。少一句 raf = null 照样编译、照样渲染，
+// 然后永远每秒六十帧地烧手机的电；把 'var(--card)' 交给 fillStyle 的 canvas 路径也照样编译、
+// 照样渲染，只是什么都不画。这两件事在本包的其他测试里都看不见。
+func TestGraphEngineZeroIdleAndCanvasPath(t *testing.T) {
+	js := string(graphEngineJS())
+
+	// 1. The loop stops when there is nothing to draw.
+	for _, want := range []string{
+		"if (needsPaint()) { paint(); raf = requestAnimationFrame(ticked); }\n      else { raf = null; }",
+		"function wake() {\n      if (raf) { return; }",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("the graph engine is missing %q", want)
+		}
+	}
+	// The canvas loop paints on any frame that moved, before asking whether to continue: asking
+	// needsPaint() first dropped the last frame of every animation, because stepView/stepInertia
+	// clear their own state the moment they converge.
+	//
+	// canvas 循环在「本帧动过」时先画，再决定要不要续帧：先问 needsPaint() 会丢掉每段动画的最后一帧，
+	// 因为 stepView/stepInertia 一收敛就把自己的状态清掉了。
+	for _, want := range []string{
+		"if (viewAnim) { stepView(t); moved = true; }",
+		"if (inertia) { stepInertia(t); moved = true; }",
+		"if (moved) { paint(); }",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("the canvas loop is missing %q", want)
+		}
+	}
+	// The unconditional reschedule was the bug itself.
+	if strings.Contains(js, "if (needsPaint()) { paint(); }\n      raf = requestAnimationFrame(ticked);") {
+		t.Error("the SVG loop still reschedules itself unconditionally: a settled graph burns 60fps forever")
+	}
+
+	// 2. The canvas path exists, is only taken on touch, and has the whole interaction model.
+	for _, want := range []string{
+		"if (TOUCH) { return mountCanvas(host, data, opts, W, H); }",
+		"function mountCanvas(host, data, opts, W, H)",
+		// pre-warmed layout, then a short settle
+		"for (var wi = 0; wi < 80; wi++) { simulation.tick(); }",
+		"simulation.alpha(0.35)",
+		// HiDPI
+		"Math.min(window.devicePixelRatio || 1, 2)",
+		// inertia on a pan
+		"var INERTIA_TAU = 90;",
+		"function startInertia(vx, vy)",
+		"function stepInertia(now)",
+		// pinch zoom, around the live midpoint
+		"var pinchBase = null;",
+		"Math.min(Math.max(pinchBase.k * (d / pinchBase.d), 0.25), 4.5)",
+		// tap vs drag, and the finger-sized hit radius
+		"if (dist < 8 && dt < 320)",
+		"var hitR = Math.max(18, n.r * view.k + 10);",
+		// Pointer coordinates are client coordinates; everything drawn is canvas-local. On the
+		// standalone page the stage sits under a ~200px toolbar, so without this conversion a tap
+		// misses every node by hundreds of pixels and a pan jumps on its first move.
+		//
+		// 指针坐标是 client 坐标，而画的一切都是画布局部坐标。独立页的舞台上方有 200+px 工具栏，
+		// 少了这次换算，轻点会差出几百像素、点不中任何节点，平移也会在第一次移动时跳一下。
+		"function localPos(ev) {\n      var r = cv.getBoundingClientRect();\n      return { x: ev.clientX - r.left, y: ev.clientY - r.top };\n    }",
+		"var p = localPos(ev);",
+		"var hit = hitTest(p.x, p.y);",
+		// the reset button
+		"resetBtn.className = 'graph-reset'",
+		"function fitNow()",
+		// the canvas loop is on demand as well
+		"function needsPaint()",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("the canvas path is missing %q", want)
+		}
+	}
+
+	// 3. Canvas colours must be real values, never var() strings: fillStyle silently keeps the
+	// previous colour when it cannot parse one, so a var() here paints the wrong palette instead of
+	// failing loudly.
+	//
+	// canvas 的颜色必须是真实值，绝不能是 var() 字符串：fillStyle 解析不了时会静默保留上一个颜色，
+	// 于是这里的 var() 会画出错误的色板，而不是响亮地失败。
+	for _, bad := range []string{"ctx.fillStyle = LIVE", "ctx.strokeStyle = LIVE", "ctx.fillStyle = 'var("} {
+		if strings.Contains(js, bad) {
+			t.Errorf("the canvas path hands a CSS variable to canvas: %q", bad)
+		}
+	}
+	for _, want := range []string{
+		"ctx.fillStyle = sectionColor(n.sectionIdx)",
+		"ctx.strokeStyle = l.active ? THEME.accent : THEME.edge",
+		"ctx.strokeStyle = THEME.card",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("the canvas path does not read a real colour: %q", want)
+		}
+	}
+
+	// 4. Same API shape as the SVG mount, or the four call sites would have to know which renderer
+	// they got.
+	//
+	// 与 SVG 挂载同一套接口，否则四处调用点就得知道自己拿到的是哪个渲染器。
+	for _, want := range []string{
+		"refit: fitNow", "focusNode: focusNode", "setFilter: setFilter",
+		"clearSelection: clearSelection", "restyle: restyle",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("the canvas mount does not implement %q", want)
+		}
+	}
+
+	// 5. Styles for both new elements, in the shared sheet and on the standalone page.
+	for _, want := range []string{".graph-canvas{", ".graph-reset{"} {
+		if !strings.Contains(blogCSS, want) {
+			t.Errorf("blogCSS is missing %q", want)
+		}
+	}
+	if !strings.Contains(blogGraphPageCSS, ".gs-stage .graph-canvas{") {
+		t.Error("blogGraphPageCSS is missing the canvas box rule for the standalone stage")
+	}
+	// The canvas block obeys the same two bans as the rest of the sheet.
+	//
+	// canvas 那一段遵守与整份样式表相同的两条禁令。
+	if i := strings.Index(blogCSS, "/* Canvas 渲染（触控设备）"); i >= 0 {
+		block := blogCSS[i:]
+		if j := strings.Index(block, "/* 可拖动的节点给出抓取光标"); j > 0 {
+			block = block[:j]
+		}
+		for _, bad := range []string{"rgba(", "--line"} {
+			if strings.Contains(block, bad) {
+				t.Errorf("the canvas styles use %q", bad)
+			}
+		}
+	} else {
+		t.Error("blogCSS has no canvas comment block")
+	}
+}
+
 // nodeCheckModule is nodeCheck for an ES module.
 //
 // It exists because node decides module type by file extension: the shared helper writes .js,

@@ -30,9 +30,9 @@ import (
 //   - The reference's current node carries an extra r+1.5 ring.
 //
 // Three deliberate departures from the reference are marked where they occur: the renderer is SVG
-// rather than PixiJS; the graph is docked rather than placed in a sidebar; and node radius is
-// fixed rather than degree-derived, so that distance — not size — encodes how closely a note is
-// related.
+// on a pointer device and 2D canvas on a touch device, rather than PixiJS everywhere; the graph is
+// docked rather than placed in a sidebar; and node radius is fixed rather than degree-derived, so
+// that distance — not size — encodes how closely a note is related.
 //
 // 交互式知识图谱。
 //
@@ -606,6 +606,15 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
 
     while (host.firstChild) { host.removeChild(host.firstChild); }
 
+    // Touch devices get the canvas renderer; a pointer device keeps the SVG one, unchanged.
+    // The split is here, at the top, so the two renderers cannot share half a mount: everything
+    // below this line is the SVG path and nothing of it runs on a phone.
+    //
+    // 触控设备走 canvas 渲染；指针设备保留原来的 SVG，一行不动。
+    // 分叉放在这里、放在最上面，两个渲染器就不可能共用半次挂载：下面全部是 SVG 路径，
+    // 手机上没有任何一行会跑到。
+    if (TOUCH) { return mountCanvas(host, data, opts, W, H); }
+
     var svg = document.createElementNS(NS, 'svg');
     svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
     svg.setAttribute('role', 'img');
@@ -643,24 +652,8 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
     // Project the server's coordinates into this container so the first frame is already
     // sensible and matches the no-JavaScript picture.
     // 把服务端坐标投影到本容器，使第一帧就已合理，且与无 JavaScript 的图一致。
-    var sc = 1;
-    if (data.w > 0 && data.h > 0) { sc = Math.min(W / data.w, H / data.h); }
-    var ox = (W - data.w * sc) / 2, oy = (H - data.h * sc) / 2;
-
-    // Hub scaling: a note many others point at is a concept worth seeing first, so radius grows
-    // with in-degree on a log scale and is clamped. log2 rather than linear because the
-    // distribution is long-tailed — a linear map would turn the top three notes into balloons.
-    //
-    // 枢纽缩放：被很多笔记指向的概念值得先被看到，因此半径按入链数对数增长并夹取上限。
-    // 用 log2 而不是线性，因为分布是长尾的——线性映射会把前三名吹成气球。
-    function hubRadius(n) {
-      var base = n.r || 7;
-      var r = base + 2.6 * Math.log2(1 + (n.inDegree || 0));
-      if (r < base) { r = base; }
-      var cap = base * 2.4;
-      if (r > cap) { r = cap; }
-      return r;
-    }
+    var pj = project(data, W, H);
+    var sc = pj.sc, ox = pj.ox, oy = pj.oy;
 
     var nodes = data.nodes.map(function (n) {
       return {
@@ -1076,8 +1069,20 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
         fitInFlight = true;
         animateFit();
       }
-      if (needsPaint()) { paint(); }
-      raf = requestAnimationFrame(ticked);
+      // Nothing left to draw: stop the loop outright instead of asking for another frame.
+      //
+      // The unconditional reschedule at the end of this function was the graph's idle bug: a
+      // settled graph — the state a reader is in for most of the time they look at it — kept
+      // waking the main thread sixty times a second to paint nothing. wake() restarts the loop the
+      // moment anything moves, so stopping here costs no responsiveness.
+      //
+      // 没有东西要画了：直接停掉循环，而不是再要一帧。
+      //
+      // 这个函数末尾那句无条件重排正是这张图的空转缺陷：一张已经静止的图——
+      // 读者看着它的大部分时间都处于这个状态——每秒把主线程叫醒六十次，只为什么都不画。
+      // 任何东西一动 wake() 就会重启循环，因此在这里停下不会损失任何响应性。
+      if (needsPaint()) { paint(); raf = requestAnimationFrame(ticked); }
+      else { raf = null; }
     }
 
     function wake() {
@@ -1602,6 +1607,914 @@ const blogGraphEngineJS string = `import { forceSimulation, forceManyBody, force
     // waiting for the next theme change to happen to it.
     // 挂载时跑一遍，使一张在深色页面上建起来的图从一开始就是对的，而不是等下一次主题切换轮到它。
     restyle();
+    return api;
+  }
+
+  // project maps the server's coordinates into a container of W x H, so the first frame is already
+  // sensible and matches the no-JavaScript picture. Shared by both renderers: the two must start
+  // from the same place or the phone and the desktop would open on two different pictures.
+  //
+  // project 把服务端坐标投影到 W x H 的容器里，使第一帧就已合理、且与无 JavaScript 的图一致。
+  // 两个渲染器共用它：起点不一致，手机与电脑就会打开在同一张图的两个不同位置上。
+  function project(data, W, H) {
+    var sc = 1;
+    if (data.w > 0 && data.h > 0) { sc = Math.min(W / data.w, H / data.h); }
+    return { sc: sc, ox: (W - data.w * sc) / 2, oy: (H - data.h * sc) / 2 };
+  }
+
+  // hubRadius: a note many others point at is a concept worth seeing first, so radius grows with
+  // in-degree on a log scale and is clamped. log2 rather than linear because the distribution is
+  // long-tailed — a linear map would turn the top three notes into balloons.
+  //
+  // hubRadius：被很多笔记指向的概念值得先被看到，因此半径按入链数对数增长并夹取上限。
+  // 用 log2 而不是线性，因为分布是长尾的——线性映射会把前三名吹成气球。
+  function hubRadius(n) {
+    var base = n.r || 7;
+    var r = base + 2.6 * Math.log2(1 + (n.inDegree || 0));
+    if (r < base) { r = base; }
+    var cap = base * 2.4;
+    if (r > cap) { r = cap; }
+    return r;
+  }
+
+  // ── canvas mount (touch) ──────────────────────────────────────────
+  // The same graph, drawn with 2D canvas instead of SVG on a touch device.
+  //
+  // Why a second renderer at all: a 120-node SVG puts one <g>, two <circle> and a <text> per node
+  // into the DOM, and every frame rewrites attributes on all of them. On a phone that is the
+  // difference between a graph that follows the finger and one that lags behind it. The desktop
+  // keeps SVG: there the DOM cost is invisible and d3-zoom / d3-drag already work well.
+  //
+  // What is deliberately identical: the physics constants, the one-hop highlight, the alpha
+  // hierarchy, the zoom-driven captions, and the public API — so the dock, the article card, the
+  // fullscreen layer and the standalone page call one function and cannot drift apart.
+  //
+  // 同一张图，在触控设备上改用 2D canvas 绘制。
+  //
+  // 为什么要有第二个渲染器：120 个节点的 SVG 会往 DOM 里放每节点一个 <g>、两个 <circle> 和一个
+  // <text>，而每一帧都要重写它们全部属性。在手机上，这就是「图跟着手指走」与「图拖在后面」的区别。
+  // 桌面继续用 SVG：那里的 DOM 开销看不见，而 d3-zoom / d3-drag 本来就好用。
+  //
+  // 刻意保持一致的部分：物理常数、一跳高亮、透明度层级、随缩放渐显的标签，以及对外接口——
+  // 于是停靠区、文章卡片、全屏浮层与独立页调的是同一个函数，不可能各自漂移。
+  function mountCanvas(host, data, opts, W, H) {
+    opts = opts || {};
+    // The reset button is positioned against this box, so it has to be a containing block.
+    // 复位按钮相对这个盒子定位，因此它必须是包含块。
+    if (!host.style.position) { host.style.position = 'relative'; }
+    while (host.firstChild) { host.removeChild(host.firstChild); }
+
+    var cv = document.createElement('canvas');
+    cv.className = 'graph-canvas';
+    cv.setAttribute('role', 'img');
+    cv.setAttribute('aria-label', '知识图谱');
+    // Inline, not left to the stylesheet: this element is also mounted on the standalone page and
+    // inside the fullscreen layer, and the stylesheet belongs to another workstream.
+    //
+    // 强制内联而不是交给样式表：这个元素也会挂在独立页与全屏浮层里，而样式表属于另一条工作线。
+    cv.style.touchAction = 'none';
+    cv.style.userSelect = 'none';
+    cv.style.webkitUserSelect = 'none';
+    host.appendChild(cv);
+
+    var ctx = cv.getContext ? cv.getContext('2d') : null;
+    if (!ctx) { return null; }
+
+    // The one permanent control on the canvas. A gesture can pan the picture off the screen and a
+    // pinch can leave it at 4.5x on an empty corner; without this button there is no way back.
+    //
+    // 画布上唯一的常驻控件。手势能把图平移出屏幕，捏合也能把它留在 4.5 倍的空白角落；
+    // 没有这枚按钮就没有回来的路。
+    var resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'graph-reset';
+    resetBtn.setAttribute('aria-label', '复位图谱视角');
+    resetBtn.setAttribute('title', '复位视角');
+    resetBtn.innerHTML = '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 2.6a5.4 5.4 0 1 0 5.32 6.3h-1.6A3.8 3.8 0 1 1 8 4.2c.9 0 1.72.31 2.37.83L8.8 6.6h4.6V2l-1.53 1.53A5.37 5.37 0 0 0 8 2.6Z"/></svg>';
+    host.appendChild(resetBtn);
+
+    var pj = project(data, W, H);
+    var nodes = data.nodes.map(function (n) {
+      return {
+        id: n.id, label: n.label, url: n.url || '', r: hubRadius(n),
+        hop: n.hop || 0, focus: !!n.focus,
+        section: n.section || '', sectionIdx: (n.sectionIdx == null ? -1 : n.sectionIdx),
+        inDegree: n.inDegree || 0, outDegree: n.outDegree || 0,
+        hidden: false,
+        x: (n.x || 0) * pj.sc + pj.ox, y: (n.y || 0) * pj.sc + pj.oy,
+        baseAlpha: 1, targetAlpha: 1, curAlpha: 1, active: false
+      };
+    });
+    var byId = {};
+    nodes.forEach(function (n) { byId[n.id] = n; });
+
+    var links = data.edges.map(function (e) {
+      return {
+        source: e.source, target: e.target, dir: e.dir || '', hop: e.hop || 1,
+        baseAlpha: 0.4, targetAlpha: 0.4, curAlpha: 0.4, active: false
+      };
+    }).filter(function (l) { return byId[l.source] && byId[l.target]; });
+
+    var LINK_BASE = opts.linkBase || 46;
+    var LINK_PER_HOP = 34;
+    var simNodes = nodes.map(function (n) {
+      return { id: n.id, x: n.x, y: n.y, r: n.r, node: n };
+    });
+    var simById = {};
+    simNodes.forEach(function (s) { simById[s.id] = s; });
+    var simLinks = links.map(function (l) {
+      return {
+        source: l.source, target: l.target,
+        distance: LINK_BASE + Math.max(0, l.hop - 1) * LINK_PER_HOP,
+        link: l
+      };
+    });
+
+    var radius = Math.min(W, H) / 3;
+    var simulation = forceSimulation(simNodes)
+      .force('charge', forceManyBody().strength(-170))
+      .force('center', forceCenter(W / 2, H / 2).strength(0.5))
+      .force('link', forceLink(simLinks).id(function (d) { return d.id; })
+        .distance(function (l) { return l.distance; }))
+      .force('collide', forceCollide(function (d) { return d.r + 3; }).iterations(3))
+      .force('radial', forceRadial(radius, W / 2, H / 2).strength(0.05))
+      .stop();
+
+    // Pre-warm the layout before the first frame.
+    //
+    // On a phone the per-frame loop is the expensive part: left to decay on its own, alpha takes
+    // about eight seconds to reach alphaMin, and for those eight seconds the CPU is busy and the
+    // picture is still drifting. Eighty synchronous ticks settle the shape in a few milliseconds of
+    // blocking time, and the small alpha left afterwards is what the reader sees as a short, calm
+    // settle instead of a long shiver.
+    //
+    // 第一帧之前先把布局预热。
+    //
+    // 手机上贵的是逐帧循环：让 alpha 自己衰减要八秒才到 alphaMin，这八秒里 CPU 一直忙、画面还在漂。
+    // 八十次同步 tick 只用几毫秒的阻塞时间就把形状定下来，剩下的那点 alpha 在读者眼里是一段短而
+    // 安静的落定，而不是长时间的抖动。
+    for (var wi = 0; wi < 80; wi++) { simulation.tick(); }
+    simulation.alpha(0.35);
+
+    // view is the canvas's own zoom/pan state: { k, x, y } maps graph units to CSS pixels, exactly
+    // like the SVG's transform="translate(x,y) scale(k)".
+    //
+    // view 是 canvas 自己的缩放/平移状态：{ k, x, y } 把图坐标映射到 CSS 像素，
+    // 与 SVG 的 transform="translate(x,y) scale(k)" 完全等价。
+    var view = { k: 1, x: 0, y: 0 };
+    var VW = W, VH = H;
+    // HiDPI: the backing store is dpr times the CSS box, and every draw is expressed in CSS pixels.
+    // Capped at 2 — a 3x phone spends nine times the fill rate for a difference nobody can see.
+    //
+    // HiDPI：后备缓冲是 CSS 盒子的 dpr 倍，而每次绘制都以 CSS 像素为单位表达。
+    // 上限取 2——3 倍的手机要付九倍的填充率，换来的差别没人看得见。
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    function resize() {
+      VW = host.clientWidth || W;
+      VH = host.clientHeight || H;
+      cv.width = Math.max(1, Math.round(VW * dpr));
+      cv.height = Math.max(1, Math.round(VH * dpr));
+    }
+    resize();
+
+    // Colours come from THEME, never from a var() string: a canvas fillStyle cannot resolve
+    // 'var(--card)', it silently keeps the previous colour. readTheme() has already turned every
+    // token into a real rgb() value through the probe, and restyle() repaints after a theme flip.
+    //
+    // 颜色一律取自 THEME，绝不传 var() 字符串：canvas 的 fillStyle 解析不了 'var(--card)'，
+    // 它会静默保留上一个颜色。readTheme() 已经通过探针把每个令牌变成真实的 rgb() 值，
+    // 而 restyle() 在主题翻转之后重画一帧。
+    function sectionColor(idx) {
+      if (idx == null || idx < 0 || idx >= THEME.sections.length) { return THEME.other; }
+      return THEME.sections[idx];
+    }
+
+    var TAU = Math.PI * 2;
+    var SMOOTH = 0.15;
+
+    function clock() {
+      return (window.performance && performance.now) ? performance.now() : Date.now();
+    }
+
+    // labelAlphaFor is the zoom-driven caption rule. Below 1.1x every caption is off: at 1x the
+    // graph is a picture of the whole vault and 120 captions on top of it is a wall of text.
+    //
+    // labelAlphaFor 是缩放驱动的标签规则。1.1 倍以下一律不画：1 倍时这张图是整个仓库的缩略，
+    // 在上面叠 120 条标签就是一面字墙。
+    function labelAlphaFor(k) {
+      if (!k || k < 1.1) { return 0; }
+      return Math.min(Math.max((k - 1.1) / 2.4, 0), 1);
+    }
+
+    var hovered = null;
+    var selected = null;
+
+    function neighboursOf(id) {
+      var out = [];
+      links.forEach(function (l) {
+        if (l.source === id) { out.push(byId[l.target]); }
+        else if (l.target === id) { out.push(byId[l.source]); }
+      });
+      return out.filter(Boolean);
+    }
+
+    // applyHighlight is the one-hop rule, and it is the only thing that ever changes an alpha:
+    // the selected note and its neighbours stay at full strength, everything else recedes to 14%.
+    //
+    // applyHighlight 是一跳规则，也是唯一会改动透明度的地方：
+    // 选中的笔记与它的邻居保持全强度，其余退到 14%。
+    function applyHighlight(id) {
+      hovered = id;
+      var near = {};
+      if (id !== null) {
+        near[id] = true;
+        links.forEach(function (l) {
+          if (l.source === id || l.target === id) { near[l.source] = true; near[l.target] = true; }
+        });
+      }
+      links.forEach(function (l) {
+        l.active = id !== null && (l.source === id || l.target === id);
+        var a = byId[l.source], b = byId[l.target];
+        // A filtered-out column stays out, even while something else is highlighted: letting a
+        // hidden node reappear at 5% would make the filter look like it only dims.
+        //
+        // 被筛掉的栏目在高亮别的节点时仍然不在场：让隐藏节点以 5% 重新出现，会让筛选看起来只是变淡。
+        if ((a && a.hidden) || (b && b.hidden)) { l.targetAlpha = 0; return; }
+        l.targetAlpha = id === null ? l.baseAlpha : (l.active ? 0.8 : 0.05);
+      });
+      nodes.forEach(function (n) {
+        if (n.hidden) { n.targetAlpha = 0; return; }
+        n.active = id !== null && !!near[n.id] && n.id !== id;
+        n.targetAlpha = id === null ? n.baseAlpha : (near[n.id] ? 1 : 0.14);
+      });
+      if (opts.onFocus) { opts.onFocus(id, near); }
+      wake();
+    }
+
+    function selectNode(id) {
+      var n = byId[id];
+      if (!n) { return; }
+      selected = id;
+      applyHighlight(id);
+      if (opts.onSelect) { opts.onSelect(n, neighboursOf(id)); }
+    }
+
+    function clearSelection() {
+      if (selected === null && hovered === null) { return; }
+      selected = null;
+      applyHighlight(null);
+      if (opts.onSelect) { opts.onSelect(null, null); }
+    }
+
+    // ── paint ────────────────────────────────────────────────────────
+    // One pass, back to front: links, dots, captions. Nothing is cached between frames — a canvas
+    // frame is cheap precisely because it is thrown away — and every colour is read from THEME at
+    // the moment it is used, which is what makes a theme flip land in the next frame.
+    //
+    // 一遍，从后往前：连线、圆点、标签。帧与帧之间不缓存任何东西——canvas 的一帧之所以便宜，
+    // 正因为它用完就丢——而每个颜色都在用到的那一刻从 THEME 读取，这正是主题翻转能落在下一帧的原因。
+    function paint() {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, VW, VH);
+      ctx.save();
+      ctx.translate(view.x, view.y);
+      ctx.scale(view.k, view.k);
+
+      for (var j = 0; j < links.length; j++) {
+        var l = links[j];
+        var a = simById[l.source], b = simById[l.target];
+        if (!a || !b) { continue; }
+        l.curAlpha += (l.targetAlpha - l.curAlpha) * SMOOTH;
+        if (l.curAlpha < 0.012) { continue; }
+        var ux = b.x - a.x, uy = b.y - a.y;
+        var d = Math.sqrt(ux * ux + uy * uy) || 1;
+        var trim = Math.min(b.r, d - 1);
+        ctx.globalAlpha = l.curAlpha;
+        ctx.strokeStyle = l.active ? THEME.accent : THEME.edge;
+        // Line width is divided by the zoom so a link stays one pixel wide at every scale, the way
+        // a 1px SVG stroke does.
+        //
+        // 线宽除以缩放，使连线在任何比例下都是一像素宽，与 SVG 的 1px 描边一致。
+        ctx.lineWidth = (l.active ? 1.6 : 1) / view.k;
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x - ux / d * trim, b.y - uy / d * trim);
+        ctx.stroke();
+      }
+
+      for (var i = 0; i < nodes.length; i++) {
+        var n = nodes[i];
+        var s = simById[n.id];
+        if (!s) { continue; }
+        n.curAlpha += (n.targetAlpha - n.curAlpha) * SMOOTH;
+        if (n.curAlpha < 0.012) { continue; }
+        ctx.globalAlpha = n.curAlpha;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, n.r, 0, TAU);
+        ctx.fillStyle = sectionColor(n.sectionIdx);
+        ctx.fill();
+        // The current note and its neighbours carry a ring, as the reference does: colour says
+        // which column, the ring says "this is what you touched".
+        //
+        // 当前笔记与它的邻居带一圈描边，与参考实现一致：颜色说栏目，圈说「你碰的是这个」。
+        if (n.focus || n.active) {
+          ctx.lineWidth = 1.5 / view.k;
+          ctx.strokeStyle = THEME.foreground;
+          ctx.stroke();
+        }
+      }
+
+      var labelAlpha = labelAlphaFor(view.k);
+      if (labelAlpha > 0.02 || hovered !== null) {
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.font = '10px ui-sans-serif,system-ui,-apple-system,sans-serif';
+        // The halo is the page background, so a caption over a dense cluster stays readable
+        // without a box behind it. strokeText first, fillText on top.
+        //
+        // 光晕就是页面底色：压在密集节点上的标签不必加底框也能读清。先 strokeText，再 fillText。
+        ctx.lineWidth = 3 / view.k;
+        ctx.strokeStyle = THEME.card;
+        for (var m = 0; m < nodes.length; m++) {
+          var nd = nodes[m];
+          var sd = simById[nd.id];
+          if (!sd || nd.curAlpha < 0.012) { continue; }
+          var la = hovered !== null ? (nd.id === hovered || nd.active ? 1 : 0) : labelAlpha;
+          if (la <= 0.02) { continue; }
+          var text = nd.label.length > 14 ? nd.label.slice(0, 14) + '…' : nd.label;
+          var ty = sd.y - nd.r - 4;
+          ctx.globalAlpha = la * nd.curAlpha;
+          ctx.strokeText(text, sd.x, ty);
+          ctx.fillStyle = THEME.label;
+          ctx.fillText(text, sd.x, ty);
+        }
+      }
+
+      ctx.restore();
+      ctx.globalAlpha = 1;
+    }
+
+    // ── view animation and inertia ───────────────────────────────────
+    var viewAnim = null;
+
+    function stepView(now) {
+      if (!viewAnim) { return; }
+      var p = Math.min((now - viewAnim.t0) / viewAnim.dur, 1);
+      var e = 1 - Math.pow(1 - p, 3);   // easeOutCubic // 三次缓出
+      view.k = viewAnim.from.k + (viewAnim.to.k - viewAnim.from.k) * e;
+      view.x = viewAnim.from.x + (viewAnim.to.x - viewAnim.from.x) * e;
+      view.y = viewAnim.from.y + (viewAnim.to.y - viewAnim.from.y) * e;
+      if (p >= 1) { viewAnim = null; }
+    }
+
+    function animateView(to, dur) {
+      if (STILL) {
+        view.k = to.k; view.x = to.x; view.y = to.y;
+        viewAnim = null;
+        paint();
+        return;
+      }
+      viewAnim = { from: { k: view.k, x: view.x, y: view.y }, to: to, t0: clock(), dur: dur || 520 };
+      wake();
+    }
+
+    // A flick should keep going. The velocity is measured over a ~120ms window rather than a
+    // smoothed instantaneous value, for the reason spelled out in the SVG drag handler: a stream of
+    // identical samples at the end of a gesture votes a smoothed value down to nothing.
+    //
+    // 甩动应该继续走。速度取约 120ms 的窗口，而不是平滑后的瞬时值，原因在 SVG 的拖动处理器里写过：
+    // 手势尾部那一串相同的采样会把平滑值投票抹成零。
+    var velSamples = [];
+    var inertia = null;
+    var INERTIA_TAU = 90;      // ms
+    var INERTIA_MIN = 0.02;    // px per ms
+
+    function sample(x, y) {
+      var now = Date.now();
+      var last = velSamples[velSamples.length - 1];
+      if (!last || now > last.t || last.x !== x || last.y !== y) {
+        velSamples.push({ t: now, x: x, y: y });
+      }
+      while (velSamples.length > 2 && now - velSamples[0].t > 120) { velSamples.shift(); }
+    }
+
+    function releaseVelocity() {
+      var v = { x: 0, y: 0 };
+      if (velSamples.length >= 2) {
+        var first = velSamples[0], last = velSamples[velSamples.length - 1];
+        var win = last.t - first.t;
+        if (win >= 24) {
+          v.x = (last.x - first.x) / win;
+          v.y = (last.y - first.y) / win;
+        }
+      }
+      velSamples.length = 0;
+      return v;
+    }
+
+    function startInertia(vx, vy) {
+      if (STILL || Math.sqrt(vx * vx + vy * vy) < INERTIA_MIN) { inertia = null; return; }
+      inertia = { vx: vx, vy: vy, last: clock() };
+      wake();
+    }
+
+    function stepInertia(now) {
+      if (!inertia) { return; }
+      var dt = now - inertia.last;
+      if (dt > 48) { dt = 48; }
+      inertia.last = now;
+      var decay = Math.exp(-dt / INERTIA_TAU);
+      inertia.vx *= decay;
+      inertia.vy *= decay;
+      view.x += inertia.vx * dt;
+      view.y += inertia.vy * dt;
+      if (Math.sqrt(inertia.vx * inertia.vx + inertia.vy * inertia.vy) < INERTIA_MIN) {
+        inertia = null;
+      }
+    }
+
+    // glideNode carries a flicked node for a short while before handing it back to the layout.
+    // Clearing fx/fy outright makes a flick stop dead: the node is released at zero velocity and
+    // the layout simply re-balances around wherever it happened to be.
+    //
+    // glideNode 把被甩出的节点带着走一小段，再交回布局。
+    // 直接清掉 fx/fy 会让甩动戛然而止：节点以零速度被放开，布局只是在它恰好停下的位置重新平衡。
+    function glideNode(sim, v) {
+      var speed = Math.sqrt(v.x * v.x + v.y * v.y);
+      if (STILL || speed < INERTIA_MIN) {
+        sim.fx = null; sim.fy = null;
+        simulation.alphaTarget(0);
+        return;
+      }
+      var vx = v.x / view.k, vy = v.y / view.k;
+      simulation.alphaTarget(0.35);
+      var t0 = clock(), last = t0;
+      var step = function () {
+        var now = clock();
+        if (now - t0 >= 520 || Math.sqrt(vx * vx + vy * vy) < INERTIA_MIN) {
+          sim.fx = null; sim.fy = null;
+          simulation.alphaTarget(0);
+          wake();
+          return;
+        }
+        var dt = now - last;
+        if (dt > 48) { dt = 48; }
+        last = now;
+        var decay = Math.exp(-dt / INERTIA_TAU);
+        vx *= decay; vy *= decay;
+        sim.fx = sim.x + vx * dt;
+        sim.fy = sim.y + vy * dt;
+        wake();
+        window.requestAnimationFrame(step);
+      };
+      window.requestAnimationFrame(step);
+    }
+
+    // ── gestures ─────────────────────────────────────────────────────
+    // One pointer model for three gestures, decided by how many fingers are down and where the
+    // first one landed:
+    //
+    //   one finger on empty space   pan, with an inertial glide on release
+    //   two fingers                 pinch zoom around the live midpoint, and pan with it
+    //   one finger on a node        drag the node (fx/fy + alphaTarget), or tap to select
+    //
+    // 一个指针模型管三种手势，由「几根手指」与「第一根落在哪里」决定：
+    //
+    //   单指落在空白   平移，松手后惯性滑行
+    //   双指           以两指实时中心捏合缩放，并随之平移
+    //   单指落在节点   拖动节点（fx/fy + alphaTarget），或轻点选中
+    var pointers = {};
+    var mode = null;          // null | 'pan' | 'pinch' | 'node'
+    var panBase = null;       // pointer minus view at press
+    var pinchBase = null;     // { d, cx, cy, k, x, y }
+    var dragNode = null;      // { sim, node }
+    var press = null;         // { x, y, t, node }
+
+    function countPointers() {
+      var n = 0;
+      for (var id in pointers) { if (pointers[id]) { n++; } }
+      return n;
+    }
+
+    function firstPointer() {
+      for (var id in pointers) { if (pointers[id]) { return pointers[id]; } }
+      return null;
+    }
+
+    function twoPointers() {
+      var a = null, b = null;
+      for (var id in pointers) {
+        if (!pointers[id]) { continue; }
+        if (!a) { a = pointers[id]; } else if (!b) { b = pointers[id]; }
+      }
+      return (a && b) ? [a, b] : null;
+    }
+
+    // localPos converts a pointer event to the canvas's own coordinate space.
+    //
+    // Everything this renderer draws is relative to the canvas's top-left corner: view.x/view.y and
+    // s.x * view.k + view.x are local pixels, not client pixels. On the standalone page the stage
+    // sits under a ~200px toolbar, and in the docked card it sits inside a panel — so feeding
+    // ev.clientX straight into hitTest() missed every node by hundreds of pixels, and a pan jumped
+    // by the canvas's offset on the first move. One conversion, at the boundary, for all three
+    // handlers.
+    //
+    // localPos 把指针事件换成画布自己的坐标系。
+    //
+    // 这个渲染器画的一切都相对画布左上角：view.x/view.y 与 s.x * view.k + view.x 是局部像素，
+    // 不是 client 像素。独立页的舞台上方有 200+px 的工具栏，停靠卡片里的舞台又在一个面板内——
+    // 因此直接把 ev.clientX 交给 hitTest() 会差出几百像素、点不中任何节点，
+    // 而平移到第一次移动就会按画布的偏移跳一下。在边界处统一转一次，三个处理器共用。
+    function localPos(ev) {
+      var r = cv.getBoundingClientRect();
+      return { x: ev.clientX - r.left, y: ev.clientY - r.top };
+    }
+
+    function toGraph(cx, cy) {
+      return { x: (cx - view.x) / view.k, y: (cy - view.y) / view.k };
+    }
+
+    // A finger is not a cursor: the hit radius is at least 18px on screen and grows with the dot,
+    // so a hub is as easy to hit as a small note.
+    //
+    // 手指不是光标：命中半径在屏幕上至少 18px，并随圆点变大，使枢纽与小笔记一样好按。
+    function hitTest(cx, cy) {
+      var best = null, bestD = Infinity;
+      for (var i = 0; i < nodes.length; i++) {
+        var n = nodes[i];
+        if (n.hidden) { continue; }
+        var s = simById[n.id];
+        if (!s) { continue; }
+        var dx = (s.x * view.k + view.x) - cx;
+        var dy = (s.y * view.k + view.y) - cy;
+        var d = Math.sqrt(dx * dx + dy * dy);
+        var hitR = Math.max(18, n.r * view.k + 10);
+        if (d <= hitR && d < bestD) { best = n; bestD = d; }
+      }
+      return best;
+    }
+
+    function onDown(ev) {
+      if (ev.pointerType === 'mouse' && ev.button !== 0) { return; }
+      if (ev.preventDefault) { ev.preventDefault(); }
+      var p = localPos(ev);
+      pointers[ev.pointerId] = p;
+      if (cv.setPointerCapture) { try { cv.setPointerCapture(ev.pointerId); } catch (e) {} }
+      // Any touch cancels a running animation or glide: the reader has taken over.
+      // 任何一次触摸都取消正在跑的动画或滑行：读者已经接管了。
+      inertia = null;
+      viewAnim = null;
+
+      if (countPointers() === 1) {
+        var hit = hitTest(p.x, p.y);
+        press = { x: p.x, y: p.y, t: clock(), node: hit };
+        velSamples.length = 0;
+        sample(p.x, p.y);
+        if (hit) {
+          mode = 'node';
+          var s = simById[hit.id];
+          dragNode = { sim: s, node: hit };
+          if (s) { s.fx = s.x; s.fy = s.y; }
+          // Hold the layout at high energy while a node is held, otherwise the rest of the graph
+          // does not react and the drag looks like moving a sticker.
+          //
+          // 按住节点时把布局保持在较高能量，否则图的其余部分不会作出反应，拖动看起来像在挪一张贴纸。
+          simulation.alphaTarget(0.8);
+          wake();
+        } else {
+          mode = 'pan';
+          panBase = { px: p.x - view.x, py: p.y - view.y };
+        }
+        return;
+      }
+
+      // A second finger cancels any node drag: two fingers mean "look at the whole picture", and a
+      // node left pinned under one of them would fight the pinch.
+      //
+      // 第二根手指落下时取消节点拖动：两根手指的意思是「看整张图」，
+      // 而被其中一根按住的节点会和捏合互相拉扯。
+      if (dragNode && dragNode.sim) { dragNode.sim.fx = null; dragNode.sim.fy = null; }
+      dragNode = null;
+      simulation.alphaTarget(0);
+      var pair = twoPointers();
+      if (!pair) { return; }
+      mode = 'pinch';
+      var dx = pair[1].x - pair[0].x, dy = pair[1].y - pair[0].y;
+      pinchBase = {
+        d: Math.max(1, Math.sqrt(dx * dx + dy * dy)),
+        cx: (pair[0].x + pair[1].x) / 2, cy: (pair[0].y + pair[1].y) / 2,
+        k: view.k, x: view.x, y: view.y
+      };
+      wake();
+    }
+
+    function onMove(ev) {
+      if (!pointers[ev.pointerId]) { return; }
+      var p = localPos(ev);
+      pointers[ev.pointerId] = p;
+
+      if (mode === 'pan' && panBase) {
+        view.x = p.x - panBase.px;
+        view.y = p.y - panBase.py;
+        sample(p.x, p.y);
+        wake();
+        return;
+      }
+
+      if (mode === 'pinch' && pinchBase) {
+        var pair = twoPointers();
+        if (!pair) { return; }
+        var dx = pair[1].x - pair[0].x, dy = pair[1].y - pair[0].y;
+        var d = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+        var k = Math.min(Math.max(pinchBase.k * (d / pinchBase.d), 0.25), 4.5);
+        var cx = (pair[0].x + pair[1].x) / 2, cy = (pair[0].y + pair[1].y) / 2;
+        // Keep the graph point that was under the pinch's midpoint under it still:
+        //   gx = (cx0 - x0) / k0   then   x = cx - gx * k
+        //
+        // 让捏合开始时位于两指中点下的那个图点始终留在中点下。
+        var gx = (pinchBase.cx - pinchBase.x) / pinchBase.k;
+        var gy = (pinchBase.cy - pinchBase.y) / pinchBase.k;
+        view.k = k;
+        view.x = cx - gx * k;
+        view.y = cy - gy * k;
+        wake();
+        return;
+      }
+
+      if (mode === 'node' && dragNode && dragNode.sim) {
+        var g = toGraph(p.x, p.y);
+        dragNode.sim.fx = g.x;
+        dragNode.sim.fy = g.y;
+        sample(p.x, p.y);
+        wake();
+      }
+    }
+
+    function onUp(ev) {
+      if (!pointers[ev.pointerId]) { return; }
+      delete pointers[ev.pointerId];
+      if (cv.releasePointerCapture) { try { cv.releasePointerCapture(ev.pointerId); } catch (e) {} }
+      var left = countPointers();
+      var p = localPos(ev);
+
+      if (mode === 'node' && dragNode) {
+        var dt = clock() - (press ? press.t : 0);
+        var dx = press ? p.x - press.x : 99;
+        var dy = press ? p.y - press.y : 99;
+        var dist = Math.sqrt(dx * dx + dy * dy);
+        var v = releaseVelocity();
+        if (dist < 8 && dt < 320) {
+          // A tap selects and highlights one hop; it never navigates. The card's own button is the
+          // only exit, and it is 44px tall so it can be hit without aiming.
+          //
+          // 轻点只选中并高亮一跳，绝不跳转。唯一的出口是卡片自己的按钮，它高 44px，不需要瞄准。
+          if (dragNode.sim) { dragNode.sim.fx = null; dragNode.sim.fy = null; }
+          simulation.alphaTarget(0);
+          selectNode(dragNode.node.id);
+        } else if (dragNode.sim) {
+          glideNode(dragNode.sim, v);
+        }
+        dragNode = null;
+        mode = null;
+        press = null;
+        wake();
+        return;
+      }
+
+      if (mode === 'pan') {
+        if (left === 0) {
+          var pv = releaseVelocity();
+          var pdx = press ? p.x - press.x : 99;
+          var pdy = press ? p.y - press.y : 99;
+          if (Math.sqrt(pdx * pdx + pdy * pdy) < 8 && clock() - (press ? press.t : 0) < 320) {
+            // A tap on empty canvas restores the full picture.
+            // 空白处轻点恢复全景。
+            clearSelection();
+          } else {
+            startInertia(pv.x, pv.y);
+          }
+          mode = null;
+          press = null;
+          panBase = null;
+        }
+        return;
+      }
+
+      if (mode === 'pinch') {
+        pinchBase = null;
+        if (left === 0) { mode = null; return; }
+        // One finger left: continue as a pan from where it is, instead of jumping.
+        // 只剩一根手指：就地接着平移，而不是跳一下。
+        var rest = firstPointer();
+        if (rest) {
+          mode = 'pan';
+          panBase = { px: rest.x - view.x, py: rest.y - view.y };
+          velSamples.length = 0;
+        }
+      }
+    }
+
+    // ── fit ──────────────────────────────────────────────────────────
+    function fitTarget() {
+      var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      simNodes.forEach(function (s) {
+        if (s.x == null) { return; }
+        minX = Math.min(minX, s.x); maxX = Math.max(maxX, s.x);
+        minY = Math.min(minY, s.y); maxY = Math.max(maxY, s.y);
+      });
+      if (minX === Infinity) { return null; }
+      var pad = opts.fitPad || 56;
+      var gw = (maxX - minX) + pad * 2, gh = (maxY - minY) + pad * 2;
+      var k = Math.min(VW / gw, VH / gh, 2);
+      var cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+      return { k: k, x: VW / 2 - cx * k, y: VH / 2 - cy * k };
+    }
+
+    function fitNow() {
+      var target = fitTarget();
+      if (target) { animateView(target, 600); }
+    }
+
+    function focusNode(id) {
+      var s = simById[id];
+      if (!s) { return false; }
+      selected = id;
+      applyHighlight(id);
+      if (opts.onSelect) { opts.onSelect(byId[id], neighboursOf(id)); }
+      // Two and a half times the current scale, clamped to the behaviour's own extent. Centring
+      // without zooming is useless on a 120-node graph: the node is one dot among many.
+      //
+      // 当前缩放的两倍半，夹在行为自身的范围内。在 120 个节点的图上只居中不缩放毫无意义：
+      // 那个节点只是众多圆点之一。
+      var k = Math.min(Math.max(view.k * 2.5, 1.4), 4);
+      animateView({ k: k, x: VW / 2 - s.x * k, y: VH / 2 - s.y * k }, 520);
+      return true;
+    }
+
+    // ── filter / restyle ─────────────────────────────────────────────
+    function setFilter(keep) {
+      var any = false;
+      if (keep) { for (var k in keep) { if (keep[k]) { any = true; break; } } }
+      nodes.forEach(function (n) {
+        n.hidden = !!keep && any && !keep[n.sectionIdx];
+        var s = simById[n.id];
+        if (s) { s.hidden = n.hidden; }
+        n.targetAlpha = n.hidden ? 0 : n.baseAlpha;
+      });
+      links.forEach(function (l) {
+        var a = byId[l.source], b = byId[l.target];
+        l.targetAlpha = (a && a.hidden) || (b && b.hidden) ? 0 : l.baseAlpha;
+      });
+      // Re-apply the highlight on top of the new visibility: the two are independent views of the
+      // same picture, and a stale highlight would draw a neighbour at full opacity inside a column
+      // the reader just switched off.
+      //
+      // 在新的可见性之上重新应用高亮：两者是同一张图的两个独立视图，
+      // 留着旧高亮会在读者刚关掉的栏目里把一个邻居画成完全不透明。
+      if (hovered !== null) { applyHighlight(hovered); }
+      wake();
+      return nodes.filter(function (n) { return !n.hidden; }).length;
+    }
+
+    function restyle() {
+      // A repaint is the whole job on canvas: every colour is read from THEME inside paint(), and
+      // readTheme() has already refreshed the snapshot before this is called.
+      //
+      // canvas 上「重画一帧」就是全部工作：每个颜色都在 paint() 里从 THEME 读取，
+      // 而 readTheme() 已经在这之前刷新过快照。
+      paint();
+      wake();
+    }
+
+    // ── loop ─────────────────────────────────────────────────────────
+    // Zero idle cost: the loop asks for another frame only while something is actually moving —
+    // the simulation, an alpha transition, a view animation, or a finger/inertia glide. A graph at
+    // rest costs nothing, which is the state a reader is in for most of the time.
+    //
+    // 静止零开销：只有确实有东西在动时才再要一帧——模拟、透明度过渡、视角动画，或手指/惯性滑行。
+    // 一张静止的图不花任何代价，而读者看着它的大部分时间都处于这个状态。
+    var raf = null;
+    var fitted = false;
+    // A tick must not schedule a second frame for itself. fitNow() and applyHighlight() both end
+    // in wake(), and both are called from inside a tick — without this flag the loop would end up
+    // with two pending frames and run at double speed.
+    //
+    // 一次 tick 不能为自己再排一帧。fitNow() 与 applyHighlight() 都以 wake() 收尾，
+    // 而两者都会在 tick 里被调用——少了这个标记，循环会留下两个待执行的帧，以双倍速度跑。
+    var inTick = false;
+
+    function needsPaint() {
+      if (simulation.alphaTarget() > 0 || simulation.alpha() > simulation.alphaMin()) { return true; }
+      if (inertia || viewAnim) { return true; }
+      for (var i = 0; i < nodes.length; i++) {
+        if (Math.abs(nodes[i].curAlpha - nodes[i].targetAlpha) > 0.002) { return true; }
+      }
+      for (var j = 0; j < links.length; j++) {
+        if (Math.abs(links[j].curAlpha - links[j].targetAlpha) > 0.002) { return true; }
+      }
+      return false;
+    }
+
+    function ticked(now) {
+      raf = null;
+      inTick = true;
+      var t = (now == null) ? clock() : now;
+      var moved = false;
+      if (simulation.alphaTarget() > 0 || simulation.alpha() > simulation.alphaMin()) {
+        simulation.tick();
+        moved = true;
+      }
+      if (viewAnim) { stepView(t); moved = true; }
+      if (inertia) { stepInertia(t); moved = true; }
+      // One refit once the pre-warmed layout has finished its short settle, so the picture ends up
+      // framed rather than wherever the projection happened to leave it.
+      //
+      // 预热过的布局结束那段落定时适配一次，使画面最终是被取景好的，
+      // 而不是停在投影恰好留下的位置。
+      if (!fitted && simulation.alpha() <= 0.02) {
+        fitted = true;
+        fitNow();
+      }
+      inTick = false;
+      // Anything that moved gets painted this frame, unconditionally.
+      //
+      // Asking needsPaint() first dropped the last frame of every animation: stepView and
+      // stepInertia clear their own state the moment they converge, so on the very frame that
+      // lands the final position needsPaint() already reported "nothing left to do" and the
+      // picture stayed one frame short — a view that stops a few pixels from its target, an
+      // inertia glide that ends visibly early.
+      //
+      // 本帧有任何东西动过，就无条件画一次。
+      //
+      // 先问 needsPaint() 会丢掉每段动画的最后一帧：stepView 与 stepInertia 一收敛就把自己的状态清掉，
+      // 于是在精确落位的那一帧，needsPaint() 已经报告「没有东西要做」，画面就少了一帧——
+      // 视角停在离目标几个像素的地方，惯性滑行看起来提前结束。
+      if (moved) { paint(); }
+      // Then decide whether another frame is worth asking for. A settled graph asks for none.
+      // 然后再决定要不要再要一帧。静止的图不要。
+      if (needsPaint()) {
+        if (!moved) { paint(); }
+        raf = requestAnimationFrame(ticked);
+      }
+    }
+
+    function wake() {
+      if (raf || inTick) { return; }
+      raf = requestAnimationFrame(ticked);
+    }
+
+    function onResize() {
+      resize();
+      paint();
+      wake();
+    }
+
+    cv.addEventListener('pointerdown', onDown, { passive: false });
+    cv.addEventListener('pointermove', onMove, { passive: false });
+    cv.addEventListener('pointerup', onUp);
+    cv.addEventListener('pointercancel', onUp);
+    window.addEventListener('resize', onResize);
+    resetBtn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      fitNow();
+    });
+
+    var api = {
+      destroy: function () {
+        if (raf) { cancelAnimationFrame(raf); raf = null; }
+        simulation.stop();
+        window.removeEventListener('resize', onResize);
+        cv.removeEventListener('pointerdown', onDown);
+        cv.removeEventListener('pointermove', onMove);
+        cv.removeEventListener('pointerup', onUp);
+        cv.removeEventListener('pointercancel', onUp);
+        while (host.firstChild) { host.removeChild(host.firstChild); }
+        // Leave the registry: a destroyed mount that stayed in it would be restyled forever, and
+        // the simulation it holds would never be collectable.
+        //
+        // 退出登记表。留在里面的已销毁挂载会被永远重画，而它持有的模拟也永远无法回收。
+        for (var i = mounts.length - 1; i >= 0; i--) {
+          if (mounts[i] === api) { mounts.splice(i, 1); }
+        }
+      },
+      refit: fitNow,
+      focusNode: focusNode,
+      setFilter: setFilter,
+      clearSelection: clearSelection,
+      restyle: restyle,
+      nodes: nodes
+    };
+    mounts.push(api);
+
+    // The first frame is already framed: the layout is pre-warmed, so its bounding box is known
+    // before anything is drawn.
+    //
+    // 第一帧就已经取好景：布局预热过了，因此在画任何东西之前就知道它的包围盒。
+    var first = fitTarget();
+    if (first) { view = first; }
+    paint();
+    wake();
     return api;
   }
 

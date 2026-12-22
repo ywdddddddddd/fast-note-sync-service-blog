@@ -1,15 +1,19 @@
 package routers
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1278,10 +1282,12 @@ func TestBlogQuizV2RandomAnalyticsAndAIAdviceOverHTTP(t *testing.T) {
 func TestBlogQuizV2AIExplainAndLeaderboardOverHTTP(t *testing.T) {
 	quizGateLimiter.reset()
 	quizAIAdviceLimiter.reset()
+	quizAIExplainLimiter.reset()
 	quizQuestionAILimiter.reset()
 	t.Cleanup(func() {
 		quizGateLimiter.reset()
 		quizAIAdviceLimiter.reset()
+		quizAIExplainLimiter.reset()
 		quizQuestionAILimiter.reset()
 	})
 
@@ -1442,10 +1448,12 @@ func TestBlogQuizV2AIExplainAndLeaderboardOverHTTP(t *testing.T) {
 func TestBlogQuizV2StreamExplainResetSRSAndLeaderboardFields(t *testing.T) {
 	quizGateLimiter.reset()
 	quizAIAdviceLimiter.reset()
+	quizAIExplainLimiter.reset()
 	quizQuestionAILimiter.reset()
 	t.Cleanup(func() {
 		quizGateLimiter.reset()
 		quizAIAdviceLimiter.reset()
+		quizAIExplainLimiter.reset()
 		quizQuestionAILimiter.reset()
 	})
 
@@ -1795,5 +1803,2087 @@ func TestBlogQuizV2SRSDetailDeferAndForecastOverHTTP(t *testing.T) {
 	}
 	if card.QID != "bq1" {
 		t.Fatalf("adjusted card qid = %q, want bq1", card.QID)
+	}
+}
+
+// TestBlogQuizV2ForecastQuotaAndDiagnosisOverHTTP pins the four routes this round added and the
+// widened forecast horizon.
+//
+// What is asserted, and why each one is a real defect if it regresses:
+//
+//  1. GET /plans/:id/forecast?days=60 answers with a 60-day horizon, three branches and the
+//     observation flag. The clamp used to stop at 30, which made a quarter-long preview impossible.
+//  2. A missing ?days= is decided by the service (60 days without a deadline), not by the router.
+//  3. POST /plans/:id/quota/apply refuses more than 30% of daily_new and accepts exactly 30%,
+//     storing the previous pair so the undo can be exact.
+//  4. POST /plans/:id/quota/undo is idempotent: the second press succeeds and changes nothing.
+//  5. POST /questions/ai-diagnosis is private, refuses an attempt that does not exist, refuses a
+//     clean answer, and answers a wrong one — over JSON and over SSE.
+//
+// TestBlogQuizV2ForecastQuotaAndDiagnosisOverHTTP 钉住这一轮新增的四条路由与放宽后的预测窗口。
+//
+// 每一条断言都对应一个真实的缺陷：
+//
+//  1. GET /plans/:id/forecast?days=60 回答 60 天窗口、三条分支与观察期标志。夹取过去停在 30，
+//     使一个季度长的预览根本不可能。
+//  2. 缺失的 ?days= 由服务层决定（无截止日时 60 天），而不是由路由决定。
+//  3. POST /plans/:id/quota/apply 拒绝超过 daily_new 30% 的调整、接受恰好 30%，并存下旧的配额对，
+//     使撤销可以精确。
+//  4. POST /plans/:id/quota/undo 是幂等的：第二次按下成功且什么都不改。
+//  5. POST /questions/ai-diagnosis 是私有的，拒绝不存在的作答、拒绝干净答对，并对答错的作答作答——
+//     JSON 与 SSE 两种形态都要。
+func TestBlogQuizV2ForecastQuotaAndDiagnosisOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	quizAIExplainLimiter.reset()
+	quizQuestionAILimiter.reset()
+	t.Cleanup(func() {
+		quizGateLimiter.reset()
+		quizAIExplainLimiter.reset()
+		quizQuestionAILimiter.reset()
+	})
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+
+	// The container is built here rather than through newQuizTestServer because this test has to
+	// configure the AI routes *after* the service exists: the diagnosis endpoint reads its route
+	// list from the container on every request.
+	//
+	// 这里不用 newQuizTestServer，而是在此直接建容器：本测试需要在服务存在之后再配置 AI 线路，
+	// 因为诊断端点在每次请求时从容器读取它的路由列表。
+	gin.SetMode(gin.TestMode)
+	share := new(mocks.MockShareService)
+	share.On("GetBlogNav", mock.Anything, mock.Anything).Return(nil, nil)
+	svcs := &app.Services{ShareService: share}
+	container := app.NewTestApp(svcs)
+	enabled := true
+	container.Config().Blog.Enabled = &enabled
+	container.Config().Blog.QuizPassphrases = []string{quizTestPassphrase}
+	container.Config().Blog.QuizBankPath = bankPath
+	container.Config().Blog.QuizUserDBPath = filepath.Join(t.TempDir(), "quiz-user.sqlite3")
+	svc := service.NewQuizV2Service(&container.Config().Blog, "quiz-test-secret", zap.NewNop())
+	t.Cleanup(func() { _ = svc.Close() })
+	svcs.QuizV2Service = svc
+	r := gin.New()
+	registerBlogQuizV2APIRoutes(r, container)
+
+	// 5. Private by definition: without the gate cookie every new route answers 401.
+	// 5. 按定义就是私有的：没有门禁 Cookie 时每条新路由都回答 401。
+	for _, probe := range []struct{ method, path, body string }{
+		{http.MethodPost, "/api/blog/quiz/plans/whatever/quota/apply", `{"deltaNew":1}`},
+		{http.MethodPost, "/api/blog/quiz/plans/whatever/quota/undo", ""},
+		{http.MethodPost, "/api/blog/quiz/questions/ai-diagnosis", `{"qid":"bq1"}`},
+	} {
+		if anon := quizDo(r, probe.method, probe.path, probe.body, nil); anon.Code != http.StatusUnauthorized {
+			t.Fatalf("unauth %s %s = %d, want 401", probe.method, probe.path, anon.Code)
+		}
+	}
+
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth",
+		`{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	createRec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans",
+		`{"name":"反压计划","scope":{"banks":[],"subjects":[],"chapters":[]},`+
+			`"dailyNew":4,"dailyReview":1,"setActive":true}`, cookie)
+	if createRec.Code != http.StatusOK {
+		t.Fatalf("create plan = %d: %s", createRec.Code, createRec.Body.String())
+	}
+	var plan dto.QuizPlanDTO
+	if err := json.Unmarshal(createRec.Body.Bytes(), &plan); err != nil {
+		t.Fatalf("decode plan: %v", err)
+	}
+
+	// 1. The 60-day horizon, its branches and the observation flag.
+	rec := quizDo(r, http.MethodGet, "/api/blog/quiz/plans/"+plan.PlanID+"/forecast?days=60", "", cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("forecast days=60 = %d: %s", rec.Code, rec.Body.String())
+	}
+	var forecast dto.QuizPlanForecastResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &forecast); err != nil {
+		t.Fatalf("decode forecast: %v", err)
+	}
+	if forecast.Days != 60 || forecast.HorizonDays != 60 || len(forecast.Items) != 60 {
+		t.Fatalf("forecast shape = days %d, horizon %d, items %d",
+			forecast.Days, forecast.HorizonDays, len(forecast.Items))
+	}
+	if !forecast.InObservationPeriod || len(forecast.Presets) != 3 {
+		t.Fatalf("a fresh profile must be in the observation period with three presets: %+v", forecast)
+	}
+	if forecast.Branches == nil || len(forecast.Branches.Base) != 60 ||
+		len(forecast.Branches.Optimistic) != 60 || len(forecast.Branches.Stress) != 60 {
+		t.Fatalf("forecast branches = %+v", forecast.Branches)
+	}
+
+	// 2. No ?days= travels as 0 and the service decides.
+	rec = quizDo(r, http.MethodGet, "/api/blog/quiz/plans/"+plan.PlanID+"/forecast", "", cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("forecast default = %d: %s", rec.Code, rec.Body.String())
+	}
+	forecast = dto.QuizPlanForecastResp{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &forecast); err != nil {
+		t.Fatalf("decode default forecast: %v", err)
+	}
+	if forecast.Days != quizForecastDefaultDays {
+		t.Fatalf("default forecast days = %d, want %d", forecast.Days, quizForecastDefaultDays)
+	}
+
+	// The widened clamp: 200 is cut to 90, not to 30.
+	rec = quizDo(r, http.MethodGet, "/api/blog/quiz/plans/"+plan.PlanID+"/forecast?days=200", "", cookie)
+	forecast = dto.QuizPlanForecastResp{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &forecast); err != nil {
+		t.Fatalf("decode clamped forecast: %v", err)
+	}
+	if forecast.Days != quizForecastMaxDays || quizForecastMaxDays != 90 {
+		t.Fatalf("clamped forecast days = %d, want %d", forecast.Days, quizForecastMaxDays)
+	}
+
+	// 3. The 30% damping ceiling: 4 * 30% = 1, so 2 is refused and 1 is accepted.
+	overRec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans/"+plan.PlanID+"/quota/apply",
+		`{"deltaNew":2,"deltaReview":3}`, cookie)
+	if overRec.Code != http.StatusBadRequest {
+		t.Fatalf("over-limit quota = %d, want 400: %s", overRec.Code, overRec.Body.String())
+	}
+	applyRec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans/"+plan.PlanID+"/quota/apply",
+		`{"deltaNew":1,"deltaReview":3,"reason":"测试反压"}`, cookie)
+	if applyRec.Code != http.StatusOK {
+		t.Fatalf("quota apply = %d: %s", applyRec.Code, applyRec.Body.String())
+	}
+	var applied dto.QuizQuotaApplyResp
+	if err := json.Unmarshal(applyRec.Body.Bytes(), &applied); err != nil {
+		t.Fatalf("decode apply: %v", err)
+	}
+	if applied.Plan.DailyNew != plan.DailyNew-1 || applied.Plan.DailyReview != plan.DailyReview+3 {
+		t.Fatalf("applied plan = %+v", applied.Plan)
+	}
+	if applied.Plan.PrevQuota == nil || applied.Plan.PrevQuota.DailyNew != plan.DailyNew {
+		t.Fatalf("apply must store the previous quota: %+v", applied.Plan.PrevQuota)
+	}
+
+	// 4. The undo restores the pair, and a second undo is a no-op.
+	undoRec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans/"+plan.PlanID+"/quota/undo", "", cookie)
+	if undoRec.Code != http.StatusOK {
+		t.Fatalf("quota undo = %d: %s", undoRec.Code, undoRec.Body.String())
+	}
+	var undone dto.QuizQuotaApplyResp
+	if err := json.Unmarshal(undoRec.Body.Bytes(), &undone); err != nil {
+		t.Fatalf("decode undo: %v", err)
+	}
+	if !undone.Undone || undone.Plan.DailyNew != plan.DailyNew || undone.Plan.DailyReview != plan.DailyReview {
+		t.Fatalf("undo = %+v", undone)
+	}
+	againRec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans/"+plan.PlanID+"/quota/undo", "", cookie)
+	if againRec.Code != http.StatusOK {
+		t.Fatalf("second undo = %d: %s", againRec.Code, againRec.Body.String())
+	}
+	var again dto.QuizQuotaApplyResp
+	if err := json.Unmarshal(againRec.Body.Bytes(), &again); err != nil {
+		t.Fatalf("decode second undo: %v", err)
+	}
+	if again.Undone || again.Plan.DailyNew != plan.DailyNew {
+		t.Fatalf("second undo must be a no-op: %+v", again)
+	}
+
+	// 5. The diagnosis: a wrong answer makes one diagnosable attempt, and without an AI route the
+	// call is a 503 — the deployment fact comes before the business check.
+	// 5. 诊断：一次答错产生一个可诊断的作答；未配置 AI 线路时调用是 503——部署事实先于业务检查。
+	answerRec := quizDo(r, http.MethodPost, "/api/blog/quiz/answer",
+		`{"qid":"bq1","choice":"B","elapsedMs":4200}`, cookie)
+	if answerRec.Code != http.StatusOK {
+		t.Fatalf("answer = %d: %s", answerRec.Code, answerRec.Body.String())
+	}
+	var answer dto.QuizAnswerResp
+	if err := json.Unmarshal(answerRec.Body.Bytes(), &answer); err != nil {
+		t.Fatalf("decode answer: %v", err)
+	}
+	if answer.Correct {
+		t.Fatalf("bq1's answer is A, so choosing B must be wrong: %+v", answer)
+	}
+	noRoute := quizDo(r, http.MethodPost, "/api/blog/quiz/questions/ai-diagnosis",
+		`{"qid":"bq1"}`, cookie)
+	if noRoute.Code != http.StatusServiceUnavailable {
+		t.Fatalf("diagnosis without an AI route = %d, want 503: %s", noRoute.Code, noRoute.Body.String())
+	}
+
+	// Wire a mock upstream and ask again: JSON first, then the cached SSE variant.
+	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"### 一、过程事实\n推测混淆点在牙釉质与牙本质之间。"}}]}`+"\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer mockAI.Close()
+	aiOn := true
+	container.Config().AI = config.AISettings{
+		Enabled: &aiOn,
+		Routes: []config.AIRouteSetting{
+			{Name: "diagnosis-mock", BaseURL: mockAI.URL, APIKey: "sk-test", Model: "deepseek-chat"},
+		},
+	}
+
+	// A question with no attempt at all is a 400 with an actionable message: the reader has to
+	// answer it before there is anything to diagnose.
+	// 根本没有作答的题目是 400，并给出可行动的消息：读者必须先作答，才有东西可诊断。
+	noAttempt := quizDo(r, http.MethodPost, "/api/blog/quiz/questions/ai-diagnosis",
+		`{"qid":"bq4"}`, cookie)
+	if noAttempt.Code != http.StatusBadRequest {
+		t.Fatalf("diagnosis without an attempt = %d, want 400: %s", noAttempt.Code, noAttempt.Body.String())
+	}
+
+	diagRec := quizDo(r, http.MethodPost, "/api/blog/quiz/questions/ai-diagnosis",
+		`{"qid":"bq1"}`, cookie)
+	if diagRec.Code != http.StatusOK {
+		t.Fatalf("diagnosis = %d: %s", diagRec.Code, diagRec.Body.String())
+	}
+	var diag dto.QuizAIDiagnosisResp
+	if err := json.Unmarshal(diagRec.Body.Bytes(), &diag); err != nil {
+		t.Fatalf("decode diagnosis: %v", err)
+	}
+	if diag.Cached || diag.Content == "" || diag.AttemptID == "" || diag.CreatedAt == 0 {
+		t.Fatalf("diagnosis = %+v", diag)
+	}
+
+	// The SSE variant of the same attempt is a cache hit: one done frame, no second model call.
+	streamRec := quizDo(r, http.MethodPost, "/api/blog/quiz/questions/ai-diagnosis?stream=1",
+		`{"qid":"bq1"}`, cookie)
+	if streamRec.Code != http.StatusOK {
+		t.Fatalf("stream diagnosis = %d: %s", streamRec.Code, streamRec.Body.String())
+	}
+	if ct := streamRec.Header().Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("stream diagnosis content type = %q", ct)
+	}
+	if body := streamRec.Body.String(); !strings.Contains(body, "data: ") || !strings.Contains(body, "\"done\"") {
+		t.Fatalf("stream diagnosis body = %q", body)
+	}
+
+	// A clean answer on the same question is refused: there is no mistake to diagnose.
+	// The AI budget is three requests a minute and the probes above already spent it, so it is reset
+	// here rather than pretending the endpoint has no limiter.
+	//
+	// 同一道题上的干净答对被拒绝：没有错误可诊断。AI 预算为每分钟三次，上面的探针已经用完，
+	// 因此这里重置它，而不是假装端点没有限流。
+	quizQuestionAILimiter.reset()
+	cleanRec := quizDo(r, http.MethodPost, "/api/blog/quiz/answer",
+		`{"qid":"bq2","choice":"B","elapsedMs":4200}`, cookie)
+	if cleanRec.Code != http.StatusOK {
+		t.Fatalf("clean answer = %d: %s", cleanRec.Code, cleanRec.Body.String())
+	}
+	refused := quizDo(r, http.MethodPost, "/api/blog/quiz/questions/ai-diagnosis",
+		`{"qid":"bq2"}`, cookie)
+	if refused.Code != http.StatusBadRequest {
+		t.Fatalf("diagnosis of a clean answer = %d, want 400: %s", refused.Code, refused.Body.String())
+	}
+}
+
+// TestBlogQuizV2RelatedNotesAndPrefsOverHTTP 覆盖：
+//  1. Bootstrap 默认下发 relatedNotesEnabled=false，开启 quiz-related-notes 后为 true；
+//  2. GET /api/blog/quiz/questions/:qid/related-notes 受门禁保护，关闭时返回 200 {qid, enabled:false, items:[]}，不存在题目返回 404；
+//  3. PUT /api/blog/quiz/prefs 读写 autoNextDelayMs（含合法值、0 保留、越界 clamp）与 autoExpandExplain（false 持久与缺省 nil 兼容）。
+func TestBlogQuizV2RelatedNotesAndPrefsOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+
+	r, _, _ := newQuizTestServer(t, []string{quizTestPassphrase}, bankPath)
+
+	// 1. 门禁保护：未登录返回 401。
+	if rec := quizDo(r, http.MethodGet, "/api/blog/quiz/questions/bq1/related-notes", "", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth related-notes = %d, want 401", rec.Code)
+	}
+	if rec := quizDo(r, http.MethodPut, "/api/blog/quiz/prefs", `{"autoNextDelayMs":800}`, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth PUT /prefs = %d, want 401", rec.Code)
+	}
+
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	// 2. Bootstrap 默认 RelatedNotesEnabled=false。
+	bootRec := quizDo(r, http.MethodGet, "/api/blog/quiz/bootstrap", "", cookie)
+	if bootRec.Code != http.StatusOK {
+		t.Fatalf("bootstrap = %d: %s", bootRec.Code, bootRec.Body.String())
+	}
+	var boot dto.QuizBootstrapDTO
+	if err := json.Unmarshal(bootRec.Body.Bytes(), &boot); err != nil {
+		t.Fatalf("decode bootstrap: %v", err)
+	}
+	if boot.RelatedNotesEnabled {
+		t.Fatalf("bootstrap RelatedNotesEnabled = true, want false")
+	}
+
+	// 3. related-notes：关闭时返回 200 {qid, enabled:false, items:[]}，不存在题目返回 404。
+	relRec := quizDo(r, http.MethodGet, "/api/blog/quiz/questions/bq1/related-notes", "", cookie)
+	if relRec.Code != http.StatusOK {
+		t.Fatalf("related-notes = %d: %s", relRec.Code, relRec.Body.String())
+	}
+	if !strings.Contains(relRec.Body.String(), `"items":[]`) {
+		t.Fatalf("related-notes items must serialize as [], got %s", relRec.Body.String())
+	}
+	var rel dto.QuizRelatedNotesResp
+	if err := json.Unmarshal(relRec.Body.Bytes(), &rel); err != nil {
+		t.Fatalf("decode related-notes: %v", err)
+	}
+	if rel.QID != "bq1" || rel.Enabled || rel.Items == nil || len(rel.Items) != 0 {
+		t.Fatalf("related-notes = %+v", rel)
+	}
+	missingRec := quizDo(r, http.MethodGet, "/api/blog/quiz/questions/no-such-qid/related-notes", "", cookie)
+	if missingRec.Code != http.StatusNotFound {
+		t.Fatalf("missing qid related-notes = %d, want 404: %s", missingRec.Code, missingRec.Body.String())
+	}
+
+	// 4. PUT /api/blog/quiz/prefs 读写 autoNextDelayMs 与 autoExpandExplain。
+	for _, tc := range []struct {
+		name       string
+		body       string
+		wantDelay  int
+		wantExpand *bool
+	}{
+		{
+			name:       "valid-and-false",
+			body:       `{"autoNext":true,"autoNextDelayMs":1500,"autoExpandExplain":false}`,
+			wantDelay:  1500,
+			wantExpand: func() *bool { v := false; return &v }(),
+		},
+		{
+			name:       "clamp-low-and-omit-expand",
+			body:       `{"autoNext":true,"autoNextDelayMs":50}`,
+			wantDelay:  200,
+			wantExpand: nil,
+		},
+		{
+			name:       "clamp-high",
+			body:       `{"autoNext":true,"autoNextDelayMs":12000,"autoExpandExplain":true}`,
+			wantDelay:  5000,
+			wantExpand: func() *bool { v := true; return &v }(),
+		},
+		{
+			name:       "zero-delay",
+			body:       `{"autoNext":true,"autoNextDelayMs":0}`,
+			wantDelay:  0,
+			wantExpand: nil,
+		},
+	} {
+		putRec := quizDo(r, http.MethodPut, "/api/blog/quiz/prefs", tc.body, cookie)
+		if putRec.Code != http.StatusOK {
+			t.Fatalf("%s PUT /prefs = %d: %s", tc.name, putRec.Code, putRec.Body.String())
+		}
+		bRec := quizDo(r, http.MethodGet, "/api/blog/quiz/bootstrap", "", cookie)
+		if bRec.Code != http.StatusOK {
+			t.Fatalf("%s bootstrap = %d: %s", tc.name, bRec.Code, bRec.Body.String())
+		}
+		var b dto.QuizBootstrapDTO
+		if err := json.Unmarshal(bRec.Body.Bytes(), &b); err != nil {
+			t.Fatalf("%s decode bootstrap: %v", tc.name, err)
+		}
+		if b.Prefs.AutoNextDelayMs != tc.wantDelay {
+			t.Fatalf("%s AutoNextDelayMs = %d, want %d", tc.name, b.Prefs.AutoNextDelayMs, tc.wantDelay)
+		}
+		if tc.wantExpand == nil {
+			if b.Prefs.AutoExpandExplain != nil {
+				t.Fatalf("%s AutoExpandExplain = %v, want nil", tc.name, *b.Prefs.AutoExpandExplain)
+			}
+		} else if b.Prefs.AutoExpandExplain == nil || *b.Prefs.AutoExpandExplain != *tc.wantExpand {
+			t.Fatalf("%s AutoExpandExplain = %v, want %v", tc.name, b.Prefs.AutoExpandExplain, *tc.wantExpand)
+		}
+	}
+
+	// 5. 配置 quiz-related-notes: true 时 Bootstrap 与接口返回 enabled=true。
+	gin.SetMode(gin.TestMode)
+	share := new(mocks.MockShareService)
+	share.On("GetBlogNav", mock.Anything, mock.Anything).Return(nil, nil)
+	svcsOn := &app.Services{ShareService: share}
+	containerOn := app.NewTestApp(svcsOn)
+	siteOn := true
+	relNotesOn := true
+	containerOn.Config().Blog.Enabled = &siteOn
+	containerOn.Config().Blog.QuizRelatedNotes = &relNotesOn
+	containerOn.Config().Blog.QuizPassphrases = []string{quizTestPassphrase}
+	containerOn.Config().Blog.QuizBankPath = bankPath
+	containerOn.Config().Blog.QuizUserDBPath = filepath.Join(t.TempDir(), "quiz-user-on.sqlite3")
+	svcOn := service.NewQuizV2Service(&containerOn.Config().Blog, "quiz-test-secret", zap.NewNop())
+	t.Cleanup(func() { _ = svcOn.Close() })
+	svcsOn.QuizV2Service = svcOn
+
+	rOn := gin.New()
+	registerBlogQuizV2APIRoutes(rOn, containerOn)
+	authOn := quizDo(rOn, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	cookieOn := quizSessionCookie(t, authOn)
+
+	bootOnRec := quizDo(rOn, http.MethodGet, "/api/blog/quiz/bootstrap", "", cookieOn)
+	if bootOnRec.Code != http.StatusOK {
+		t.Fatalf("enabled bootstrap = %d: %s", bootOnRec.Code, bootOnRec.Body.String())
+	}
+	var bootOn dto.QuizBootstrapDTO
+	if err := json.Unmarshal(bootOnRec.Body.Bytes(), &bootOn); err != nil {
+		t.Fatalf("decode enabled bootstrap: %v", err)
+	}
+	if !bootOn.RelatedNotesEnabled {
+		t.Fatal("enabled bootstrap RelatedNotesEnabled = false, want true")
+	}
+	relOnRec := quizDo(rOn, http.MethodGet, "/api/blog/quiz/questions/bq1/related-notes", "", cookieOn)
+	if relOnRec.Code != http.StatusOK {
+		t.Fatalf("enabled related-notes = %d: %s", relOnRec.Code, relOnRec.Body.String())
+	}
+	var relOn dto.QuizRelatedNotesResp
+	if err := json.Unmarshal(relOnRec.Body.Bytes(), &relOn); err != nil {
+		t.Fatalf("decode enabled related-notes: %v", err)
+	}
+	if !relOn.Enabled || relOn.Items == nil || len(relOn.Items) != 0 {
+		t.Fatalf("enabled related-notes = %+v", relOn)
+	}
+}
+
+// TestBlogQuizV2CustomBanksAndDiagSSEOverHTTP 覆盖：
+//  1. /custom-banks 系列路由未鉴权返回 401，登录后支持 JSON 与 multipart 文件预览、导入、列表、超额拦截与删除释放额度；
+//  2. PUT /prefs 持久化 autoScrollToExplain=false 并随 Bootstrap 下发；
+//  3. 自定义题目触发二选一惜败作答后，POST /questions/ai-diagnosis?stream=1 返回 SSE done 帧且携带 diag.isTwoChoiceMiss 与 diag.features。
+func TestBlogQuizV2CustomBanksAndDiagSSEOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	quizAIExplainLimiter.reset()
+	quizQuestionAILimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+	t.Cleanup(quizAIExplainLimiter.reset)
+	t.Cleanup(quizQuestionAILimiter.reset)
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+
+	gin.SetMode(gin.TestMode)
+	share := new(mocks.MockShareService)
+	share.On("GetBlogNav", mock.Anything, mock.Anything).Return(nil, nil)
+	svcs := &app.Services{ShareService: share}
+	container := app.NewTestApp(svcs)
+	enabled := true
+	limit := 3
+	container.Config().Blog.Enabled = &enabled
+	container.Config().Blog.QuizPassphrases = []string{quizTestPassphrase, "ywd-second-test-key"}
+	container.Config().Blog.QuizBankPath = bankPath
+	container.Config().Blog.QuizUserDBPath = filepath.Join(t.TempDir(), "quiz-user.sqlite3")
+	container.Config().Blog.QuizCustomBankLimit = &limit
+	svc := service.NewQuizV2Service(&container.Config().Blog, "quiz-test-secret", zap.NewNop())
+	t.Cleanup(func() { _ = svc.Close() })
+	svcs.QuizV2Service = svc
+
+	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"依据你排除 C 项的轨迹，推测混淆在 A 与 B 之间。"}}]}`+"\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer mockAI.Close()
+	aiOn := true
+	container.Config().AI = config.AISettings{
+		Enabled: &aiOn,
+		Routes: []config.AIRouteSetting{
+			{Name: "diag-mock", BaseURL: mockAI.URL, APIKey: "sk-test", Model: "deepseek-chat"},
+		},
+	}
+
+	r := gin.New()
+	registerBlogQuizV2APIRoutes(r, container)
+
+	// 1. Unauthenticated access must fail with 401.
+	if rec := quizDo(r, http.MethodGet, "/api/blog/quiz/custom-banks", "", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth custom-banks = %d, want 401", rec.Code)
+	}
+
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	// 2. Multipart preview upload (CSV with 2 questions) + commit.
+	var mbuf bytes.Buffer
+	mw := multipart.NewWriter(&mbuf)
+	fw, err := mw.CreateFormFile("file", "custom.csv")
+	if err != nil {
+		t.Fatalf("create form file: %v", err)
+	}
+	_, _ = fw.Write([]byte("题型,题干,选项,答案,解析\n单选,自定义测试第一题?,A.甲 | B.乙 | C.丙,A,测试解析\n判断,牙釉质最硬?,A.对 | B.错,对,\n"))
+	_ = mw.WriteField("name", "测试CSV库")
+	_ = mw.WriteField("chunkSize", "50")
+	_ = mw.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, "/api/blog/quiz/custom-banks/preview", &mbuf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.AddCookie(cookie)
+	prevRec := httptest.NewRecorder()
+	r.ServeHTTP(prevRec, req)
+	if prevRec.Code != http.StatusOK {
+		t.Fatalf("multipart preview = %d: %s", prevRec.Code, prevRec.Body.String())
+	}
+	var prev dto.QuizCustomImportPreviewResp
+	if err := json.Unmarshal(prevRec.Body.Bytes(), &prev); err != nil {
+		t.Fatalf("decode preview: %v", err)
+	}
+	if prev.PreviewToken == "" || prev.ValidCount != 2 || prev.WouldExceed {
+		t.Fatalf("unexpected preview: %+v", prev)
+	}
+
+	commitRec := quizDo(r, http.MethodPost, "/api/blog/quiz/custom-banks/import",
+		`{"previewToken":"`+prev.PreviewToken+`","name":"测试CSV库","chunkSize":50}`, cookie)
+	if commitRec.Code != http.StatusOK {
+		t.Fatalf("commit = %d: %s", commitRec.Code, commitRec.Body.String())
+	}
+	var committed dto.QuizCustomImportCommitResp
+	if err := json.Unmarshal(commitRec.Body.Bytes(), &committed); err != nil {
+		t.Fatalf("decode commit: %v", err)
+	}
+	if !strings.HasPrefix(committed.Bank.BankKey, "c_") || committed.Quota.Used != 2 || committed.Quota.Remaining != 1 {
+		t.Fatalf("unexpected commit: %+v", committed)
+	}
+
+	// 3. Over-quota preview + commit blocked.
+	overPrevRec := quizDo(r, http.MethodPost, "/api/blog/quiz/custom-banks/preview",
+		`{"source":"text","name":"超额","rawText":"1. Q1\nA. x\nB. y\n答案：A\n\n2. Q2\nA. x\nB. y\n答案：B\n"}`, cookie)
+	if overPrevRec.Code != http.StatusOK {
+		t.Fatalf("over preview = %d: %s", overPrevRec.Code, overPrevRec.Body.String())
+	}
+	var overPrev dto.QuizCustomImportPreviewResp
+	_ = json.Unmarshal(overPrevRec.Body.Bytes(), &overPrev)
+	if !overPrev.WouldExceed {
+		t.Fatalf("expected WouldExceed=true, got %+v", overPrev)
+	}
+	overCommit := quizDo(r, http.MethodPost, "/api/blog/quiz/custom-banks/import",
+		`{"previewToken":"`+overPrev.PreviewToken+`"}`, cookie)
+	if overCommit.Code == http.StatusOK {
+		t.Fatalf("expected over-quota commit to fail, got 200")
+	}
+
+	// 4. Prefs AutoScrollToExplain persistence & Bootstrap.
+	putPref := quizDo(r, http.MethodPut, "/api/blog/quiz/prefs", `{"autoScrollToExplain":false}`, cookie)
+	if putPref.Code != http.StatusOK {
+		t.Fatalf("PUT /prefs = %d: %s", putPref.Code, putPref.Body.String())
+	}
+	bootRec := quizDo(r, http.MethodGet, "/api/blog/quiz/bootstrap", "", cookie)
+	var boot dto.QuizBootstrapDTO
+	_ = json.Unmarshal(bootRec.Body.Bytes(), &boot)
+	if boot.Prefs.AutoScrollToExplain == nil || *boot.Prefs.AutoScrollToExplain {
+		t.Fatalf("AutoScrollToExplain = %v, want false", boot.Prefs.AutoScrollToExplain)
+	}
+	if boot.CustomBankQuota == nil || boot.CustomBankQuota.Used != 2 || boot.CustomBankQuota.Limit != 3 {
+		t.Fatalf("bootstrap customBankQuota = %+v", boot.CustomBankQuota)
+	}
+
+	// 5. Custom question two-choice near-miss answer + SSE AI diagnosis emits done.diag.
+	qPageRec := quizDo(r, http.MethodGet, "/api/blog/quiz/questions?bank="+committed.Bank.BankKey, "", cookie)
+	var qPage dto.QuizQuestionsResp
+	_ = json.Unmarshal(qPageRec.Body.Bytes(), &qPage)
+	if len(qPage.Questions) != 2 {
+		t.Fatalf("custom questions len = %d, want 2", len(qPage.Questions))
+	}
+	customQID := qPage.Questions[0].QID
+	ansRec := quizDo(r, http.MethodPost, "/api/blog/quiz/answer",
+		`{"qid":"`+customQID+`","choice":"B","elapsedMs":4500,"attemptId":"att-custom-1","finalExcluded":["C"],"excludedTrace":[{"opt":"C","disp":"C","t":1200,"act":"ex"}]}`, cookie)
+	if ansRec.Code != http.StatusOK {
+		t.Fatalf("custom answer = %d: %s", ansRec.Code, ansRec.Body.String())
+	}
+	sseRec := quizDo(r, http.MethodPost, "/api/blog/quiz/questions/ai-diagnosis?stream=1",
+		`{"qid":"`+customQID+`","attemptId":"att-custom-1"}`, cookie)
+	if sseRec.Code != http.StatusOK {
+		t.Fatalf("SSE diagnosis = %d: %s", sseRec.Code, sseRec.Body.String())
+	}
+	sseBody := sseRec.Body.String()
+	if !strings.Contains(sseBody, `"diag"`) || !strings.Contains(sseBody, `"isTwoChoiceMiss":true`) || !strings.Contains(sseBody, `"features"`) {
+		t.Fatalf("SSE done frame missing diag two-choice fields: %s", sseBody)
+	}
+
+	// 6. Delete custom bank frees quota.
+	delRec := quizDo(r, http.MethodDelete, "/api/blog/quiz/custom-banks/"+committed.Bank.BankKey, "", cookie)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("DELETE custom bank = %d: %s", delRec.Code, delRec.Body.String())
+	}
+	var delResp dto.QuizCustomBankDeleteResp
+	_ = json.Unmarshal(delRec.Body.Bytes(), &delResp)
+	if delResp.FreedCount != 2 || delResp.Quota.Used != 0 || delResp.Quota.Remaining != 3 {
+		t.Fatalf("unexpected delete resp: %+v", delResp)
+	}
+}
+
+// TestBlogQuizV2RenameCustomBankOverHTTP covers the rename route end to end: a PATCH renames an
+// imported bank and the new name is what the list returns afterwards, PUT does the same for the
+// older client, and a blank name or a shipped bank key is refused with 400 without touching the
+// stored name.
+//
+// TestBlogQuizV2RenameCustomBankOverHTTP 端到端覆盖改名路由：PATCH 重命名一个已导入题库，之后列表
+// 返回的就是新名字；对旧客户端 PUT 做同一件事；而空白名字或随包题库键被 400 拒绝，且不动已存的名字。
+func TestBlogQuizV2RenameCustomBankOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+
+	r, _ := newQuizTestEngine(t, []string{quizTestPassphrase})
+
+	// 1. The route is behind the gate like every other private route.
+	if rec := quizDo(r, http.MethodPatch, "/api/blog/quiz/custom-banks/c_0123456789", `{"name":"无名"}`, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth rename = %d, want 401", rec.Code)
+	}
+
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	// 2. Import one bank to rename.
+	prevRec := quizDo(r, http.MethodPost, "/api/blog/quiz/custom-banks/preview",
+		`{"source":"text","name":"待改名题库","rawText":"1. 改名题一？\nA. 甲\nB. 乙\n答案：A\n\n2. 改名题二？\nA. 甲\nB. 乙\n答案：B\n"}`, cookie)
+	if prevRec.Code != http.StatusOK {
+		t.Fatalf("preview = %d: %s", prevRec.Code, prevRec.Body.String())
+	}
+	var prev dto.QuizCustomImportPreviewResp
+	if err := json.Unmarshal(prevRec.Body.Bytes(), &prev); err != nil {
+		t.Fatalf("decode preview: %v", err)
+	}
+	commitRec := quizDo(r, http.MethodPost, "/api/blog/quiz/custom-banks/import",
+		`{"previewToken":"`+prev.PreviewToken+`","name":"待改名题库"}`, cookie)
+	if commitRec.Code != http.StatusOK {
+		t.Fatalf("commit = %d: %s", commitRec.Code, commitRec.Body.String())
+	}
+	var committed dto.QuizCustomImportCommitResp
+	if err := json.Unmarshal(commitRec.Body.Bytes(), &committed); err != nil {
+		t.Fatalf("decode commit: %v", err)
+	}
+	bankKey := committed.Bank.BankKey
+	renamePath := "/api/blog/quiz/custom-banks/" + bankKey
+
+	// 3. PATCH renames it. The tab and the surrounding spaces arrive from a paste and are gone
+	// from the stored name.
+	//
+	// PATCH 完成改名。制表符与首尾空格来自粘贴，存下来的名字里没有它们。
+	renameRec := quizDo(r, http.MethodPatch, renamePath, `{"name":"  改 名\t后  "}`, cookie)
+	if renameRec.Code != http.StatusOK {
+		t.Fatalf("PATCH rename = %d: %s", renameRec.Code, renameRec.Body.String())
+	}
+	var renamed dto.QuizCustomBankRenameResp
+	if err := json.Unmarshal(renameRec.Body.Bytes(), &renamed); err != nil {
+		t.Fatalf("decode rename: %v", err)
+	}
+	if renamed.Bank.Name != "改 名 后" || renamed.Bank.BankKey != bankKey || !renamed.Bank.IsCustom {
+		t.Fatalf("unexpected rename response: %+v", renamed.Bank)
+	}
+
+	// 4. The new name is what the list hands back, so a reload shows it.
+	listRec := quizDo(r, http.MethodGet, "/api/blog/quiz/custom-banks", "", cookie)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list = %d: %s", listRec.Code, listRec.Body.String())
+	}
+	var list dto.QuizCustomBankListResp
+	if err := json.Unmarshal(listRec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if len(list.Banks) != 1 || list.Banks[0].BankKey != bankKey || list.Banks[0].Name != "改 名 后" {
+		t.Fatalf("list after rename = %+v", list.Banks)
+	}
+
+	// 5. PUT is the same edit for the older client.
+	putRec := quizDo(r, http.MethodPut, renamePath, `{"name":"PUT 改名"}`, cookie)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT rename = %d: %s", putRec.Code, putRec.Body.String())
+	}
+
+	// 6. Refusals: a blank name, a shipped bank key, and a custom key that is not this profile's.
+	for _, c := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{"blank name", renamePath, `{"name":"  \t "}`},
+		{"shipped bank", "/api/blog/quiz/custom-banks/oral", `{"name":"偷改官方"}`},
+		{"unknown custom key", "/api/blog/quiz/custom-banks/c_0000000000", `{"name":"无中生有"}`},
+		{"malformed body", renamePath, `{"name":`},
+	} {
+		if rec := quizDo(r, http.MethodPatch, c.path, c.body, cookie); rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: rename = %d, want 400 (%s)", c.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 7. None of the refusals wrote anything: the name from step 5 is still there.
+	afterRec := quizDo(r, http.MethodGet, "/api/blog/quiz/custom-banks", "", cookie)
+	var after dto.QuizCustomBankListResp
+	if err := json.Unmarshal(afterRec.Body.Bytes(), &after); err != nil {
+		t.Fatalf("decode list after refusals: %v", err)
+	}
+	if len(after.Banks) != 1 || after.Banks[0].Name != "PUT 改名" {
+		t.Fatalf("a refused rename changed the stored name: %+v", after.Banks)
+	}
+}
+
+// TestBlogQuizV2MisclickOverHTTP pins the retraction route end to end: one POST to
+// /answer/misclick takes back the wrong answer that was just submitted, and the response carries
+// the refreshed state and the (now removed) card.
+//
+// TestBlogQuizV2MisclickOverHTTP 端到端钉住撤回路由：一次发往 /answer/misclick 的 POST 收回刚刚提交的
+// 错答，响应带着刷新后的状态与（已被移除的）卡片。
+func TestBlogQuizV2MisclickOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+	r, _, _ := newQuizTestServer(t, []string{quizTestPassphrase}, bankPath)
+
+	rec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth",
+		`{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("auth = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	cookie := quizSessionCookie(t, rec)
+
+	// bq1's answer is A, so picking B is a wrong answer that creates a card.
+	rec = quizDo(r, http.MethodPost, "/api/blog/quiz/answer",
+		`{"qid":"bq1","choice":"B","elapsedMs":9000,"attemptId":"http-att-1"}`, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("answer = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var answered dto.QuizAnswerResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &answered); err != nil {
+		t.Fatalf("decode answer: %v", err)
+	}
+	if answered.Correct || answered.UserState.WrongCount != 1 {
+		t.Fatalf("the seed answer must be wrong: %+v", answered)
+	}
+
+	rec = quizDo(r, http.MethodPost, "/api/blog/quiz/answer/misclick",
+		`{"qid":"bq1","attemptId":"http-att-1"}`, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("misclick = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var undone dto.QuizMisclickResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &undone); err != nil {
+		t.Fatalf("decode misclick: %v", err)
+	}
+	if !undone.Reverted {
+		t.Fatal("the wrong answer must be retracted")
+	}
+	if undone.QID != "bq1" {
+		t.Fatalf("misclick response qid = %q, want bq1", undone.QID)
+	}
+	if undone.SRS != nil {
+		t.Fatalf("the first answer created the card, so it must be gone: %+v", undone.SRS)
+	}
+	if undone.UserState.MisclickCount != 1 || undone.UserState.AttemptCount != 0 {
+		t.Fatalf("state after retraction = %+v, want misclick 1 and 0 attempts", undone.UserState)
+	}
+	if undone.UserState.Status != 0 || undone.UserState.IsWrongBook {
+		t.Fatalf("the question must look untouched again: %+v", undone.UserState)
+	}
+
+	// A second click finds nothing to retract and still answers 200, so the workbench never has to
+	// treat "already undone" as an error.
+	// 再点一次找不到可撤回的东西，仍然返回 200，使工作台无需把「已撤销」当成错误。
+	rec = quizDo(r, http.MethodPost, "/api/blog/quiz/answer/misclick", `{"qid":"bq1"}`, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second misclick = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var again dto.QuizMisclickResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &again); err != nil {
+		t.Fatalf("decode second misclick: %v", err)
+	}
+	if again.Reverted {
+		t.Fatal("there is no answer left to retract")
+	}
+
+	// A malformed body is a 400, and a missing qid is refused rather than guessed.
+	// 格式错误的请求体是 400，缺失的 qid 被拒绝而不是去猜。
+	if rec = quizDo(r, http.MethodPost, "/api/blog/quiz/answer/misclick", `{`, cookie); rec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed body = %d, want 400", rec.Code)
+	}
+}
+
+// TestBlogQuizV2APIRejectsOversizedBody pins the 2MB body cap on standard quiz routes: an
+// oversized JSON payload must be refused with 413 before any service work.
+//
+// TestBlogQuizV2APIRejectsOversizedBody 钉住标准刷题路由的 2MB 请求体上限：超限 JSON 载荷必须
+// 在任何服务处理前返回 413。
+func TestBlogQuizV2APIRejectsOversizedBody(t *testing.T) {
+	quizGateLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+
+	r, _ := newQuizTestEngine(t, nil)
+
+	oversized := `{"scope":{},"qModes":[],"typeStrs":[],"padding":"` + strings.Repeat("x", (2<<20)+1024) + `"}`
+	rec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans/estimate", oversized, nil)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body = %d, want 413: %s", rec.Code, rec.Body.String())
+	}
+	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "private") || !strings.Contains(cc, "no-store") {
+		t.Fatalf("413 Cache-Control = %q, want private and no-store", cc)
+	}
+}
+
+// TestBlogQuizV2APIRoutesRecoverFromPanic verifies the quiz API group mounts Recovery with a
+// non-nil logger fallback: a handler panic is converted to the unified error response instead of
+// crashing the process, and a container with a nil logger does not panic inside the recovery path.
+//
+// TestBlogQuizV2APIRoutesRecoverFromPanic 验证刷题接口分组挂载了带空日志回退的 Recovery：
+// 处理器 panic 会被转换为统一错误响应而不是崩进程，空日志容器也不会在恢复路径再次 panic。
+func TestBlogQuizV2APIRoutesRecoverFromPanic(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// Infra has a nil logger and nil config: Logger() returns nil (exercising the nop fallback),
+	// and Config() returns nil so blogOn dereferences it and panics inside the handler.
+	//
+	// Infra 的 logger 与 config 均为 nil：Logger() 返回 nil（覆盖 nop 回退），Config() 返回 nil，
+	// 使处理器内的 blogOn 解引用触发 panic。
+	empty := &app.App{Infra: &app.Infra{}}
+	r := gin.New()
+	registerBlogQuizV2APIRoutes(r, empty)
+
+	rec := quizDo(r, http.MethodGet, "/api/blog/quiz/bootstrap", "", nil)
+	var body struct {
+		Code    int    `json:"code"`
+		Status  bool   `json:"status"`
+		Details string `json:"details"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("recovered response is not JSON: %v (%s)", err, rec.Body.String())
+	}
+	if body.Code != 300 || body.Status {
+		t.Fatalf("recovered body = %+v, want internal error code 300 with status false", body)
+	}
+	if !strings.Contains(body.Details, "nil pointer") {
+		t.Fatalf("recovered details = %q, want the panic detail", body.Details)
+	}
+}
+
+// TestBlogQuizV2APIStdRouteHas25sDeadline verifies the standard route group sets a 25-second
+// context timeout on the request, so ordinary handlers cannot hang indefinitely.
+//
+// TestBlogQuizV2APIStdRouteHas25sDeadline 验证标准路由组为请求设置了 25 秒上下文超时，
+// 普通处理器无法无限期挂起。
+func TestBlogQuizV2APIStdRouteHas25sDeadline(t *testing.T) {
+	quizGateLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+	gin.SetMode(gin.TestMode)
+
+	svcs := &app.Services{}
+	container := app.NewTestApp(svcs)
+	enabled := true
+	container.Config().Blog.Enabled = &enabled
+	cfg := &container.Config().Blog
+	cfg.QuizBankPath = filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	cfg.QuizUserDBPath = filepath.Join(t.TempDir(), "quiz-user.sqlite3")
+	quizTestSeedBank(t, cfg.QuizBankPath)
+	svc := service.NewQuizV2Service(cfg, "quiz-test-secret", zap.NewNop())
+	t.Cleanup(func() { _ = svc.Close() })
+	svcs.QuizV2Service = svc
+
+	var (
+		hasDeadline  bool
+		deadlineLeft time.Duration
+	)
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		started := time.Now()
+		c.Next()
+		if dl, ok := c.Request.Context().Deadline(); ok {
+			hasDeadline = true
+			deadlineLeft = dl.Sub(started)
+		}
+	})
+	registerBlogQuizV2APIRoutes(r, container)
+
+	rec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans/estimate", `{}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("estimate = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if !hasDeadline {
+		t.Fatal("standard quiz route has no context deadline")
+	}
+	if deadlineLeft < 24*time.Second || deadlineLeft > 26*time.Second {
+		t.Fatalf("standard quiz route deadline = %v, want ~25s", deadlineLeft)
+	}
+}
+
+// TestBlogQuizV2OwnerOnlyGateAndFeedbackAdmin pins P0/P1-8 over HTTP: with only an owner
+// passphrase configured the gate is enabled, the owner cookie survives to /feedback?scope=admin,
+// and a reader cookie cannot pass as the owner.
+//
+// TestBlogQuizV2OwnerOnlyGateAndFeedbackAdmin 通过 HTTP 固定 P0/P1-8：仅配置站主口令时门禁开启，
+// 站主 Cookie 可通过 /feedback?scope=admin，而读者 Cookie 不能冒充站主。
+func TestBlogQuizV2OwnerOnlyGateAndFeedbackAdmin(t *testing.T) {
+	quizGateLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+	gin.SetMode(gin.TestMode)
+	enabled := true
+
+	share := new(mocks.MockShareService)
+	share.On("GetBlogNav", mock.Anything, mock.Anything).Return(nil, nil)
+	svcs := &app.Services{ShareService: share}
+	container := app.NewTestApp(svcs)
+	container.Config().Blog.Enabled = &enabled
+	container.Config().Blog.QuizPassphrases = nil
+	container.Config().Blog.QuizOwnerPassphrases = []string{"own"}
+	container.Config().Blog.QuizBankPath = filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	container.Config().Blog.QuizUserDBPath = filepath.Join(t.TempDir(), "quiz-user.sqlite3")
+	svc := service.NewQuizV2Service(&container.Config().Blog, "quiz-test-secret", zap.NewNop())
+	t.Cleanup(func() { _ = svc.Close() })
+	svcs.QuizV2Service = svc
+	r := gin.New()
+	registerBlogQuizV2APIRoutes(r, container)
+
+	if !svc.GateEnabled() {
+		t.Fatal("owner-only config must enable the gate")
+	}
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"own"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("owner auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	ownerCookie := quizSessionCookie(t, authRec)
+	rec := quizDo(r, http.MethodGet, "/api/blog/quiz/feedback?scope=admin", "", ownerCookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("owner feedback admin = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	// A cookie signed for a reader profile is cryptographically valid but not backed by any
+	// configured passphrase in an owner-only deployment, so it must not reach the admin inbox.
+	readerCookie := &http.Cookie{
+		Name:  quizSessionCookieName,
+		Value: svc.IssueSessionCookieValue("reader-profile"),
+	}
+	rec = quizDo(r, http.MethodGet, "/api/blog/quiz/feedback?scope=admin", "", readerCookie)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("reader cookie on owner-only feedback admin = %d, want 401: %s", rec.Code, rec.Body.String())
+	}
+
+	// With both lists configured, a real reader authenticates as reader (403 on admin scope)
+	// while the owner succeeds.
+	share2 := new(mocks.MockShareService)
+	share2.On("GetBlogNav", mock.Anything, mock.Anything).Return(nil, nil)
+	svcs2 := &app.Services{ShareService: share2}
+	container2 := app.NewTestApp(svcs2)
+	container2.Config().Blog.Enabled = &enabled
+	container2.Config().Blog.QuizPassphrases = []string{"reader"}
+	container2.Config().Blog.QuizOwnerPassphrases = []string{"owner"}
+	container2.Config().Blog.QuizBankPath = filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	container2.Config().Blog.QuizUserDBPath = filepath.Join(t.TempDir(), "quiz-user.sqlite3")
+	svc2 := service.NewQuizV2Service(&container2.Config().Blog, "quiz-test-secret", zap.NewNop())
+	t.Cleanup(func() { _ = svc2.Close() })
+	svcs2.QuizV2Service = svc2
+	r2 := gin.New()
+	registerBlogQuizV2APIRoutes(r2, container2)
+
+	readerAuth := quizDo(r2, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"reader"}`, nil)
+	if readerAuth.Code != http.StatusOK {
+		t.Fatalf("reader auth = %d: %s", readerAuth.Code, readerAuth.Body.String())
+	}
+	readerSession := quizSessionCookie(t, readerAuth)
+	rec = quizDo(r2, http.MethodGet, "/api/blog/quiz/feedback?scope=admin", "", readerSession)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("reader feedback admin = %d, want 403: %s", rec.Code, rec.Body.String())
+	}
+	ownerAuth := quizDo(r2, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"owner"}`, nil)
+	if ownerAuth.Code != http.StatusOK {
+		t.Fatalf("owner auth (both) = %d: %s", ownerAuth.Code, ownerAuth.Body.String())
+	}
+	ownerSession := quizSessionCookie(t, ownerAuth)
+	rec = quizDo(r2, http.MethodGet, "/api/blog/quiz/feedback?scope=admin", "", ownerSession)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("owner feedback admin (both) = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestBlogQuizV2CustomPreviewRateLimitAndOversizedText covers P0-5: previewCustomBank honors
+// the write budget and rejects >25MB pasted text with 413 before parsing.
+//
+// TestBlogQuizV2CustomPreviewRateLimitAndOversizedText 覆盖 P0-5：previewCustomBank 遵守写预算，
+// 并在解析前以 413 拒绝超过 25MB 的粘贴文本。
+func TestBlogQuizV2CustomPreviewRateLimitAndOversizedText(t *testing.T) {
+	t.Run("write_allowed", func(t *testing.T) {
+		quizGateLimiter.reset()
+		t.Cleanup(quizGateLimiter.reset)
+		r, _ := newQuizTestEngine(t, []string{quizTestPassphrase})
+		authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+		cookie := quizSessionCookie(t, authRec)
+		for i := 0; i < quizWriteLimit; i++ {
+			rec := quizDo(r, http.MethodPost, "/api/blog/quiz/custom-banks/preview", `{}`, cookie)
+			if rec.Code == http.StatusTooManyRequests {
+				t.Fatalf("preview request %d unexpectedly rate limited: %s", i+1, rec.Body.String())
+			}
+		}
+		rec := quizDo(r, http.MethodPost, "/api/blog/quiz/custom-banks/preview", `{}`, cookie)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("preview over write budget = %d, want 429: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("oversized_raw_text_json", func(t *testing.T) {
+		quizGateLimiter.reset()
+		t.Cleanup(quizGateLimiter.reset)
+		r, _ := newQuizTestEngine(t, []string{quizTestPassphrase})
+		authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+		cookie := quizSessionCookie(t, authRec)
+		body := `{"source":"text","rawText":"` + strings.Repeat("x", quizCustomUploadLimit+1) + `"}`
+		rec := quizDo(r, http.MethodPost, "/api/blog/quiz/custom-banks/preview", body, cookie)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized rawText preview = %d, want 413: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "题库内容超过 25MB 上限") {
+			t.Fatalf("oversized rawText body = %s, want size limit message", rec.Body.String())
+		}
+	})
+}
+
+// TestBlogQuizV2PlanEstimateScopeReportOverHTTP 验证 /plans/estimate 返回完整范围报告：
+// 即使传入 typeStrs 过滤，byTypeBreakdown 仍覆盖整个范围的全部题型，并携带 count 与 scopeHintCode。
+func TestBlogQuizV2PlanEstimateScopeReportOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+	r, _, _ := newQuizTestServer(t, []string{quizTestPassphrase}, bankPath)
+
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	// 匹配题型：count=4，byTypeBreakdown 含 4 道单选题，小范围提示 low_scope_volume。
+	rec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans/estimate",
+		`{"scope":{"banks":["oral"],"subjects":[],"chapters":[]},"qModes":[1],"typeStrs":["单选题"]}`, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("plans/estimate = %d: %s", rec.Code, rec.Body.String())
+	}
+	var matched dto.QuizPlanEstimateResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &matched); err != nil {
+		t.Fatalf("decode estimate: %v", err)
+	}
+	if matched.Count != 4 || matched.TotalInScope != 4 || matched.Unlearned != 4 {
+		t.Fatalf("matched estimate counts = %+v, want 4/4/4", matched)
+	}
+	if len(matched.ByTypeBreakdown) != 1 || matched.ByTypeBreakdown[0].TypeStr != "单选题" ||
+		matched.ByTypeBreakdown[0].QMode != 1 || matched.ByTypeBreakdown[0].Count != 4 {
+		t.Fatalf("matched byTypeBreakdown = %+v, want 4 单选题", matched.ByTypeBreakdown)
+	}
+	if matched.ScopeHintCode != "low_scope_volume" {
+		t.Fatalf("matched scopeHintCode = %q, want low_scope_volume", matched.ScopeHintCode)
+	}
+
+	// 不匹配题型：count=0 且提示 filtered_by_type，但 byTypeBreakdown 仍完整列出范围内的 4 道单选题。
+	rec = quizDo(r, http.MethodPost, "/api/blog/quiz/plans/estimate",
+		`{"scope":{"banks":["oral"],"subjects":[],"chapters":[]},"qModes":[1],"typeStrs":["简答题"]}`, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("filtered plans/estimate = %d: %s", rec.Code, rec.Body.String())
+	}
+	var filtered dto.QuizPlanEstimateResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &filtered); err != nil {
+		t.Fatalf("decode filtered estimate: %v", err)
+	}
+	if filtered.Count != 0 || filtered.TotalInScope != 0 {
+		t.Fatalf("filtered estimate counts = %+v, want 0/0", filtered)
+	}
+	if len(filtered.ByTypeBreakdown) != 1 || filtered.ByTypeBreakdown[0].TypeStr != "单选题" ||
+		filtered.ByTypeBreakdown[0].Count != 4 {
+		t.Fatalf("filtered byTypeBreakdown = %+v, want complete scope breakdown of 4 单选题", filtered.ByTypeBreakdown)
+	}
+	if filtered.ScopeHintCode != "filtered_by_type" {
+		t.Fatalf("filtered scopeHintCode = %q, want filtered_by_type", filtered.ScopeHintCode)
+	}
+}
+
+// TestBlogQuizV2QuestionFacetsOverHTTP 验证 /questions/facets：
+// mode=wrong 只返回错题本子集分面，mode=chapter 返回整章分面。
+func TestBlogQuizV2QuestionFacetsOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	quizFacetsLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+	t.Cleanup(quizFacetsLimiter.reset)
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+	r, _, _ := newQuizTestServer(t, []string{quizTestPassphrase}, bankPath)
+
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	// bq1 正确答案为 A，选 B 答错，进入错题状态。
+	rec := quizDo(r, http.MethodPost, "/api/blog/quiz/answer", `{"qid":"bq1","choice":"B"}`, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("answer = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// mode=wrong 仅包含错题子集（bq1：S1 / C1 / 单选题 各 1 题）。
+	rec = quizDo(r, http.MethodGet, "/api/blog/quiz/questions/facets?mode=wrong", "", cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("facets mode=wrong = %d: %s", rec.Code, rec.Body.String())
+	}
+	var wrong dto.QuizQuestionFacetsResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &wrong); err != nil {
+		t.Fatalf("decode wrong facets: %v", err)
+	}
+	if len(wrong.Subjects) != 1 || wrong.Subjects[0].ID != "S1" || wrong.Subjects[0].Count != 1 {
+		t.Fatalf("wrong subjects = %+v, want S1 count 1", wrong.Subjects)
+	}
+	if len(wrong.Chapters) != 1 || wrong.Chapters[0].ID != "C1" || wrong.Chapters[0].Count != 1 {
+		t.Fatalf("wrong chapters = %+v, want C1 count 1", wrong.Chapters)
+	}
+	if len(wrong.Types) != 1 || wrong.Types[0].TypeStr != "单选题" || wrong.Types[0].Count != 1 {
+		t.Fatalf("wrong types = %+v, want 单选题 count 1", wrong.Types)
+	}
+
+	// mode=chapter 返回全范围分面：S1 共 4 题，章节 C1/C2 各 2 题，题型单选题 4 题。
+	rec = quizDo(r, http.MethodGet, "/api/blog/quiz/questions/facets?mode=chapter", "", cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("facets mode=chapter = %d: %s", rec.Code, rec.Body.String())
+	}
+	var chapter dto.QuizQuestionFacetsResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &chapter); err != nil {
+		t.Fatalf("decode chapter facets: %v", err)
+	}
+	if len(chapter.Subjects) != 1 || chapter.Subjects[0].ID != "S1" || chapter.Subjects[0].Count != 4 {
+		t.Fatalf("chapter subjects = %+v, want S1 count 4", chapter.Subjects)
+	}
+	chapterCounts := make(map[string]int, len(chapter.Chapters))
+	for _, ch := range chapter.Chapters {
+		chapterCounts[ch.ID] = ch.Count
+	}
+	if len(chapter.Chapters) != 2 || chapterCounts["C1"] != 2 || chapterCounts["C2"] != 2 {
+		t.Fatalf("chapter breakdown = %+v, want C1=2 and C2=2", chapter.Chapters)
+	}
+	if len(chapter.Types) != 1 || chapter.Types[0].TypeStr != "单选题" || chapter.Types[0].Count != 4 {
+		t.Fatalf("chapter types = %+v, want 单选题 count 4", chapter.Types)
+	}
+
+	// 验证按 IP 限流（quizFacetsLimiter 每分钟上限 120 次）：第 121 次起返回 429。
+	for i := 2; i < 120; i++ {
+		rec = quizDo(r, http.MethodGet, "/api/blog/quiz/questions/facets?mode=chapter", "", cookie)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("call %d before limit = %d, want 200", i+1, rec.Code)
+		}
+	}
+	rec = quizDo(r, http.MethodGet, "/api/blog/quiz/questions/facets?mode=chapter", "", cookie)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("call past facets limit = %d, want 429: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestBlogQuizV2ExamStartScopeAndTypeStrsOverHTTP 验证 /exam/start 支持 scope 与 typeStrs 过滤。
+func TestBlogQuizV2ExamStartScopeAndTypeStrsOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+	r, _, _ := newQuizTestServer(t, []string{quizTestPassphrase}, bankPath)
+
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	// scope 限定章节 C1（2 题），不连带勾选整库 oral（scope 各字段为并集），typeStrs 匹配单选题，应组出 2 题试卷。
+	rec := quizDo(r, http.MethodPost, "/api/blog/quiz/exam/start",
+		`{"title":"范围模考","mode":"exam","scope":{"banks":[],"subjects":[],"chapters":["C1"]},"typeStrs":["单选题"],"count":10,"durationMin":30}`, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("exam/start = %d: %s", rec.Code, rec.Body.String())
+	}
+	var paper dto.QuizExamStartResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &paper); err != nil {
+		t.Fatalf("decode exam paper: %v", err)
+	}
+	if paper.TotalCount != 2 || len(paper.Questions) != 2 {
+		t.Fatalf("exam paper = %d questions (total %d), want 2", len(paper.Questions), paper.TotalCount)
+	}
+	for _, q := range paper.Questions {
+		if q.ChapterID != "C1" || q.TypeStr != "单选题" {
+			t.Fatalf("exam question %s = chapter %q type %q, want C1/单选题", q.QID, q.ChapterID, q.TypeStr)
+		}
+	}
+
+	// typeStrs 不匹配任何题时，应返回空试卷而不是忽略题型过滤。
+	rec = quizDo(r, http.MethodPost, "/api/blog/quiz/exam/start",
+		`{"scope":{"chapters":["C1"]},"typeStrs":["简答题"],"count":10}`, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("filtered exam/start = %d: %s", rec.Code, rec.Body.String())
+	}
+	var empty dto.QuizExamStartResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &empty); err != nil {
+		t.Fatalf("decode filtered exam paper: %v", err)
+	}
+	if empty.TotalCount != 0 || len(empty.Questions) != 0 {
+		t.Fatalf("filtered exam paper = %d questions (total %d), want 0", len(empty.Questions), empty.TotalCount)
+	}
+}
+
+// TestBlogQuizV2AnnotationExplainFieldOverHTTP 验证批注接口接受 field="explain" 并可回读。
+func TestBlogQuizV2AnnotationExplainFieldOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+
+	r, _ := newQuizTestEngine(t, []string{quizTestPassphrase})
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	rec := quizDo(r, http.MethodPost, "/api/blog/quiz/annotations",
+		`{"qid":"bq1","field":"explain","line":2,"startRune":0,"endRune":4,"quote":"解析","color":"n1","note":"重点"}`, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("annotations upsert explain = %d: %s", rec.Code, rec.Body.String())
+	}
+	var saved dto.QuizAnnotationDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &saved); err != nil {
+		t.Fatalf("decode annotation: %v", err)
+	}
+	if saved.ID <= 0 || saved.Field != "explain" || saved.QID != "bq1" || saved.Quote != "解析" {
+		t.Fatalf("saved explain annotation = %+v", saved)
+	}
+
+	rec = quizDo(r, http.MethodGet, "/api/blog/quiz/annotations?qids=bq1", "", cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("annotations list = %d: %s", rec.Code, rec.Body.String())
+	}
+	var listed dto.QuizAnnotationsResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+		t.Fatalf("decode listed annotations: %v", err)
+	}
+	if len(listed.Items) != 1 || listed.Items[0].Field != "explain" || listed.Items[0].ID != saved.ID {
+		t.Fatalf("listed annotations = %+v, want the explain annotation", listed.Items)
+	}
+}
+
+// ── Wave 2b: dup meta, queue exclude, extra group, ramp restart, analytics window, stuck point ──
+
+// quizTestSeedExtraQuestions inserts bq5..bq<last> into a seeded bank so a queue test can cross
+// the 100-item single-page cap and observe hasMore / totalRemaining.
+//
+// quizTestSeedExtraQuestions 向已建好的题库插入 bq5..bq<last>，使队列测试能越过单页 100 题上限，
+// 从而观察 hasMore / totalRemaining。
+func quizTestSeedExtraQuestions(t *testing.T, path string, last int) {
+	t.Helper()
+	db, err := sql.Open(gosqlite.DriverName, quizTestDSN(path))
+	if err != nil {
+		t.Fatalf("open test bank: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	for i := 5; i <= last; i++ {
+		qid := "bq" + strconv.Itoa(i)
+		if _, err := db.Exec(`INSERT INTO quiz_questions
+			(qid, raw_id, bank_key, subject_id, subject_name, chapter_id, chapter_name, sort_order,
+			 q_mode, type_str, group_key, group_seq, stem, options_json, answer, explanation,
+			 restore_text, outline_text, difficulty, exam_year, school_name, dup_fingerprint,
+			 dup_school_count, dup_schools_json)
+			VALUES (?, ?, 'oral', 'S1', '口腔修复学', 'C2', '第一章', ?, 1, '单选题', '', 0, ?, '[]', 'A',
+			        '', '', '', 2, '', '', ?, 0, '[]')`,
+			qid, qid, i, "扩展题"+strconv.Itoa(i), "fp-"+qid); err != nil {
+			t.Fatalf("insert extra question %s: %v", qid, err)
+		}
+	}
+}
+
+// TestBlogQuizV2MetaDupStatesAndMarkedDupOverHTTP pins the three-state duplicate marker over
+// HTTP: isDup=true sets 1 with dupOf, isDup=false clears both, simDupAllow=true sets -1 (dedup
+// whitelist, never hidden), and status=markeddup|mydup lists only manually marked rows.
+//
+// TestBlogQuizV2MetaDupStatesAndMarkedDupOverHTTP 通过 HTTP 钉住三态重复标记：
+// isDup=true 置 1 并带 dupOf，isDup=false 清空两者，simDupAllow=true 置 -1（去重白名单，永不被隐藏），
+// 而 status=markeddup|mydup 只列出手动标重复的题。
+func TestBlogQuizV2MetaDupStatesAndMarkedDupOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+	r, _, _ := newQuizTestServer(t, []string{quizTestPassphrase}, bankPath)
+
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	dupRec := quizDo(r, http.MethodPost, "/api/blog/quiz/meta",
+		`{"qid":"bq1","isDup":true,"dupOf":"bq2"}`, cookie)
+	if dupRec.Code != http.StatusOK {
+		t.Fatalf("meta isDup=true = %d: %s", dupRec.Code, dupRec.Body.String())
+	}
+	var dupState dto.QuizUserStateDTO
+	if err := json.Unmarshal(dupRec.Body.Bytes(), &dupState); err != nil {
+		t.Fatalf("decode meta isDup=true: %v", err)
+	}
+	if dupState.IsDup != 1 || dupState.DupOf != "bq2" {
+		t.Fatalf("meta isDup=true state = %+v, want isDup=1 dupOf=bq2", dupState)
+	}
+	if !strings.Contains(dupRec.Body.String(), `"isDup":1`) || !strings.Contains(dupRec.Body.String(), `"dupOf":"bq2"`) {
+		t.Fatalf("meta isDup=true body = %s", dupRec.Body.String())
+	}
+
+	for _, status := range []string{"markeddup", "mydup"} {
+		rec := quizDo(r, http.MethodGet, "/api/blog/quiz/questions?status="+status, "", cookie)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("questions status=%s = %d: %s", status, rec.Code, rec.Body.String())
+		}
+		var page dto.QuizQuestionsResp
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatalf("decode questions status=%s: %v", status, err)
+		}
+		if page.Total != 1 || len(page.Questions) != 1 || page.Questions[0].QID != "bq1" || page.Questions[0].IsDup != 1 {
+			t.Fatalf("questions status=%s = %+v, want only marked bq1", status, page)
+		}
+	}
+
+	clearRec := quizDo(r, http.MethodPost, "/api/blog/quiz/meta", `{"qid":"bq1","isDup":false}`, cookie)
+	if clearRec.Code != http.StatusOK {
+		t.Fatalf("meta isDup=false = %d: %s", clearRec.Code, clearRec.Body.String())
+	}
+	var clearState dto.QuizUserStateDTO
+	if err := json.Unmarshal(clearRec.Body.Bytes(), &clearState); err != nil {
+		t.Fatalf("decode meta isDup=false: %v", err)
+	}
+	if clearState.IsDup != 0 || clearState.DupOf != "" {
+		t.Fatalf("meta isDup=false state = %+v, want isDup=0 dupOf empty", clearState)
+	}
+	afterClear := quizDo(r, http.MethodGet, "/api/blog/quiz/questions?status=markeddup", "", cookie)
+	var clearedPage dto.QuizQuestionsResp
+	if err := json.Unmarshal(afterClear.Body.Bytes(), &clearedPage); err != nil {
+		t.Fatalf("decode cleared markeddup: %v", err)
+	}
+	if clearedPage.Total != 0 || len(clearedPage.Questions) != 0 {
+		t.Fatalf("markeddup after isDup=false = %+v, want empty", clearedPage)
+	}
+
+	allowRec := quizDo(r, http.MethodPost, "/api/blog/quiz/meta", `{"qid":"bq2","simDupAllow":true}`, cookie)
+	if allowRec.Code != http.StatusOK {
+		t.Fatalf("meta simDupAllow=true = %d: %s", allowRec.Code, allowRec.Body.String())
+	}
+	var allowState dto.QuizUserStateDTO
+	if err := json.Unmarshal(allowRec.Body.Bytes(), &allowState); err != nil {
+		t.Fatalf("decode meta simDupAllow=true: %v", err)
+	}
+	if allowState.IsDup != -1 {
+		t.Fatalf("meta simDupAllow=true state = %+v, want isDup=-1", allowState)
+	}
+	if !strings.Contains(allowRec.Body.String(), `"isDup":-1`) {
+		t.Fatalf("meta simDupAllow=true body = %s", allowRec.Body.String())
+	}
+	stillEmpty := quizDo(r, http.MethodGet, "/api/blog/quiz/questions?status=markeddup", "", cookie)
+	var stillEmptyPage dto.QuizQuestionsResp
+	_ = json.Unmarshal(stillEmpty.Body.Bytes(), &stillEmptyPage)
+	if stillEmptyPage.Total != 0 {
+		t.Fatalf("simDupAllow must not enter markeddup: %+v", stillEmptyPage)
+	}
+	allRec := quizDo(r, http.MethodGet, "/api/blog/quiz/questions", "", cookie)
+	var allPage dto.QuizQuestionsResp
+	_ = json.Unmarshal(allRec.Body.Bytes(), &allPage)
+	foundBQ2 := false
+	for _, q := range allPage.Questions {
+		if q.QID == "bq2" {
+			foundBQ2 = true
+			if q.IsDup != -1 {
+				t.Fatalf("bq2 IsDup = %d, want -1", q.IsDup)
+			}
+		}
+	}
+	if !foundBQ2 {
+		t.Fatalf("simDupAllow question bq2 must remain visible in normal questions: %+v", allPage)
+	}
+}
+
+// TestBlogQuizV2PlanQueueExcludeOverHTTP covers GET /plans/:id/queue?kind=new&exclude=...:
+// the first page stops at 100 items with hasMore/totalRemaining, exclude trims/dedupes/filters
+// qids out of the queue, and excluding enough unlearned questions clears hasMore.
+//
+// TestBlogQuizV2PlanQueueExcludeOverHTTP 覆盖 GET /plans/:id/queue?kind=new&exclude=...：
+// 首屏停在 100 题并带 hasMore/totalRemaining，exclude 去空白去重并把 qid 从队列过滤掉，
+// 排除足够多未学题后 hasMore 归零。
+func TestBlogQuizV2PlanQueueExcludeOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+	quizTestSeedExtraQuestions(t, bankPath, 109)
+	r, _, _ := newQuizTestServer(t, []string{quizTestPassphrase}, bankPath)
+
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	planRec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans",
+		`{"name":"续拉队列","scope":{"banks":[],"subjects":[],"chapters":[]},"dailyNew":105,"dailyReview":5,"setActive":true}`, cookie)
+	if planRec.Code != http.StatusOK {
+		t.Fatalf("create plan = %d: %s", planRec.Code, planRec.Body.String())
+	}
+	var plan dto.QuizPlanDTO
+	if err := json.Unmarshal(planRec.Body.Bytes(), &plan); err != nil {
+		t.Fatalf("decode plan: %v", err)
+	}
+	if plan.TotalInScope != 109 || plan.TodayRemNew != 105 {
+		t.Fatalf("plan = total %d todayRemNew %d, want 109/105", plan.TotalInScope, plan.TodayRemNew)
+	}
+
+	queuePath := "/api/blog/quiz/plans/" + plan.PlanID + "/queue?kind=new"
+	firstRec := quizDo(r, http.MethodGet, queuePath, "", cookie)
+	if firstRec.Code != http.StatusOK {
+		t.Fatalf("queue = %d: %s", firstRec.Code, firstRec.Body.String())
+	}
+	var first dto.QuizPlanQueueResp
+	if err := json.Unmarshal(firstRec.Body.Bytes(), &first); err != nil {
+		t.Fatalf("decode queue: %v", err)
+	}
+	if first.NewCount != 100 || len(first.Questions) != 100 || !first.HasMore || first.TotalRemaining != 5 || first.RemainingNew != 5 {
+		t.Fatalf("first queue = new %d questions %d hasMore %v totalRemaining %d remNew %d, want 100/100/true/5/5",
+			first.NewCount, len(first.Questions), first.HasMore, first.TotalRemaining, first.RemainingNew)
+	}
+
+	exclRec := quizDo(r, http.MethodGet, queuePath+"&exclude=%20bq3%20,,bq4,bq3", "", cookie)
+	if exclRec.Code != http.StatusOK {
+		t.Fatalf("queue exclude = %d: %s", exclRec.Code, exclRec.Body.String())
+	}
+	var excl dto.QuizPlanQueueResp
+	if err := json.Unmarshal(exclRec.Body.Bytes(), &excl); err != nil {
+		t.Fatalf("decode excluded queue: %v", err)
+	}
+	if excl.NewCount != 100 || len(excl.Questions) != 100 || !excl.HasMore || excl.TotalRemaining != 3 || excl.RemainingNew != 3 {
+		t.Fatalf("excluded queue = new %d questions %d hasMore %v totalRemaining %d remNew %d, want 100/100/true/3/3",
+			excl.NewCount, len(excl.Questions), excl.HasMore, excl.TotalRemaining, excl.RemainingNew)
+	}
+	for _, q := range excl.Questions {
+		if q.QID == "bq3" || q.QID == "bq4" {
+			t.Fatalf("excluded qid %s was handed out", q.QID)
+		}
+	}
+
+	wideRec := quizDo(r, http.MethodGet, queuePath+"&exclude=bq3,bq4,bq5,bq6,bq7,bq8,bq9,bq10,bq11,bq12", "", cookie)
+	if wideRec.Code != http.StatusOK {
+		t.Fatalf("wide exclude = %d: %s", wideRec.Code, wideRec.Body.String())
+	}
+	var wide dto.QuizPlanQueueResp
+	if err := json.Unmarshal(wideRec.Body.Bytes(), &wide); err != nil {
+		t.Fatalf("decode wide queue: %v", err)
+	}
+	if wide.HasMore || wide.TotalRemaining != 0 || wide.NewCount != 99 || len(wide.Questions) != 99 {
+		t.Fatalf("wide queue = new %d questions %d hasMore %v totalRemaining %d, want 99/99/false/0",
+			wide.NewCount, len(wide.Questions), wide.HasMore, wide.TotalRemaining)
+	}
+
+	parts := make([]string, 0, 130)
+	for i := 0; i < 130; i++ {
+		parts = append(parts, "q"+strconv.Itoa(i))
+	}
+	parsed := quizQIDList(" "+strings.Join(parts, ",")+",q0,,"+strings.Repeat("x", 200), quizQueueExcludeMax)
+	if len(parsed) != quizQueueExcludeMax {
+		t.Fatalf("quizQIDList len = %d, want %d", len(parsed), quizQueueExcludeMax)
+	}
+	if parsed[0] != "q0" || parsed[1] != "q1" {
+		t.Fatalf("quizQIDList head = %v", parsed[:2])
+	}
+}
+
+// TestBlogQuizV2PlanExtraGroupOverHTTP pins GET /plans/:id/extra-group: ?size=5 draws an extra
+// group with isExtraGroup=true and hasMore=false, and non-numeric/non-positive size falls back
+// to the service's preference default.
+//
+// TestBlogQuizV2PlanExtraGroupOverHTTP 钉住 GET /plans/:id/extra-group：?size=5 抽取加餐组并带
+// isExtraGroup=true 与 hasMore=false，非数字或非正的 size 回退服务端偏好默认值。
+func TestBlogQuizV2PlanExtraGroupOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+	r, _, _ := newQuizTestServer(t, []string{quizTestPassphrase}, bankPath)
+
+	if rec := quizDo(r, http.MethodGet, "/api/blog/quiz/plans/whatever/extra-group", "", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth extra-group = %d, want 401", rec.Code)
+	}
+
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	planRec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans",
+		`{"name":"加餐计划","scope":{"banks":[],"subjects":[],"chapters":[]},"dailyNew":1,"dailyReview":1,"setActive":true}`, cookie)
+	if planRec.Code != http.StatusOK {
+		t.Fatalf("create plan = %d: %s", planRec.Code, planRec.Body.String())
+	}
+	var plan dto.QuizPlanDTO
+	_ = json.Unmarshal(planRec.Body.Bytes(), &plan)
+
+	for _, query := range []string{"?size=5", "?size=abc", "?size=-3", ""} {
+		rec := quizDo(r, http.MethodGet, "/api/blog/quiz/plans/"+plan.PlanID+"/extra-group"+query, "", cookie)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("extra-group%s = %d: %s", query, rec.Code, rec.Body.String())
+		}
+		var resp dto.QuizPlanQueueResp
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode extra-group%s: %v", query, err)
+		}
+		if !resp.IsExtraGroup || resp.HasMore || resp.NewCount != 4 || len(resp.Questions) != 4 || resp.ReviewCount != 0 {
+			t.Fatalf("extra-group%s = isExtraGroup %v hasMore %v new %d questions %d review %d, want true/false/4/4/0",
+				query, resp.IsExtraGroup, resp.HasMore, resp.NewCount, len(resp.Questions), resp.ReviewCount)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, `"hasMore":false`) || !strings.Contains(body, `"isExtraGroup":true`) {
+			t.Fatalf("extra-group%s body missing flags: %s", query, body)
+		}
+	}
+}
+
+// TestBlogQuizV2PlanRampRestartOverHTTP pins POST /plans/:id/ramp-restart: days=3 redistributes
+// overdue cards across a three-day ramp, and cancel=true clears the ramp flags.
+//
+// TestBlogQuizV2PlanRampRestartOverHTTP 钉住 POST /plans/:id/ramp-restart：days=3 把逾期卡片匀散到
+// 三天缓坡，cancel=true 清除缓坡标记。
+func TestBlogQuizV2PlanRampRestartOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+	r, _, userPath := newQuizTestServer(t, []string{quizTestPassphrase}, bankPath)
+
+	if rec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans/whatever/ramp-restart", `{"days":3}`, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth ramp-restart = %d, want 401", rec.Code)
+	}
+
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	planRec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans",
+		`{"name":"缓坡计划","scope":{"banks":[],"subjects":[],"chapters":[]},"dailyNew":4,"dailyReview":4,"setActive":true}`, cookie)
+	if planRec.Code != http.StatusOK {
+		t.Fatalf("create plan = %d: %s", planRec.Code, planRec.Body.String())
+	}
+	var plan dto.QuizPlanDTO
+	_ = json.Unmarshal(planRec.Body.Bytes(), &plan)
+
+	for _, body := range []string{
+		`{"qid":"bq1","choice":"B","planId":"` + plan.PlanID + `"}`,
+		`{"qid":"bq2","choice":"A","planId":"` + plan.PlanID + `"}`,
+		`{"qid":"bq3","choice":"A","planId":"` + plan.PlanID + `"}`,
+	} {
+		rec := quizDo(r, http.MethodPost, "/api/blog/quiz/answer", body, cookie)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("answer %s = %d: %s", body, rec.Code, rec.Body.String())
+		}
+	}
+
+	userDB, err := sql.Open(gosqlite.DriverName, quizTestDSN(userPath))
+	if err != nil {
+		t.Fatalf("open user db: %v", err)
+	}
+	t.Cleanup(func() { _ = userDB.Close() })
+	if _, err := userDB.Exec(`UPDATE quiz_srs_cards SET due_at = ?`, time.Now().Unix()-3600); err != nil {
+		t.Fatalf("force overdue: %v", err)
+	}
+
+	rampPath := "/api/blog/quiz/plans/" + plan.PlanID + "/ramp-restart"
+	startRec := quizDo(r, http.MethodPost, rampPath, `{"days":3}`, cookie)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("ramp-restart days=3 = %d: %s", startRec.Code, startRec.Body.String())
+	}
+	var started dto.QuizPlanRampRestartResp
+	if err := json.Unmarshal(startRec.Body.Bytes(), &started); err != nil {
+		t.Fatalf("decode ramp-restart: %v", err)
+	}
+	if !started.Plan.RampEnabled || started.Plan.RampDays != 3 || started.Plan.RampDailyReviewCap != 5 || started.Plan.RampEndYmd == "" {
+		t.Fatalf("started ramp plan = %+v, want enabled/3/5/end", started.Plan)
+	}
+	if started.Redistributed != 2 || len(started.PerDay) != 3 || started.PerDay[0] != 1 || started.PerDay[1] != 1 || started.PerDay[2] != 1 {
+		t.Fatalf("started ramp = redistributed %d perDay %v, want 2/[1 1 1]", started.Redistributed, started.PerDay)
+	}
+
+	cancelRec := quizDo(r, http.MethodPost, rampPath, `{"cancel":true}`, cookie)
+	if cancelRec.Code != http.StatusOK {
+		t.Fatalf("ramp-restart cancel = %d: %s", cancelRec.Code, cancelRec.Body.String())
+	}
+	var cancelled dto.QuizPlanRampRestartResp
+	if err := json.Unmarshal(cancelRec.Body.Bytes(), &cancelled); err != nil {
+		t.Fatalf("decode ramp cancel: %v", err)
+	}
+	if cancelled.Redistributed != 0 || cancelled.Plan.RampEnabled || cancelled.Plan.RampDailyReviewCap != 0 || cancelled.Plan.RampEndYmd != "" {
+		t.Fatalf("cancelled ramp = redistributed %d plan %+v, want 0/disabled", cancelled.Redistributed, cancelled.Plan)
+	}
+}
+
+// TestBlogQuizV2PlanAnalyticsWindowOverHTTP pins GET /plans/:id/analytics?days=:
+// days=0 returns the all-history window (windowDays + earliestDayYmd), the default is 14,
+// days=30 is 30, and invalid/negative values fall back to 14.
+//
+// TestBlogQuizV2PlanAnalyticsWindowOverHTTP 钉住 GET /plans/:id/analytics?days=：
+// days=0 返回全部历史窗口（windowDays + earliestDayYmd），默认 14，days=30 为 30，
+// 非法或负值回退 14。
+func TestBlogQuizV2PlanAnalyticsWindowOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	t.Cleanup(quizGateLimiter.reset)
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+	r, _, _ := newQuizTestServer(t, []string{quizTestPassphrase}, bankPath)
+
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	planRec := quizDo(r, http.MethodPost, "/api/blog/quiz/plans",
+		`{"name":"窗口计划","scope":{"banks":[],"subjects":[],"chapters":[]},"dailyNew":2,"dailyReview":2,"setActive":true}`, cookie)
+	if planRec.Code != http.StatusOK {
+		t.Fatalf("create plan = %d: %s", planRec.Code, planRec.Body.String())
+	}
+	var plan dto.QuizPlanDTO
+	_ = json.Unmarshal(planRec.Body.Bytes(), &plan)
+
+	ansRec := quizDo(r, http.MethodPost, "/api/blog/quiz/answer",
+		`{"qid":"bq1","choice":"B","planId":"`+plan.PlanID+`"}`, cookie)
+	if ansRec.Code != http.StatusOK {
+		t.Fatalf("answer = %d: %s", ansRec.Code, ansRec.Body.String())
+	}
+
+	cases := []struct {
+		query      string
+		wantWindow int
+	}{
+		{"?days=0", 1},
+		{"", 14},
+		{"?days=14", 14},
+		{"?days=30", 30},
+		{"?days=abc", 14},
+		{"?days=-5", 14},
+	}
+	for _, tc := range cases {
+		rec := quizDo(r, http.MethodGet, "/api/blog/quiz/plans/"+plan.PlanID+"/analytics"+tc.query, "", cookie)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("analytics%s = %d: %s", tc.query, rec.Code, rec.Body.String())
+		}
+		var an dto.QuizPlanAnalyticsDTO
+		if err := json.Unmarshal(rec.Body.Bytes(), &an); err != nil {
+			t.Fatalf("decode analytics%s: %v", tc.query, err)
+		}
+		if an.WindowDays != tc.wantWindow || len(an.Trend14d) != tc.wantWindow {
+			t.Fatalf("analytics%s = windowDays %d trend %d, want %d/%d",
+				tc.query, an.WindowDays, len(an.Trend14d), tc.wantWindow, tc.wantWindow)
+		}
+		if tc.query == "?days=0" {
+			if an.EarliestDayYmd == "" || len(an.EarliestDayYmd) != 10 {
+				t.Fatalf("analytics?days=0 earliestDayYmd = %q, want YYYY-MM-DD", an.EarliestDayYmd)
+			}
+		}
+	}
+	if rec := quizDo(r, http.MethodGet, "/api/blog/quiz/plans/missing/analytics?days=0", "", cookie); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing analytics = %d, want 404", rec.Code)
+	}
+}
+
+// TestBlogQuizV2AIDiagnosisStuckPointOverHTTP pins stuckPoint passthrough on both the JSON and
+// SSE branches of POST /questions/ai-diagnosis: a non-empty stuck point reaches the prompt,
+// bypasses the baseline cache read and write, and never overwrites the stored baseline.
+//
+// TestBlogQuizV2AIDiagnosisStuckPointOverHTTP 钉住 POST /questions/ai-diagnosis 的 JSON 与 SSE
+// 两条分支都透传 stuckPoint：非空卡点进入 Prompt、跳过基准缓存的读写，且绝不覆盖已存基准诊断。
+func TestBlogQuizV2AIDiagnosisStuckPointOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	quizAIExplainLimiter.reset()
+	quizQuestionAILimiter.reset()
+	t.Cleanup(func() {
+		quizGateLimiter.reset()
+		quizAIExplainLimiter.reset()
+		quizQuestionAILimiter.reset()
+	})
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+
+	var (
+		mu       sync.Mutex
+		bodies   []string
+		upstream int32
+	)
+	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, _ := io.ReadAll(req.Body)
+		n := atomic.AddInt32(&upstream, 1)
+		mu.Lock()
+		bodies = append(bodies, string(raw))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		payload, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{
+				"delta": map[string]any{"content": "### 错因诊断\n诊断正文#" + strconv.Itoa(int(n))},
+			}},
+		})
+		_, _ = w.Write([]byte("data: " + string(payload) + "\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer mockAI.Close()
+
+	gin.SetMode(gin.TestMode)
+	share := new(mocks.MockShareService)
+	share.On("GetBlogNav", mock.Anything, mock.Anything).Return(nil, nil)
+	svcs := &app.Services{ShareService: share}
+	container := app.NewTestApp(svcs)
+	enabled := true
+	container.Config().Blog.Enabled = &enabled
+	container.Config().Blog.QuizPassphrases = []string{quizTestPassphrase}
+	container.Config().Blog.QuizBankPath = bankPath
+	container.Config().Blog.QuizUserDBPath = filepath.Join(t.TempDir(), "quiz-user.sqlite3")
+	aiOn := true
+	container.Config().AI = config.AISettings{
+		Enabled: &aiOn,
+		Routes: []config.AIRouteSetting{
+			{Name: "diag-stuck-mock", BaseURL: mockAI.URL, APIKey: "sk-test", Model: "deepseek-chat"},
+		},
+	}
+	svc := service.NewQuizV2Service(&container.Config().Blog, "quiz-test-secret", zap.NewNop())
+	t.Cleanup(func() { _ = svc.Close() })
+	svcs.QuizV2Service = svc
+	r := gin.New()
+	registerBlogQuizV2APIRoutes(r, container)
+
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	ansRec := quizDo(r, http.MethodPost, "/api/blog/quiz/answer",
+		`{"qid":"bq1","choice":"B","elapsedMs":4200}`, cookie)
+	if ansRec.Code != http.StatusOK {
+		t.Fatalf("answer = %d: %s", ansRec.Code, ansRec.Body.String())
+	}
+
+	lastUserPrompt := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(bodies) == 0 {
+			return ""
+		}
+		var req struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal([]byte(bodies[len(bodies)-1]), &req); err != nil {
+			return ""
+		}
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == "user" {
+				return req.Messages[i].Content
+			}
+		}
+		return ""
+	}
+	diagPath := "/api/blog/quiz/questions/ai-diagnosis"
+
+	stuck1 := quizDo(r, http.MethodPost, diagPath,
+		`{"qid":"bq1","stuckPoint":"分不清牙釉质与牙本质"}`, cookie)
+	if stuck1.Code != http.StatusOK {
+		t.Fatalf("stuck diagnosis = %d: %s", stuck1.Code, stuck1.Body.String())
+	}
+	var d1 dto.QuizAIDiagnosisResp
+	if err := json.Unmarshal(stuck1.Body.Bytes(), &d1); err != nil {
+		t.Fatalf("decode stuck diagnosis: %v", err)
+	}
+	if d1.Cached || !strings.Contains(d1.Content, "诊断正文#1") {
+		t.Fatalf("stuck diagnosis = %+v, want uncached 诊断正文#1", d1)
+	}
+	if atomic.LoadInt32(&upstream) != 1 || !strings.Contains(lastUserPrompt(), "<user_stuck_point>") || !strings.Contains(lastUserPrompt(), "分不清牙釉质与牙本质") {
+		t.Fatalf("stuck diagnosis upstream calls=%d prompt=%s", upstream, lastUserPrompt())
+	}
+
+	plain1 := quizDo(r, http.MethodPost, diagPath, `{"qid":"bq1"}`, cookie)
+	if plain1.Code != http.StatusOK {
+		t.Fatalf("plain diagnosis = %d: %s", plain1.Code, plain1.Body.String())
+	}
+	var d2 dto.QuizAIDiagnosisResp
+	_ = json.Unmarshal(plain1.Body.Bytes(), &d2)
+	if d2.Cached || !strings.Contains(d2.Content, "诊断正文#2") || atomic.LoadInt32(&upstream) != 2 {
+		t.Fatalf("plain diagnosis = %+v calls=%d, want uncached 诊断正文#2 / 2", d2, upstream)
+	}
+	if strings.Contains(lastUserPrompt(), "<user_stuck_point>") {
+		t.Fatalf("plain diagnosis prompt unexpectedly carried a stuck point: %s", lastUserPrompt())
+	}
+
+	plainHit := quizDo(r, http.MethodPost, diagPath, `{"qid":"bq1"}`, cookie)
+	var d3 dto.QuizAIDiagnosisResp
+	_ = json.Unmarshal(plainHit.Body.Bytes(), &d3)
+	if !d3.Cached || !strings.Contains(d3.Content, "诊断正文#2") || atomic.LoadInt32(&upstream) != 2 {
+		t.Fatalf("plain cache hit = %+v calls=%d, want cached 诊断正文#2 / 2", d3, upstream)
+	}
+
+	stuck2 := quizDo(r, http.MethodPost, diagPath,
+		`{"qid":"bq1","stuckPoint":"总把选项B和A搞混"}`, cookie)
+	var d4 dto.QuizAIDiagnosisResp
+	_ = json.Unmarshal(stuck2.Body.Bytes(), &d4)
+	if d4.Cached || !strings.Contains(d4.Content, "诊断正文#3") || atomic.LoadInt32(&upstream) != 3 {
+		t.Fatalf("second stuck diagnosis = %+v calls=%d, want uncached 诊断正文#3 / 3", d4, upstream)
+	}
+	if !strings.Contains(lastUserPrompt(), "总把选项B和A搞混") {
+		t.Fatalf("second stuck diagnosis prompt missing stuck point: %s", lastUserPrompt())
+	}
+	plainAgain := quizDo(r, http.MethodPost, diagPath, `{"qid":"bq1"}`, cookie)
+	var d5 dto.QuizAIDiagnosisResp
+	_ = json.Unmarshal(plainAgain.Body.Bytes(), &d5)
+	if !d5.Cached || !strings.Contains(d5.Content, "诊断正文#2") || atomic.LoadInt32(&upstream) != 3 {
+		t.Fatalf("baseline after stuck diagnosis = %+v calls=%d, want cached 诊断正文#2 / 3", d5, upstream)
+	}
+
+	quizQuestionAILimiter.reset()
+	streamStuck := quizDo(r, http.MethodPost, diagPath+"?stream=1",
+		`{"qid":"bq1","stuckPoint":"牙本质小管方向记反了"}`, cookie)
+	if streamStuck.Code != http.StatusOK {
+		t.Fatalf("stream stuck diagnosis = %d: %s", streamStuck.Code, streamStuck.Body.String())
+	}
+	if ct := streamStuck.Header().Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("stream stuck diagnosis content type = %q", ct)
+	}
+	sb := streamStuck.Body.String()
+	if !strings.Contains(sb, `"type":"done"`) || !strings.Contains(sb, `"cached":false`) || !strings.Contains(sb, "诊断正文#4") {
+		t.Fatalf("stream stuck diagnosis body = %s", sb)
+	}
+	if atomic.LoadInt32(&upstream) != 4 || !strings.Contains(lastUserPrompt(), "牙本质小管方向记反了") {
+		t.Fatalf("stream stuck diagnosis calls=%d prompt=%s", upstream, lastUserPrompt())
+	}
+
+	streamHit := quizDo(r, http.MethodPost, diagPath+"?stream=1", `{"qid":"bq1"}`, cookie)
+	if streamHit.Code != http.StatusOK {
+		t.Fatalf("stream plain diagnosis = %d: %s", streamHit.Code, streamHit.Body.String())
+	}
+	hb := streamHit.Body.String()
+	if !strings.Contains(hb, `"type":"done"`) || !strings.Contains(hb, `"cached":true`) || !strings.Contains(hb, "诊断正文#2") {
+		t.Fatalf("stream plain cache hit body = %s", hb)
+	}
+	if atomic.LoadInt32(&upstream) != 4 {
+		t.Fatalf("stream plain cache hit called upstream: calls=%d", upstream)
+	}
+}
+
+// TestBlogQuizV2AIExplainAndDiagnosisLimiterIndependentOverHTTP pins the split between the
+// explanation and diagnosis rate limiters: exhausting one endpoint's 3/min budget must never
+// cause the other endpoint to answer 429.
+//
+// TestBlogQuizV2AIExplainAndDiagnosisLimiterIndependentOverHTTP 钉住讲解与诊断限流器的拆分：
+// 耗尽任一端点每分钟 3 次的预算，绝不应让另一端点回答 429。
+func TestBlogQuizV2AIExplainAndDiagnosisLimiterIndependentOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	quizAIExplainLimiter.reset()
+	quizQuestionAILimiter.reset()
+	t.Cleanup(func() {
+		quizGateLimiter.reset()
+		quizAIExplainLimiter.reset()
+		quizQuestionAILimiter.reset()
+	})
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+	r, _, _ := newQuizTestServer(t, []string{quizTestPassphrase}, bankPath)
+
+	authRec := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("auth = %d: %s", authRec.Code, authRec.Body.String())
+	}
+	cookie := quizSessionCookie(t, authRec)
+
+	explainPath := "/api/blog/quiz/questions/ai-explain"
+	diagPath := "/api/blog/quiz/questions/ai-diagnosis"
+
+	for i := 0; i < quizQuestionAIExplainLimit; i++ {
+		rec := quizDo(r, http.MethodPost, explainPath, `{"qid":"bq1"}`, cookie)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("explain call %d = %d, want 503: %s", i+1, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := quizDo(r, http.MethodPost, explainPath, `{"qid":"bq1"}`, cookie); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("explain over budget = %d, want 429: %s", rec.Code, rec.Body.String())
+	}
+	if rec := quizDo(r, http.MethodPost, diagPath, `{"qid":"bq1"}`, cookie); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("diagnosis after explain exhausted = %d, want 503 (independent limiter): %s", rec.Code, rec.Body.String())
+	}
+
+	quizAIExplainLimiter.reset()
+	quizQuestionAILimiter.reset()
+	for i := 0; i < quizQuestionAIExplainLimit; i++ {
+		rec := quizDo(r, http.MethodPost, diagPath, `{"qid":"bq1"}`, cookie)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("diagnosis call %d = %d, want 503: %s", i+1, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := quizDo(r, http.MethodPost, diagPath, `{"qid":"bq1"}`, cookie); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("diagnosis over budget = %d, want 429: %s", rec.Code, rec.Body.String())
+	}
+	if rec := quizDo(r, http.MethodPost, explainPath, `{"qid":"bq1"}`, cookie); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("explain after diagnosis exhausted = %d, want 503 (independent limiter): %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestBlogQuizV2CustomBankAIExplainProfileScopeOverHTTP pins custom-bank AI explanations over
+// HTTP: GET never serves a shared cache row for c_* questions, POST generates only for the owner
+// without writing the shared cache, and another profile gets 404 on both JSON and SSE.
+//
+// TestBlogQuizV2CustomBankAIExplainProfileScopeOverHTTP 通过 HTTP 钉住自定义题库 AI 讲解：
+// GET 绝不为 c_* 题返回共享缓存，POST 只为题目主人生成且不写共享缓存，其他档案在 JSON 与 SSE
+// 两条路径都得到 404。
+func TestBlogQuizV2CustomBankAIExplainProfileScopeOverHTTP(t *testing.T) {
+	quizGateLimiter.reset()
+	quizAIExplainLimiter.reset()
+	quizQuestionAILimiter.reset()
+	t.Cleanup(func() {
+		quizGateLimiter.reset()
+		quizAIExplainLimiter.reset()
+		quizQuestionAILimiter.reset()
+	})
+
+	bankPath := filepath.Join(t.TempDir(), "quiz-bank.sqlite3")
+	quizTestSeedBank(t, bankPath)
+
+	var upstream int32
+	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		atomic.AddInt32(&upstream, 1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"自定义题库讲解正文"}}]}`+"\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer mockAI.Close()
+
+	gin.SetMode(gin.TestMode)
+	share := new(mocks.MockShareService)
+	share.On("GetBlogNav", mock.Anything, mock.Anything).Return(nil, nil)
+	svcs := &app.Services{ShareService: share}
+	container := app.NewTestApp(svcs)
+	enabled := true
+	limit := 3
+	selfVerify := false
+	container.Config().Blog.Enabled = &enabled
+	container.Config().Blog.QuizPassphrases = []string{quizTestPassphrase, "second-pass"}
+	container.Config().Blog.QuizBankPath = bankPath
+	container.Config().Blog.QuizUserDBPath = filepath.Join(t.TempDir(), "quiz-user.sqlite3")
+	container.Config().Blog.QuizCustomBankLimit = &limit
+	container.Config().Blog.QuizAISelfVerify = &selfVerify
+	aiOn := true
+	container.Config().AI = config.AISettings{
+		Enabled: &aiOn,
+		Routes: []config.AIRouteSetting{
+			{Name: "custom-explain-mock", BaseURL: mockAI.URL, APIKey: "sk-test", Model: "deepseek-chat"},
+		},
+	}
+	svc := service.NewQuizV2Service(&container.Config().Blog, "quiz-test-secret", zap.NewNop())
+	t.Cleanup(func() { _ = svc.Close() })
+	svcs.QuizV2Service = svc
+	r := gin.New()
+	registerBlogQuizV2APIRoutes(r, container)
+
+	auth1 := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"`+quizTestPassphrase+`"}`, nil)
+	if auth1.Code != http.StatusOK {
+		t.Fatalf("auth1 = %d: %s", auth1.Code, auth1.Body.String())
+	}
+	cookie1 := quizSessionCookie(t, auth1)
+	auth2 := quizDo(r, http.MethodPost, "/api/blog/quiz/auth", `{"passphrase":"second-pass"}`, nil)
+	if auth2.Code != http.StatusOK {
+		t.Fatalf("auth2 = %d: %s", auth2.Code, auth2.Body.String())
+	}
+	cookie2 := quizSessionCookie(t, auth2)
+
+	prevRec := quizDo(r, http.MethodPost, "/api/blog/quiz/custom-banks/preview",
+		`{"source":"text","name":"私有题库","rawText":"1. 自定义题一？\nA. 甲\nB. 乙\n答案：A\n\n2. 自定义题二？\nA. 甲\nB. 乙\n答案：B\n"}`, cookie1)
+	if prevRec.Code != http.StatusOK {
+		t.Fatalf("preview = %d: %s", prevRec.Code, prevRec.Body.String())
+	}
+	var prev dto.QuizCustomImportPreviewResp
+	if err := json.Unmarshal(prevRec.Body.Bytes(), &prev); err != nil {
+		t.Fatalf("decode preview: %v", err)
+	}
+	commitRec := quizDo(r, http.MethodPost, "/api/blog/quiz/custom-banks/import",
+		`{"previewToken":"`+prev.PreviewToken+`","name":"私有题库"}`, cookie1)
+	if commitRec.Code != http.StatusOK {
+		t.Fatalf("commit = %d: %s", commitRec.Code, commitRec.Body.String())
+	}
+	var committed dto.QuizCustomImportCommitResp
+	if err := json.Unmarshal(commitRec.Body.Bytes(), &committed); err != nil {
+		t.Fatalf("decode commit: %v", err)
+	}
+	qPageRec := quizDo(r, http.MethodGet, "/api/blog/quiz/questions?bank="+committed.Bank.BankKey, "", cookie1)
+	var qPage dto.QuizQuestionsResp
+	if err := json.Unmarshal(qPageRec.Body.Bytes(), &qPage); err != nil {
+		t.Fatalf("decode custom questions: %v", err)
+	}
+	if len(qPage.Questions) != 2 {
+		t.Fatalf("custom questions len = %d, want 2", len(qPage.Questions))
+	}
+	customQID := qPage.Questions[0].QID
+	if !strings.HasPrefix(customQID, "c_") {
+		t.Fatalf("custom qid = %q, want c_ prefix", customQID)
+	}
+
+	for _, ck := range []*http.Cookie{cookie1, cookie2} {
+		rec := quizDo(r, http.MethodGet, "/api/blog/quiz/questions/ai-explain?qid="+customQID, "", ck)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET custom ai-explain = %d: %s", rec.Code, rec.Body.String())
+		}
+		var miss struct {
+			QID     string `json:"qid"`
+			Cached  bool   `json:"cached"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &miss); err != nil {
+			t.Fatalf("decode custom GET miss: %v", err)
+		}
+		if miss.QID != customQID || miss.Cached || miss.Content != "" {
+			t.Fatalf("custom GET ai-explain = %+v, want cached=false without content", miss)
+		}
+	}
+
+	postRec := quizDo(r, http.MethodPost, "/api/blog/quiz/questions/ai-explain",
+		`{"qid":"`+customQID+`"}`, cookie1)
+	if postRec.Code != http.StatusOK {
+		t.Fatalf("POST custom ai-explain = %d: %s", postRec.Code, postRec.Body.String())
+	}
+	var explained dto.QuizQuestionAIExplainResp
+	if err := json.Unmarshal(postRec.Body.Bytes(), &explained); err != nil {
+		t.Fatalf("decode custom explain: %v", err)
+	}
+	if explained.Content != "自定义题库讲解正文" || explained.Cached || explained.QID != customQID {
+		t.Fatalf("custom explain = %+v", explained)
+	}
+	if atomic.LoadInt32(&upstream) != 1 {
+		t.Fatalf("custom explain upstream calls = %d, want 1", upstream)
+	}
+
+	streamRec := quizDo(r, http.MethodPost, "/api/blog/quiz/questions/ai-explain?stream=1",
+		`{"qid":"`+customQID+`"}`, cookie1)
+	if streamRec.Code != http.StatusOK {
+		t.Fatalf("stream custom ai-explain = %d: %s", streamRec.Code, streamRec.Body.String())
+	}
+	if !strings.Contains(streamRec.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("stream custom ai-explain content type = %q", streamRec.Header().Get("Content-Type"))
+	}
+	if body := streamRec.Body.String(); !strings.Contains(body, `"type":"done"`) || !strings.Contains(body, "自定义题库讲解正文") {
+		t.Fatalf("stream custom ai-explain body = %s", body)
+	}
+	if atomic.LoadInt32(&upstream) != 2 {
+		t.Fatalf("stream custom explain upstream calls = %d, want 2", upstream)
+	}
+
+	quizAIExplainLimiter.reset()
+	for _, query := range []string{"", "?stream=1"} {
+		rec := quizDo(r, http.MethodPost, "/api/blog/quiz/questions/ai-explain"+query,
+			`{"qid":"`+customQID+`"}`, cookie2)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("foreign custom ai-explain%s = %d, want 404: %s", query, rec.Code, rec.Body.String())
+		}
+	}
+	if atomic.LoadInt32(&upstream) != 2 {
+		t.Fatalf("foreign profile must not call upstream: calls = %d, want 2", upstream)
 	}
 }

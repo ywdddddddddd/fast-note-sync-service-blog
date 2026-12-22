@@ -212,20 +212,13 @@ func renderCallout(ctype, fold, title, body string, render func(string) string) 
 		title = presentation.label
 	}
 
-	// Obsidian's "-" means "collapsed by default", "+" means "expanded". Both render as a
-	// native <details> element so the toggle works without JavaScript.
+	// Body folding is disabled on the blog: the "+"/"-" markers are still stripped from the
+	// title by the parser so they never leak into the visible label, but every callout renders
+	// fully open with plain body HTML — no <details>/<summary> wrapper.
 	//
-	// The two facts are tracked separately on purpose: an earlier version used the presence of
-	// the " open" attribute as the "is foldable" test, which silently dropped the collapsed
-	// form — the most common one — because its attribute string is empty by construction.
-	//
-	// Obsidian 的 "-" 表示默认折叠，"+" 表示默认展开。两者都渲染为原生 <details> 元素，
-	// 因此开关无需 JavaScript 即可工作。
-	//
-	// 这两个事实刻意分开记录：早先的版本用 " open" 属性是否存在来充当「是否可折叠」的判断，
-	// 结果静默丢掉了折叠形态（也是最常见的那种）—— 因为它的属性串按构造就是空的。
-	foldable := fold == "+" || fold == "-"
-	foldOpen := fold == "+"
+	// 博客正文禁止折叠：解析器仍会剥掉 "+"/"-" 标记，避免它们漏进可见标题；
+	// 但每个 callout 都直接渲染完整正文，不再包 <details>/<summary>。
+	_ = fold
 
 	bodyHTML := strings.TrimSpace(render(body))
 
@@ -238,20 +231,7 @@ func renderCallout(ctype, fold, title, body string, render func(string) string) 
 	b.WriteString("\n")
 	b.WriteString(`<div class="callout-body">`)
 	b.WriteString("\n")
-	if foldable {
-		b.WriteString("<details")
-		if foldOpen {
-			b.WriteString(" open")
-		}
-		b.WriteString("><summary>")
-		b.WriteString(calloutHTMLReplacer.Replace(title))
-		b.WriteString("</summary>")
-		b.WriteString("\n")
-		b.WriteString(bodyHTML)
-		b.WriteString("\n</details>")
-	} else {
-		b.WriteString(bodyHTML)
-	}
+	b.WriteString(bodyHTML)
 	b.WriteString("\n</div>\n</div>")
 	return b.String()
 }

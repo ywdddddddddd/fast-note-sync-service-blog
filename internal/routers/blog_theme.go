@@ -1,4 +1,4 @@
-﻿package routers
+package routers
 
 // Blog theme: the design language of the native share page, re-expressed as plain CSS.
 //
@@ -779,7 +779,7 @@ html.wheel-open,html.wheel-open body{overflow:hidden}
    脚本未执行时不显示：一枚不接线的箭头比没有箭头更糟——
    读者会一直点它，而子树永远打不开。 */
 .toc-grp{position:relative}
-.toc-grp.has-sub>.toc-h2{padding-right:1.9rem}
+.toc-grp.has-sub>.toc-h2,.toc-grp.has-sub>.toc-h3,.toc-grp.has-sub>.toc-h4{padding-right:1.9rem}
 .toc-fold{
   display:none;
   position:absolute;top:.18rem;right:.15rem;z-index:2;
@@ -797,21 +797,39 @@ html.wheel-open,html.wheel-open body{overflow:hidden}
 .toc-fold:focus-visible{outline:2px solid var(--primary);outline-offset:1px}
 /* 展开时箭头向下，收起时向右。用 rotate 而不是换图标：两个状态是同一个形状的两种朝向。 */
 .toc-grp.is-open>.toc-fold svg{transform:rotate(90deg)}
-/* 子树：默认展开（短大纲），data-toc-fold 的长大纲默认收起。
+/* 子树：默认展开（无子级），有子级的大纲由 data-toc-fold 默认收起。
    收起用 display:none 而不是 max-height 过渡：目录的折叠是「一下子少掉十几行」，
    中间态只会让滚动高亮的测量拿到一堆半高盒子；而胶囊与抽屉要的是连续动作，两者不是一回事。
 
    状态只看组自己有没有 .is-open，不再看容器的 data-toc-fold：
-   模板在短大纲上给每一组预先写了 .is-open，因此同一个折叠箭在两种大纲上都能用——
-   若只认 data-toc-fold，短大纲上那枚箭就变成一个点了没反应的按钮。
+   模板在没有子级的大纲上给每一组预先写了 .is-open，因此同一个折叠箭在两种大纲上都能用——
+   若只认 data-toc-fold，无子级大纲上那枚箭就变成一个点了没反应的按钮。
 
    收起只在脚本就绪（data-toc-ready）时生效，不区分长短大纲：
-   短大纲的每一组由模板预先写成 .is-open，因此它们一开始就是展开的，
+   无子级大纲的每一组由模板预先写成 .is-open，因此它们一开始就是展开的，
    而那枚折叠箭在两种大纲上都能真的收起来。
    没有 JavaScript 时全部展开：一份默认折叠、却无法展开的大纲，
    等于把长讲义的后半段从目录里删掉。 */
 .toc-sub{overflow:hidden}
 .toc[data-toc-ready="1"] .toc-grp:not(.is-open)>.toc-sub{display:none}
+/* 三层目录：h3 组与 h4 组用 --depth 递增缩进，样式仍只有一套。
+
+   缩进用一条自定义属性而不是逐层写 padding：模板是递归的，层数由文章决定，
+   而 CSS 不应为一个已知的最大深度写死若干条规则。上限是 2 级——再深下去，
+   每一行只剩几个字宽，而中文标题被挤成竖排就完全读不了了。
+
+   Three levels of outline, indented with one custom property instead of one rule per depth:
+   the template is recursive and the depth is decided by the article. Capped at 2, because
+   deeper than that every row is a few characters wide and a Chinese heading starts to read
+   vertically. */
+.toc-sub>.toc-grp{--depth:1}
+.toc-sub .toc-sub>.toc-grp{--depth:2}
+.toc-sub>.toc-grp>.toc-h3,.toc-sub>.toc-grp>.toc-h4{
+  padding-left:calc(.55rem + var(--depth,1) * .6rem);
+}
+.toc-sub .toc-grp.has-sub>.toc-h3,.toc-sub .toc-grp.has-sub>.toc-h4{padding-right:1.9rem}
+/* 嵌套的折叠箭贴在它自己那一行的右侧，而不是跟着外层的绝对定位跑。 */
+.toc-sub .toc-grp{position:relative}
 @media (prefers-reduced-motion:reduce){
   .toc-fold svg{transition:none}
 }
@@ -873,28 +891,6 @@ html.wheel-open,html.wheel-open body{overflow:hidden}
   color:color-mix(in srgb,var(--foreground) 84%,transparent);
 }
 .post-body .post-refs-card li a{font-weight:500}
-/* 折叠：只留前 6 条。渐变提示「下面还有」，而不是硬切一刀。 */
-.post-refs-card.is-folded ol>*:nth-child(n+7),
-.post-refs-card.is-folded ul>*:nth-child(n+7){display:none}
-.post-refs-card.is-folded ol,
-.post-refs-card.is-folded ul{
-  -webkit-mask-image:linear-gradient(#000 72%,transparent 100%);
-  mask-image:linear-gradient(#000 72%,transparent 100%);
-}
-.refs-more{
-  display:flex;align-items:center;justify-content:center;gap:.35rem;
-  width:100%;min-height:44px;margin:.7rem 0 0;
-  border:1px solid var(--border);border-radius:.6rem;
-  background:color-mix(in srgb,var(--card) 70%,transparent);
-  color:var(--muted-foreground);cursor:pointer;
-  font-family:inherit;font-size:.8125rem;font-weight:600;
-  transition:color .16s ease,background-color .16s ease;
-}
-.refs-more:hover{color:var(--foreground);background:var(--card)}
-.refs-more:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
-.refs-more::after{content:"▾";font-size:.7em;opacity:.7;transition:transform .2s ease}
-.post-refs-card:not(.is-folded) .refs-more::after{transform:rotate(180deg)}
-@media (prefers-reduced-motion:reduce){.refs-more::after{transition:none}}
 .post-body{font-size:1rem}
 /* 标题六级：字号严格递减，且最小一级 h6(17px) 仍大于正文(16px) 与表格(14px)。
    此前 h1/h2 合用一档(1.25rem)、h4 与正文同号(1rem)，而 h5/h6 完全没有定义，
@@ -954,6 +950,24 @@ html.wheel-open,html.wheel-open body{overflow:hidden}
 .post-body table{
   display:table;width:max-content;min-width:100%;
   border-collapse:collapse;margin:1rem 0;font-size:.875rem;
+}
+/* 表格折行模式（.table-fit，脚本按列数决定）：
+
+   width:max-content 让宽表保持对照、代价是一定要横滚；但一张两列、三列的小表
+   在手机上横滚是对读者的惩罚：内容本来就放得下，却被 min-width:6rem 推出去。
+   .table-fit 把表格交回正常流式布局，单元格允许折行，于是同一屏就能读完。
+   列数达到 8~10 的对照表不会进入这个枚举——那些表折成单字竖排比横滚难读得多。
+
+   The wrap mode the script turns on when a table is narrow enough to fit: the table returns to
+   normal table layout and cells may wrap. A two- or three-column table that has to be scrolled
+   horizontally on a phone is a punishment, since its content does fit. Wide comparison tables
+   (8–10 columns) never get this class: wrapping those into one-character columns is worse. */
+.post-body table.table-fit{
+  width:100%;min-width:0;
+  white-space:normal;overflow-wrap:anywhere;
+}
+.post-body table.table-fit th,.post-body table.table-fit td{
+  min-width:0;word-break:break-word;
 }
 /* 未包裹的表格（没有 JavaScript 时）限宽在正文栏内：
    width:max-content 会让宽表溢出卡片，而 html 的 overflow-x:clip 会把右侧列直接裁掉。
@@ -1068,6 +1082,28 @@ html.wheel-open,html.wheel-open body{overflow:hidden}
   box-shadow:inset 0 -1px 0 var(--border);
 }
 .table-full-body td img,.table-full-body th img{max-width:100%;height:auto;display:block;margin:.3rem 0}
+/* 全屏层里的折行开关：桌面端一屏看图比美观重要，但一张 10 列对照表在 1440px 上
+   依旧放不下，那时需要一键把所有单元格折开——横滚到底与逐列比对是两个不同的任务。
+   窄屏默认就是折行态（脚本按 860px 阈值先加上 .is-wrap），因为那里横滚几乎不可用。
+
+   The wrap toggle inside the fullscreen layer. On a desktop a single screen of the comparison is
+   what matters, but a ten-column table still does not fit 1440px; then one tap must let every
+   cell wrap, because "scroll to the end" and "compare columns" are different tasks. On narrow
+   screens the script starts in wrap mode, where horizontal scrolling is nearly unusable. */
+.table-full-wrap{
+  display:inline-flex;align-items:center;gap:.35rem;
+  min-height:44px;padding:.25rem .7rem;margin-right:auto;
+  border:1px solid var(--border);border-radius:.55rem;
+  background:transparent;color:var(--muted-foreground);cursor:pointer;
+  font-family:inherit;font-size:.75rem;font-weight:600;letter-spacing:.02em;
+}
+.table-full-wrap:hover{color:var(--foreground);background:var(--muted)}
+.table-full-wrap:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.table-full-wrap[aria-pressed="true"]{color:var(--foreground);background:var(--muted)}
+.table-full-body.is-wrap table{width:100%;min-width:0;white-space:normal;overflow-wrap:anywhere}
+.table-full-body.is-wrap th,.table-full-body.is-wrap td{min-width:0;word-break:break-word}
+.table-full-head{gap:.6rem}
+.table-full-title{margin-right:auto}
 html.table-full-open{overflow:hidden}
 @media (max-width:860px){
   .table-full-layer{padding:0}
@@ -1477,11 +1513,13 @@ svg:not(.graph-svg) .g-node:hover text{opacity:1}
   /* 页面笔记同样把问答搬进胶囊，顶部那颗圆钮退场；底部留白一并加够。 */
   body.is-page .ask-fab{display:none}
 
-  /* 问道面板打开时，底部胶囊整条退场。
-     它在面板里没有任何用途，而移动端实测它正压在输入框上（图1）。
-     用 transform + opacity 而不是 display:none：display 会让它在关闭瞬间跳回来，
-     而这里需要它「收下去」再「升回来」。 */
-  html.ask-open .dock{
+  /* 问道与底部抽屉（本页目录 / 全局目录 / 首页动态）打开时，底部胶囊整条退场：
+     它在抽屉打开期间不仅无用，还会压住目录抽屉下半部的条目（实测 390px 遮挡第 6/7 节）；
+     关闭抽屉可通过遮罩点击、拖拉顶部抓手、点选条目或 Esc 完成。 */
+  html.ask-open .dock,
+  body.drawer-toc .dock,
+  body.drawer-nav .dock,
+  body.drawer-live .dock{
     opacity:0;pointer-events:none;
     transform:translateX(-50%) translateY(140%);
     transition:opacity .2s ease,transform .32s cubic-bezier(.4,0,.9,.4);
@@ -1534,8 +1572,25 @@ svg:not(.graph-svg) .g-node:hover text{opacity:1}
 /* ── Callouts / Admonitions（服务端渲染，无 JS 依赖）────────────────── */
 /* 色系刻意只有四族：中性（note）、提示（tip）、警示（warn）、危险（danger）。
    博客调色板是暖灰加少量强调色，每多一种色相都会让页面显得更廉价。 */
-.callout{margin:1.1rem 0;border:1px solid var(--border);border-radius:.75rem;overflow:hidden;
-  background:color-mix(in srgb,var(--muted) 30%,transparent)}
+.callout{--callout-bg:color-mix(in srgb,var(--muted) 30%,transparent);
+  margin:1.1rem 0;border:1px solid var(--border);border-radius:.75rem;overflow:hidden;
+  background:var(--callout-bg)}
+/* 卡片里的表格滚动阴影必须用卡片自己的底色。
+
+   默认阴影从 var(--card) 渐隐到透明，那是正文卡片的底；把同一张表放进 callout，
+   底色变成了一个半透明叠色，阴影于是比周围更亮/更暗，看起来像一条脏边。
+   用 --callout-bg 把两者绑在一起：卡片底色改了，阴影自动跟着改，不会再走散。
+
+   A table's scroll shadow inside a callout has to fade out of the callout's own background.
+   The default fades out of var(--card), which is the article card's colour: inside a callout the
+   surface is an overlay, so the shadow reads as a dirty edge. Binding both to
+   --callout-bg means a change to either one carries the other along. */
+.callout .table-wrap-outer::before{
+  background:linear-gradient(90deg,var(--callout-bg),transparent);
+}
+.callout .table-wrap-outer::after{
+  background:linear-gradient(270deg,var(--callout-bg),transparent);
+}
 .callout-head{display:flex;align-items:baseline;gap:.5rem;padding:.6rem .85rem;
   border-bottom:1px solid var(--border);background:color-mix(in srgb,var(--muted) 45%,transparent)}
 .callout-ico{display:inline-flex;align-items:center;justify-content:center;width:1.05rem;height:1.05rem;
@@ -1674,6 +1729,31 @@ mjx-container[display="true"]{margin:.9rem 0}
    尺寸由布局决定的图形会在稳定过程中不断改变高度,那看起来像页面在抖。 */
 #graph-canvas{height:18rem}
 #graph-canvas .graph-svg{display:block;width:100%;height:100%;touch-action:none}
+/* Canvas 渲染（触控设备）。盒子规则与 .graph-svg 逐条对齐：引擎在手机上换成 2D canvas、
+   在电脑上继续用 SVG，两个元素的尺寸必须一致，否则同一页在两种设备上会得到两个高度。
+   touch-action:none 同样是硬要求——手指在图谱上滑动不该把后面的抽屉一起拖着滚。 */
+#graph-canvas .graph-canvas,.graphlayer-host .graph-canvas,.gs-stage .graph-canvas{
+  display:block;width:100%;height:100%;touch-action:none;
+  user-select:none;-webkit-user-select:none}
+/* 角落的「复位视图」。它是 canvas 上唯一的常驻控件：手势能平移、能捏合，但一条走丢的视口
+   没有别的路回来。40px 的圆、半透明磨砂，压在右下角——顶部那一条留给回顶按钮与顶栏。
+   阴影用带透明度的十六进制（#0000001a），不用 rgba 写法。 */
+.graph-reset{
+  position:absolute;z-index:3;right:.6rem;bottom:.6rem;
+  display:inline-flex;align-items:center;justify-content:center;
+  width:40px;height:40px;border-radius:50%;padding:0;
+  border:1px solid var(--border);
+  background:color-mix(in srgb,var(--card) 72%,transparent);
+  -webkit-backdrop-filter:blur(12px) saturate(1.3);backdrop-filter:blur(12px) saturate(1.3);
+  box-shadow:0 4px 16px #0000001a;
+  color:var(--muted-foreground);cursor:pointer;
+  transition:color .16s ease,background-color .16s ease,transform .2s cubic-bezier(.22,1,.36,1)}
+.graph-reset:hover,.graph-reset:focus-visible{color:var(--foreground);background:var(--card)}
+.graph-reset:active{transform:scale(.94)}
+.graph-reset svg{width:15px;height:15px}
+/* 40px 的圆不足 44px 的触控下限，热区向外扩 4px 补上。 */
+.graph-reset::after{content:"";position:absolute;inset:-4px;border-radius:50%}
+@media (prefers-reduced-motion:reduce){.graph-reset{transition:none}}
 /* 可拖动的节点给出抓取光标 —— 这是这张图「可交互」唯一的静态提示。 */
 .graph-svg .g-node{cursor:grab}
 .graph-svg .g-node.is-dragging{cursor:grabbing}
@@ -2516,8 +2596,7 @@ html.ask-inline .ask-fab{display:none}
 }
 
 .stats .stat,
-.list .item,
-.rail>.panel{
+.list .item{
   /* both：起始帧在动画开始前就应用，避免元素先以最终状态出现再跳回起点。 */
   animation:fns-rise .52s cubic-bezier(.22,1,.36,1) both;
 }
@@ -2548,18 +2627,17 @@ html.ask-inline .ask-fab{display:none}
 /* 第 13 条起：与第 12 条同时，不再递增。见上方关于上限的说明。 */
 .list .item:nth-child(n+13){animation-delay:798ms}
 
-/* 侧栏：左栏与右栏各一张卡，最后入场。 */
-.aside>.panel:nth-child(1),.rail>.panel:nth-child(1){animation-delay:300ms}
-.aside>.panel:nth-child(2),.rail>.panel:nth-child(2){animation-delay:400ms}
-.aside>.panel:nth-child(3),.rail>.panel:nth-child(3){animation-delay:500ms}
+/* 侧栏：左栏各一张卡，最后入场；右栏（.rail>.panel）首屏立即可见，不做延迟入场。 */
+.aside>.panel:nth-child(1){animation-delay:300ms}
+.aside>.panel:nth-child(2){animation-delay:400ms}
+.aside>.panel:nth-child(3){animation-delay:500ms}
 
 /* 减少动效：不滑入，直接呈现。
    这不是"把时长调到 0"就够的 —— animation:both 会让元素在起点停住一小会儿，
    而那一下空白本身就是一次闪烁。 */
 @media (prefers-reduced-motion:reduce){
   .stats .stat,
-  .list .item,
-  .rail>.panel{animation:none}
+  .list .item{animation:none}
 }
 
 /* ── 首页环境粒子场 ─────────────────────────────────────────────────── */
@@ -2928,28 +3006,62 @@ a.sib:hover{background:color-mix(in srgb,var(--muted) 55%,transparent)}
 }
 
 /* ── 飞行动画遮罩 ──────────────────────────────────────────────────── */
-/* 全屏黑底与样例页面同色（#02030a）。遮罩本身可点击，点击即跳过；
-   艺术字不接收指针事件，避免它挡住「点击画面」这一整块命中区域。 */
+/* 全屏底色跟随主题（--background），加载圈与文字使用 --foreground / --muted-foreground，
+   因此在浅色与暗色主题下都清晰可读。3D 场景就绪后加载层淡出（is-3d-ready），
+   露出画布；遮罩本身可点击跳过，右上角另有显式的「跳过」按钮。 */
 .warp-flight{
   position:fixed;inset:0;z-index:9999;
-  background:#02030a;opacity:0;transition:opacity .25s ease;
+  background:var(--background);color:var(--foreground);
+  opacity:0;transition:opacity .25s ease;
   cursor:pointer;overflow:hidden;
 }
 .warp-flight[hidden]{display:none}
 .warp-flight.is-on{opacity:1}
-.warp-flight-stage{position:absolute;inset:0}
-.warp-flight-stage canvas{display:block;width:100%;height:100%}
-.warp-flight-title{
-  position:absolute;left:50%;bottom:11vh;transform:translateX(-50%);
-  width:min(92vw,52rem);text-align:center;
-  font-family:"Consolas","SFMono-Regular",monospace;
-  font-size:clamp(.875rem,2.4vw,1.25rem);
-  letter-spacing:.18em;line-height:1.6;
-  color:#7fdcff;
-  text-shadow:0 0 18px rgba(127,220,255,.55),0 0 42px rgba(64,150,220,.35);
-  pointer-events:none;user-select:none;
+.warp-flight-wait{
+  position:absolute;z-index:2;inset:0;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.85rem;
+  padding:1.5rem;text-align:center;pointer-events:none;
+  transition:opacity .3s ease;
 }
+.warp-flight.is-3d-ready .warp-flight-wait{opacity:0;pointer-events:none}
+.warp-flight-spin{
+  width:28px;height:28px;border-radius:50%;
+  border:1.5px solid color-mix(in srgb,var(--foreground) 18%,transparent);
+  border-top-color:var(--foreground);
+  animation:fns-warp-spin .8s linear infinite;
+}
+@keyframes fns-warp-spin{to{transform:rotate(360deg)}}
+.warp-flight-meta{display:flex;flex-direction:column;gap:.25rem}
+.warp-flight-label{font-size:.8125rem;letter-spacing:.06em;color:var(--muted-foreground)}
+.warp-flight-target{font-size:.9375rem;font-weight:600;color:var(--foreground);word-break:break-all}
+/* 舞台里可能同时存在两块画布：Canvas2D 兜底在下、WebGL 在上（或反过来）。
+   两块都必须绝对定位，否则它们会按块级流上下排开，只露出上半块。 */
+.warp-flight-stage{position:absolute;inset:0;overflow:hidden}
+.warp-flight-stage canvas{position:absolute;inset:0;display:block;width:100%;height:100%}
+/* 右上角「跳过」。遮罩本身可点，但「点一下画面」不是所有人都敢试的动作：
+   这枚按钮把出口说出来，也给键盘用户一个可聚焦的目标。
+   自适应磨砂胶囊：在浅色/暗色页面底色与深色 3D 海面上都能读清。 */
+.warp-flight-skip{
+  position:absolute;z-index:3;
+  top:calc(1rem + env(safe-area-inset-top,0px));
+  right:calc(1rem + env(safe-area-inset-right,0px));
+  display:inline-flex;align-items:center;justify-content:center;
+  min-height:44px;padding:0 1.05rem;
+  border:1px solid var(--border);border-radius:999px;
+  background:color-mix(in srgb,var(--card) 84%,transparent);
+  -webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);
+  color:var(--foreground);font:inherit;font-size:.8125rem;letter-spacing:.08em;
+  cursor:pointer;pointer-events:auto;
+  transition:background-color .16s ease,border-color .16s ease,opacity .16s ease;
+}
+.warp-flight-skip:hover,.warp-flight-skip:focus-visible{
+  background:var(--card);border-color:color-mix(in srgb,var(--foreground) 28%,var(--border));
+}
+.warp-flight-skip:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
 html.warp-flight-lock,body.warp-flight-lock{overflow:hidden}
+@media (prefers-reduced-motion:reduce){
+  .warp-flight-spin{animation:none}
+}
 
 
 /* ── 三个排版容器 ──────────────────────────────────────────────────── */
@@ -4081,6 +4193,39 @@ html.dark .post-card:hover .cover{opacity:.62}
 .cover-loading::after{transform:rotate(45deg)}
 @keyframes coverSpin{100%{transform:rotate(1turn)}}
 .post-card.is-cover-ready .cover-loading{opacity:0}
+/* WebGL 网点加载层（站主 2026-12-16 的设计稿）。
+
+   它完全复用 .post-card .cover 的几何：右侧 60% 宽、16px 圆角、同一条左起渐隐遮罩。
+   这不是偷懒，而是为了在加载层与图片之间做「零位移交接」：覆盖物与被覆盖物的形状完全一致，
+   淡出时不会看到任何一圈位移。
+
+   两层永远只共用一个就绪状态 .is-cover-ready：图片自己的 load 事件与加载动效的完成都会加上它，
+   因此老的加载圈与新的网点层同时退场，不会出现两个加载指示打架。 */
+.cover-gl{
+  position:absolute;inset-block-start:0;inset-inline-end:0;z-index:1;
+  height:100%;width:60%;border-radius:16px;pointer-events:none;
+  -webkit-mask-image:linear-gradient(90deg,transparent 0,rgba(0,0,0,.15) 30%,#000 72%);
+  mask-image:linear-gradient(90deg,transparent 0,rgba(0,0,0,.15) 30%,#000 72%);
+  opacity:1;transition:opacity .3s ease;
+}
+.post-card.is-cover-ready .cover-gl{opacity:0}
+/* 正文插图：外层按原图 width/height 算 aspect-ratio，图未落地时盒子已经有正确高度，
+   因此加载动效不会引发布局跳动（零 CLS）。img 本体始终留在 DOM 里：
+   灯箱要求 target.tagName === 'IMG'，打印也靠它。 */
+.img-gl{display:block;position:relative;width:100%;margin:1.1rem 0;overflow:hidden;border-radius:.6rem}
+.img-gl>img{display:block;width:100%;height:auto;margin:0;border-radius:inherit}
+.img-gl>canvas{
+  position:absolute;inset:0;width:100%;height:100%;
+  pointer-events:none;transition:opacity .3s ease;
+}
+.img-gl.is-ready>canvas{opacity:0}
+/* 打印：网点层是屏幕上的过渡态，纸上不该出现；图片本体照常打印。 */
+@media print{
+  .cover-gl,.img-gl>canvas{display:none!important}
+}
+@media (prefers-reduced-motion:reduce){
+  .cover-gl,.img-gl>canvas{transition:none}
+}
 @media (prefers-reduced-motion:reduce){
   .cover-loading{animation:none}
 }
@@ -4762,101 +4907,70 @@ body.is-post .rail.is-spring,.graph-panel.is-spring{transition:none!important}
    以及 img 的 multiply（图案边缘不再是贴上去的一块）。
    所以这里不再有 invert，也没有按主题分叉 —— 分叉本身就是上一版出问题的地方。 */
 
-/* 阅读进度环。它同时是回到顶部按钮：一个只负责汇报的环，加上可点击之后就成了读者真能用的控件，
-   而一个控件就是一个要瞄准的目标。
-   位置：右下角两个浮动件必须互不接触。实测 4.6rem 时环的底边在 834，而文章页图谱入口的顶边在 831 ——
-   叠了 3px，且环的 z-index 62 压在入口的 41 之上，于是那个入口的上沿被一条白边盖住。
-   抬到 6rem 之后两者留出 27px 的空隙。
-   注意：861px 以上这个环已被 .read-bar 取代而隐藏，它现在只服务移动端。 */
-/* 阅读进度环（兼回顶）。
-   ===== 移动端（站主 2026-12-05 定稿）=====
-   居中、48px、半透明、带动效，且「隐藏-唤醒」：下滚退场、上滚或点屏幕底部窄带时唤醒。
-   居中是因为靠右会切掉行尾的几个字；排在胶囊正上方（间隔 0.6rem）所以两者永不接触。
-   半透明用 55% 卡面 + 14px 磨砂：它压着正文，太实会读成一块补丁。
-   唤醒动效与胶囊同一套（见 blogDockAwayJS）：升起带一点过冲，读起来是「被叫回来的」。
+/* 回顶按钮：顶部正中央的一枚向上箭头（站主 2026-12-14 定稿）。
 
-   ===== 桌面（>860px）=====
-   进度环隐藏，回顶改由 #fns-top 承担：右下角一枚 40px 的圆钮，同一套材质与让位规则。
-   桌面没有胶囊，所以它的出现条件只看滚动方向（y>600 出现，下滚隐藏，上滚回来）。
+   ===== 为什么在顶部 =====
+   它原来在右下角，移动端另有一枚圆形进度环排在底部胶囊正上方——那枚环正好压着正文最后一行字，
+   而「读了多少」对读者远没有「回到顶部」有用。两个旧控件都撤掉，只留这一枚，位置改到顶部正中央：
+   拇指不必伸到屏幕底部，目光也不必离开正在读的那一行。
 
-   两者共用一个信号：胶囊派发的 fns:dock-away。 */
-.read-prog{
-  --rp-size:48px;
-  --dock-gap:0.6rem;
-  position:fixed;left:50%;z-index:62;
-  bottom:calc(1.05rem + env(safe-area-inset-bottom,0px) + 50px + var(--dock-gap));
-  width:var(--rp-size);height:var(--rp-size);border-radius:50%;
+   ===== 位置 =====
+   移动端：安全区下方 .55rem，落在左上角图谱与右上角提问之间，三者互不接触。
+   桌面：吸顶顶栏 .topbar 正下方约 12px（4.85rem），绝不压住顶栏的导航链接与站名。
+
+   ===== 材质 =====
+   58% 卡面 + 14px 磨砂：它浮在正文上方，太实会读成一块补丁。
+   阴影用带透明度的十六进制（#0000001a），不用 rgba 写法——本文件的既有标准。
+
+   ===== 三态 =====
+   出现（is-on）、让位（is-on.is-away）、悬停/聚焦（清晰）。
+
+   让位只降不透明度：它绝不能隐藏、绝不能 pointer-events:none、也绝不能上移——
+   线上实测过一版 translate(-50%,-12px) 加 opacity:0，结果下滑之后按钮不但隐身，
+   还因 pointer-events:none 而根本点不到（Playwright 报 ELEMENT_OCCLUDED），
+   而 -12px 又把它推进了顶栏里。读者在 y>260 期间必须始终能按到它。 */
+.to-top{
+  display:inline-flex;
+  position:fixed;left:50%;top:calc(.55rem + env(safe-area-inset-top,0px));z-index:62;
+  width:40px;height:40px;border-radius:50%;
   border:1px solid var(--border);
-  /* 半透明：压着正文的一枚圆钮不该读成一块补丁。55% 卡面 + 14px 磨砂，
-     既让下面一行字透出来，也让环本身保持可读。 */
-  background:color-mix(in srgb,var(--card) 55%,transparent);
-  -webkit-backdrop-filter:blur(14px) saturate(1.4);
-  backdrop-filter:blur(14px) saturate(1.4);
-  box-shadow:0 6px 24px rgba(0,0,0,.10),inset 0 1px 0 rgba(255,255,255,.45);
-  display:flex;align-items:center;justify-content:center;cursor:pointer;
-  color:var(--foreground);
-  /* 三件事各有自己的过渡：出现（is-on）、让位（is-away）、唤醒（is-woken）。
-     写在一起而不是拆开，是因为它们永远同时发生，拆开会让某一次只动一半。 */
+  background:color-mix(in srgb,var(--card) 58%,transparent);
+  -webkit-backdrop-filter:blur(14px) saturate(1.4);backdrop-filter:blur(14px) saturate(1.4);
+  box-shadow:0 6px 24px #0000001a,inset 0 1px 0 #ffffff73;
+  align-items:center;justify-content:center;cursor:pointer;
+  color:var(--muted-foreground);
   opacity:0;pointer-events:none;
-  transform:translate(-50%,8px) scale(.94);
+  transform:translate(-50%,-8px) scale(.92);
   transition:opacity .26s cubic-bezier(.22,1,.36,1),
-             transform .34s cubic-bezier(.22,1,.36,1);
+             transform .34s cubic-bezier(.22,1,.36,1),
+             color .16s ease;
 }
-.read-prog.is-on{
-  opacity:1;pointer-events:auto;
-  transform:translate(-50%,0) scale(1);
+/* 40px 的圆在手机上不足 44px 的触控下限，热区向外扩 4px 补上：
+   手指的目标不是眼睛看到的那块像素。 */
+.to-top::after{content:"";position:absolute;inset:-4px;border-radius:50%}
+.to-top.is-on{opacity:.78;pointer-events:auto;transform:translate(-50%,0) scale(1)}
+/* 让位：读者往下走时只把不透明度从 .78 降到 .52，让它退到视线之外一点，
+   但位置、尺寸与可点击性全不变——它是读者此刻唯一能按的回顶入口。 */
+.to-top.is-on.is-away{opacity:.52;pointer-events:auto;transform:translate(-50%,0) scale(1)}
+.to-top:hover,.to-top:focus-visible,
+.to-top.is-on.is-away:hover,.to-top.is-on.is-away:focus-visible{opacity:1;color:var(--foreground)}
+.to-top svg{width:15px;height:15px}
+/* 桌面：停在吸顶顶栏正下方约 12px。线上实测 .topbar 高 64.888px，4.85rem（77.6px）
+   让箭头与顶栏之间留出 12.7px 的缝，既不压住导航链接，也不至于飘到正文第一行上。
+   （4.15rem 只有 66.4px，间距只剩 1.5px，实测已经贴到顶栏底边。） */
+@media (min-width:861px){
+  .to-top{top:4.85rem}
 }
-/* 让位：往下走，与胶囊同向同距离。居中的圆用 translate(-50%,…) 保留水平居中。 */
-.read-prog.is-away{
-  opacity:0;pointer-events:none;
-  transform:translate(-50%,calc(var(--rp-size) + 1.2rem)) scale(.92);
-}
-/* 唤醒：从下方升起时略微过冲再落定。600ms 一次，不循环——
-   它是「被叫回来了」的一个手势，不是待机动画。 */
-@keyframes readProgWake{
-  0%{opacity:0;transform:translate(-50%,calc(var(--rp-size) + 1.2rem)) scale(.92)}
-  62%{opacity:1;transform:translate(-50%,-6px) scale(1.04)}
-  100%{opacity:1;transform:translate(-50%,0) scale(1)}
-}
-.read-prog.is-woken{animation:readProgWake .6s cubic-bezier(.22,1,.36,1) both}
-/* 胶囊唤醒的同款过冲，作用在胶囊自己身上（博客侧四条模板共用）。 */
+/* 胶囊唤醒的过冲，作用在胶囊自己身上（博客侧四条模板共用）。 */
 @keyframes dockWake{
   0%{transform:translateX(-50%) translateY(calc(100% + 1.6rem))}
   62%{transform:translateX(-50%) translateY(-4px)}
   100%{transform:translateX(-50%) translateY(0)}
 }
 .dock.is-waking{animation:dockWake .58s cubic-bezier(.22,1,.36,1) both}
-.read-prog svg{position:absolute;inset:0;width:100%;height:100%;transform:rotate(-90deg)}
-.read-prog circle{fill:none;stroke-width:2.5}
-.read-prog .rp-track{stroke:color-mix(in srgb,var(--border) 85%,transparent)}
-.read-prog .rp-bar{stroke:var(--foreground);stroke-linecap:round;transition:stroke-dashoffset .08s linear}
-.read-prog .rp-ico{position:relative;z-index:1;width:15px;height:15px}
 
-/* 桌面的回顶按钮。移动端它不出现（那里环已经承担了这个动作）。 */
-.to-top{
-  display:none;
-  position:fixed;right:1.5rem;bottom:4.6rem;z-index:62;
-  width:40px;height:40px;border-radius:50%;
-  border:1px solid var(--border);
-  background:color-mix(in srgb,var(--card) 88%,transparent);
-  -webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
-  box-shadow:0 6px 24px rgba(0,0,0,.10),inset 0 1px 0 rgba(255,255,255,.45);
-  align-items:center;justify-content:center;cursor:pointer;color:var(--muted-foreground);
-  opacity:0;pointer-events:none;transform:translateY(10px) scale(.94);
-  transition:opacity .26s cubic-bezier(.22,1,.36,1),transform .32s cubic-bezier(.22,1,.36,1),
-             color .16s ease;
-}
-.to-top:hover{color:var(--foreground)}
-.to-top svg{width:15px;height:15px}
-.to-top.is-on{opacity:1;pointer-events:auto;transform:none}
-@media (min-width:861px){
-  .to-top{display:inline-flex}
-  /* 桌面没有进度环：回顶由上面这枚按钮与顶栏站名共同承担。 */
-  .read-prog{display:none}
-}
 @media (prefers-reduced-motion:reduce){
-  .read-prog,.to-top{transition:opacity .12s linear}
-  .read-prog.is-woken{animation:none}
+  .to-top{transition:opacity .12s linear}
   .dock.is-waking{animation:none}
 }
 
@@ -4880,7 +4994,6 @@ body.is-post .rail.is-spring,.graph-panel.is-spring{transition:none!important}
 .topbar.is-scrolled .topbar-inner{padding-top:.42rem;padding-bottom:.42rem}
 
 @media (prefers-reduced-motion:reduce){
-  .read-prog{transition:none}
   .topbar.is-scrolled .topbar-inner{transition:none}
   [data-anim]{animation:none}
   .card-sheet{transition:none}

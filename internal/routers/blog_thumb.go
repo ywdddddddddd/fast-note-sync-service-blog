@@ -363,19 +363,13 @@ func serveBlogThumb(c *gin.Context, appContainer *app.App) {
 		c.Status(http.StatusNotFound)
 		return
 	}
-	// A stable token is verified before the cache is consulted, for the same reason as on
-	// /blog/img: the cache is keyed by file id, so a cache hit would otherwise never reach the
+	// The token is verified before the cache is consulted, for the same reason as on /blog/img:
+	// the cache is keyed by file id and revision, so a cache hit would otherwise never reach the
 	// origin that would have refused a forged token.
 	//
-	// A legacy share token is left to the origin, exactly as before: this route has served those
-	// since before the stable tokens existed, and the loopback fetch still authorizes them.
-	//
-	// 稳定令牌在查缓存之前校验，理由与 /blog/img 相同：缓存按文件 id 建键，因此缓存命中否则
+	// 令牌在查缓存之前校验，理由与 /blog/img 相同：缓存按文件 id 与版本建键，因此缓存命中否则
 	// 永远不会到达那个本会拒绝伪造令牌的源站。
-	//
-	// 旧版分享令牌仍交给源站，与从前完全一致：这条路由在稳定令牌出现之前就在服务它们，
-	// 而回环取图仍会为它们授权。
-	if isStableBlogFileToken(token) && !blogImgTokenAuthorizes(appContainer, token, fileID) {
+	if !blogImgTokenAuthorizes(appContainer, token, fileID) {
 		c.Status(http.StatusNotFound)
 		return
 	}
@@ -462,16 +456,6 @@ im.save(dst, "JPEG", quality=q, optimize=True)
 	return nil
 }
 
-// isStableBlogFileToken reports whether a token is one of the blog's stable file tokens rather
-// than a legacy share token. The two need different treatment here: a stable token can be verified
-// locally before the cache, a share token only by the origin.
-//
-// isStableBlogFileToken 判断令牌是博客的稳定文件令牌还是旧版分享令牌。两者在这里需要不同处理：
-// 稳定令牌可以在查缓存之前本地验签，分享令牌只能交给源站。
-func isStableBlogFileToken(token string) bool {
-	return strings.HasPrefix(token, "bf1.")
-}
-
 // blogImgTokenAuthorizes reports whether token was minted by this deployment for this exact file.
 //
 // It is a signature check and nothing more: the share's status, expiry and password are checked by
@@ -519,23 +503,6 @@ func serveBlogImg(c *gin.Context, appContainer *app.App) {
 		c.Status(http.StatusNotFound)
 		return
 	}
-	// A stable token is verified before the cache is consulted, for the same reason as on
-	// /blog/img: the cache is keyed by file id, so a cache hit would otherwise never reach the
-	// origin that would have refused a forged token.
-	//
-	// A legacy share token is left to the origin, exactly as before: this route has served those
-	// since before the stable tokens existed, and the loopback fetch still authorizes them.
-	//
-	// 稳定令牌在查缓存之前校验，理由与 /blog/img 相同：缓存按文件 id 建键，因此缓存命中否则
-	// 永远不会到达那个本会拒绝伪造令牌的源站。
-	//
-	// 旧版分享令牌仍交给源站，与从前完全一致：这条路由在稳定令牌出现之前就在服务它们，
-	// 而回环取图仍会为它们授权。
-	if isStableBlogFileToken(token) && !blogImgTokenAuthorizes(appContainer, token, fileID) {
-		c.Status(http.StatusNotFound)
-		return
-	}
-
 	// The token is verified here, before the cache is consulted, and this is not redundant with
 	// the loopback fetch.
 	//

@@ -276,16 +276,49 @@ const askVecMinSimilarity = 0.30
 // 索引在语料就绪后于后台构建：嵌入整个仓库需要数秒，若让第一个问题等它，功能会显得是坏的。
 // 就绪之前 Ask 回退到纯 BM25，而不是直接失败。
 type askVectorStore struct {
-	mu      sync.RWMutex
-	indexes map[int64]*askVectorIndex
+	mu       sync.RWMutex
+	indexes  map[int64]*askVectorIndex
+	order    []int64
 	building map[int64]bool
 }
 
+// askVectorStoreMaxIndexes bounds how many per-user indexes are kept in memory.
+// askVectorStoreMaxIndexes 限制内存中保留的按用户索引数量。
+const askVectorStoreMaxIndexes = 16
+
+var askVectorStoreRegistry = struct {
+	sync.Mutex
+	stores map[*askVectorStore]struct{}
+}{stores: make(map[*askVectorStore]struct{})}
+
+func registerAskVectorStore(st *askVectorStore) {
+	if st == nil {
+		return
+	}
+	askVectorStoreRegistry.Lock()
+	askVectorStoreRegistry.stores[st] = struct{}{}
+	askVectorStoreRegistry.Unlock()
+}
+
+func invalidateAskVectorCaches(uid int64) {
+	askVectorStoreRegistry.Lock()
+	stores := make([]*askVectorStore, 0, len(askVectorStoreRegistry.stores))
+	for st := range askVectorStoreRegistry.stores {
+		stores = append(stores, st)
+	}
+	askVectorStoreRegistry.Unlock()
+	for _, st := range stores {
+		st.invalidate(uid)
+	}
+}
+
 func newAskVectorStore() *askVectorStore {
-	return &askVectorStore{
+	st := &askVectorStore{
 		indexes:  make(map[int64]*askVectorIndex),
 		building: make(map[int64]bool),
 	}
+	registerAskVectorStore(st)
+	return st
 }
 
 func (st *askVectorStore) get(uid int64) *askVectorIndex {
@@ -297,7 +330,41 @@ func (st *askVectorStore) get(uid int64) *askVectorIndex {
 func (st *askVectorStore) put(uid int64, idx *askVectorIndex) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if st.indexes == nil {
+		st.indexes = make(map[int64]*askVectorIndex)
+	}
+	if _, exists := st.indexes[uid]; exists {
+		st.removeOrderLocked(uid)
+	}
 	st.indexes[uid] = idx
+	st.order = append(st.order, uid)
+	for len(st.indexes) > askVectorStoreMaxIndexes && len(st.order) > 0 {
+		oldest := st.order[0]
+		st.order = st.order[1:]
+		delete(st.indexes, oldest)
+	}
+	if len(st.order) == 0 {
+		st.order = nil
+	}
+}
+
+func (st *askVectorStore) removeOrderLocked(uid int64) {
+	for i, existing := range st.order {
+		if existing == uid {
+			st.order = append(st.order[:i], st.order[i+1:]...)
+			return
+		}
+	}
+}
+
+func (st *askVectorStore) invalidate(uid int64) {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	delete(st.indexes, uid)
+	st.removeOrderLocked(uid)
+	st.mu.Unlock()
 }
 
 // beginBuild marks a build as in progress and reports whether the caller should run it.
@@ -308,6 +375,9 @@ func (st *askVectorStore) put(uid int64, idx *askVectorIndex) {
 func (st *askVectorStore) beginBuild(uid int64) bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if st.building == nil {
+		st.building = make(map[int64]bool)
+	}
 	if st.building[uid] {
 		return false
 	}

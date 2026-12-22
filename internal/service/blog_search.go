@@ -332,21 +332,30 @@ type blogSearchDoc struct {
 	lower    string
 	lowerOK  bool
 	sections []*blogSearchSection
+	// noteID links this view back to its cache slot; bytes is the cached derived size guarded by
+	// blogSearchDocCache.mu.
+	// noteID 把视图关联回缓存槽位；bytes 为缓存的派生字节数，由 blogSearchDocCache.mu 保护。
+	noteID int64
+	bytes  int64
 }
 
 // blogSearchDocCache holds the per-note views, keyed by note id.
 //
-// The bound is what keeps this from being a leak: a 125-note vault never approaches it, and a
-// deployment that somehow does simply drops the map and rebuilds. There is no LRU ordering
-// because the access pattern is "every note, every query" — recency would not distinguish them.
+// The bounds keep this from becoming a leak: a 125-note vault never approaches them, and an
+// insertion-ordered slice evicts the oldest entry when the entry count or estimated byte budget
+// is exceeded. There is no LRU ordering because the access pattern is "every note, every query"
+// — recency would not distinguish them.
 //
 // blogSearchDocCache 按笔记 id 保存这些视图。
 //
-// 上限是它不会变成泄漏的原因：125 篇的仓库永远碰不到它，而万一碰到了，直接丢掉整张表重建。
-// 没有 LRU 顺序，因为访问模式是「每次查询、每篇笔记」——最近性区分不出它们。
+// 这些上限使它不会成为泄漏：125 篇的仓库永远碰不到它们，而插入顺序切片会在条目数或估算字节预算
+// 超限时淘汰最早条目。没有 LRU 顺序，因为访问模式是「每次查询、每篇笔记」——最近性区分不出它们。
 type blogSearchDocCache struct {
-	mu   sync.Mutex
-	docs map[int64]*blogSearchDoc
+	mu         sync.Mutex
+	docs       map[int64]*blogSearchDoc
+	order      []int64
+	totalBytes int64
+	maxBytes   int64
 }
 
 // blogSearchDocCacheMax bounds the cache. 4096 is four times the largest vault this blog has
@@ -356,35 +365,96 @@ type blogSearchDocCache struct {
 // 因此实践中淘汰分支不可达。
 const blogSearchDocCacheMax = 4096
 
-var blogSearchDocs = &blogSearchDocCache{docs: make(map[int64]*blogSearchDoc, 256)}
+const (
+	// blogSearchDocCacheMaxBytes bounds the total derived bytes held by the search cache.
+	// blogSearchDocCacheMaxBytes 限制搜索缓存持有的派生字节总量。
+	blogSearchDocCacheMaxBytes = 48 << 20
+
+	// blogSearchDocCacheMaxNoteBytes skips caching lower/sections for giant single notes.
+	// blogSearchDocCacheMaxNoteBytes 对超大单篇笔记跳过 lower/sections 缓存。
+	blogSearchDocCacheMaxNoteBytes = 512 << 10
+)
+
+var blogSearchDocs = &blogSearchDocCache{
+	docs:     make(map[int64]*blogSearchDoc, 256),
+	maxBytes: blogSearchDocCacheMaxBytes,
+}
 
 // get returns the note's view, rebuilding it when the note's mtime or length changed.
 //
 // get 返回笔记的视图，当笔记的 mtime 或长度变化时重建。
 func (c *blogSearchDocCache) get(src *blogHomeSource) *blogSearchDoc {
 	c.mu.Lock()
+	if c.docs == nil {
+		c.docs = make(map[int64]*blogSearchDoc, 256)
+	}
 	doc, ok := c.docs[src.NoteID]
 	if ok && doc.content == src.Content {
 		c.mu.Unlock()
 		return doc
 	}
-	if !ok && len(c.docs) >= blogSearchDocCacheMax {
-		// Coarse on purpose: see the type comment. A finer policy would need ordering this
-		// access pattern cannot supply.
-		//
-		// 刻意粗糙：见类型注释。更细的策略需要一种这个访问模式提供不了的顺序。
-		c.docs = make(map[int64]*blogSearchDoc, 256)
+	if ok {
+		c.totalBytes -= doc.bytes
+		if c.totalBytes < 0 {
+			c.totalBytes = 0
+		}
+		c.removeOrderLocked(src.NoteID)
+		delete(c.docs, src.NoteID)
 	}
-	doc = &blogSearchDoc{content: src.Content}
+	doc = &blogSearchDoc{content: src.Content, noteID: src.NoteID}
 	c.docs[src.NoteID] = doc
+	c.order = append(c.order, src.NoteID)
+	c.evictLocked()
 	c.mu.Unlock()
 	return doc
 }
 
-// lowerBody returns the note's lowercased body, building it once.
-//
-// lowerBody 返回笔记的小写正文，只构建一次。
+func (c *blogSearchDocCache) removeOrderLocked(id int64) {
+	for i, existing := range c.order {
+		if existing == id {
+			c.order = append(c.order[:i], c.order[i+1:]...)
+			return
+		}
+	}
+}
+
+func (c *blogSearchDocCache) evictLocked() {
+	maxBytes := c.maxBytes
+	if maxBytes <= 0 {
+		maxBytes = blogSearchDocCacheMaxBytes
+	}
+	for len(c.docs) > blogSearchDocCacheMax || c.totalBytes > maxBytes {
+		if len(c.order) > 0 {
+			oldest := c.order[0]
+			c.order = c.order[1:]
+			if old, exists := c.docs[oldest]; exists {
+				c.totalBytes -= old.bytes
+				delete(c.docs, oldest)
+			}
+			continue
+		}
+		if len(c.docs) == 0 {
+			break
+		}
+		for id, old := range c.docs {
+			c.totalBytes -= old.bytes
+			delete(c.docs, id)
+			break
+		}
+	}
+	if c.totalBytes < 0 || len(c.docs) == 0 {
+		c.totalBytes = 0
+	}
+	if len(c.order) == 0 {
+		c.order = nil
+	}
+}
+
 func (c *blogSearchDocCache) lowerBody(src *blogHomeSource, doc *blogSearchDoc) string {
+	if len(src.Content) > blogSearchDocCacheMaxNoteBytes {
+		return strings.ToLower(src.Content)
+	}
+
 	c.mu.Lock()
 	if doc.lowerOK {
 		v := doc.lower
@@ -400,6 +470,12 @@ func (c *blogSearchDocCache) lowerBody(src *blogHomeSource, doc *blogSearchDoc) 
 	// 另一个请求可能在本请求计算期间已经建好；两个值都是对的。
 	if !doc.lowerOK {
 		doc.lower, doc.lowerOK = lower, true
+		if c.docs[doc.noteID] == doc {
+			added := int64(len(lower))
+			doc.bytes += added
+			c.totalBytes += added
+			c.evictLocked()
+		}
 	}
 	v := doc.lower
 	c.mu.Unlock()
@@ -410,6 +486,10 @@ func (c *blogSearchDocCache) lowerBody(src *blogHomeSource, doc *blogSearchDoc) 
 //
 // sectionsOf 返回笔记的小节切分，只构建一次。
 func (c *blogSearchDocCache) sectionsOf(src *blogHomeSource, doc *blogSearchDoc) []*blogSearchSection {
+	if len(src.Content) > blogSearchDocCacheMaxNoteBytes {
+		return blogSearchSections(src.Content)
+	}
+
 	c.mu.Lock()
 	if doc.sections != nil {
 		v := doc.sections
@@ -423,6 +503,18 @@ func (c *blogSearchDocCache) sectionsOf(src *blogHomeSource, doc *blogSearchDoc)
 	c.mu.Lock()
 	if doc.sections == nil {
 		doc.sections = sections
+		if c.docs[doc.noteID] == doc {
+			var added int64
+			for _, sec := range sections {
+				if sec == nil {
+					continue
+				}
+				added += int64(len(sec.Title) + len(sec.Anchor) + sec.body.Len())
+			}
+			doc.bytes += added
+			c.totalBytes += added
+			c.evictLocked()
+		}
 	}
 	v := doc.sections
 	c.mu.Unlock()

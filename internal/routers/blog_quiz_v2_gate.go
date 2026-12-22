@@ -199,8 +199,7 @@ func quizV2Service(appContainer *app.App) *service.QuizV2Service {
 	return appContainer.QuizV2Service()
 }
 
-// resolveStudyProfile answers "who is this reader, and did they unlock the door".
-//
+// resolveStudyProfile answers "who is this reader, and did they unlock the door".//
 // The service owns the cookie format and the passphrase-to-profile mapping; this function only
 // carries the cookie across. A nil service is "not authenticated" rather than a panic, because
 // every caller treats the two the same way.
@@ -218,6 +217,21 @@ func resolveStudyProfile(c *gin.Context, svc *service.QuizV2Service) (string, bo
 		cookieVal = ""
 	}
 	return svc.EffectiveProfileID(cookieVal)
+}
+
+// IsOwnerProfile reports whether a profile unlocked with an owner passphrase (#2).
+//
+// It delegates to the service, which compares derived profile ids in constant time without ever
+// touching the passphrase itself. A nil service is never an owner.
+//
+// IsOwnerProfile 报告一个档案是否用站主口令解锁（#2）。
+//
+// 它委托给服务层，后者以恒定时间比较派生出的 profile id，从不碰口令本身。nil 服务永远不是站主。
+func IsOwnerProfile(svc *service.QuizV2Service, profileID string) bool {
+	if svc == nil {
+		return false
+	}
+	return svc.IsOwnerProfile(profileID)
 }
 
 // studyGateActive reports whether this deployment has a passphrase at all.
@@ -345,12 +359,13 @@ func studyPrivateHeaders(c *gin.Context) {
 // 而手工拼装的 JS 字符串正是「一个位置不对的引号变成一张坏页面」的地方。
 type studyGateView struct {
 	blogChrome
-	Next        string
-	Label       string
-	Heading     string
-	Lead        string
-	Hint        string
-	ShowMigrate bool
+	Next           string
+	Label          string
+	Heading        string
+	Lead           string
+	Hint           string
+	ShowMigrate    bool
+	ShowGuestEntry bool
 }
 
 // renderStudyGatePage writes the unlock page for one target address.
@@ -412,7 +427,8 @@ func renderStudyGatePage(c *gin.Context, appContainer *app.App, next, label stri
 		Heading:     heading,
 		Lead:        "一次输入，刷题与教材资料双端自动解锁并云端同步进度。",
 		Hint:        "口令由站主分发，输入一次后本机会记住 180 天。",
-		ShowMigrate: strings.HasPrefix(next, "/blog/quiz/wrong-book"),
+		ShowMigrate:    strings.HasPrefix(next, "/blog/quiz/wrong-book"),
+		ShowGuestEntry: strings.HasPrefix(next, "/blog/quiz"),
 	}
 
 	var buf bytes.Buffer
@@ -469,13 +485,52 @@ const blogStudyGateShellCSS = `
 .gate-mig{margin:1rem 0 0;padding-top:.9rem;border-top:1px dashed var(--border);text-align:left}
 .gate-mig summary{cursor:pointer;font-size:.8125rem;font-weight:600}
 .gate-mig p{margin:.5rem 0 0;font-size:.75rem;line-height:1.8;color:var(--muted-foreground)}
+.gate-guest-btn{
+  display:flex;align-items:center;justify-content:center;width:100%;min-height:44px;
+  margin:1rem 0 0;padding:.65rem .9rem;border-radius:999px;text-decoration:none;
+  border:1.5px solid color-mix(in srgb,var(--primary) 55%,var(--border));
+  background:color-mix(in srgb,var(--primary) 10%,var(--background));
+  color:var(--primary);font-size:.9375rem;font-weight:600;line-height:1.4;
+  transition:border-color .16s ease,background .16s ease,color .16s ease,translate .2s cubic-bezier(.22,1,.36,1);
+}
+.gate-guest-btn:hover{
+  border-color:var(--primary);
+  background:color-mix(in srgb,var(--primary) 16%,var(--background));
+  translate:0 -1px;
+}
+.gate-guest-btn:focus-visible{
+  outline:2px solid color-mix(in srgb,var(--primary) 55%,transparent);
+  outline-offset:2px;
+}
+.gate-guest-warn{
+  display:flex;align-items:flex-start;gap:.6rem;margin:.85rem 0 0;padding:.85rem .95rem;
+  border-radius:.75rem;border:1.5px solid #d45d2a;
+  background:color-mix(in srgb,#d45d2a 10%,var(--card));
+  color:#9a3412;font-size:1.125rem;font-weight:700;line-height:1.55;text-align:left;
+}
+.gate-guest-warn-ico{flex:0 0 auto;width:1.375rem;height:1.375rem;margin-top:.15rem;color:currentColor}
+.gate-guest-warn-body{margin:0;flex:1 1 auto;min-width:0}
+.gate-guest-warn strong{font-weight:800}
+html.dark .gate-guest-warn{
+  border-color:#f08a5d;
+  background:color-mix(in srgb,#f08a5d 14%,var(--card));
+  color:#ffd8c2;
+}
+@media (prefers-color-scheme:dark){
+  html:not(.light) .gate-guest-warn{
+    border-color:#f08a5d;
+    background:color-mix(in srgb,#f08a5d 14%,var(--card));
+    color:#ffd8c2;
+  }
+}
 @media (max-width:860px){
   .is-gate .fns-gate{padding:1.4rem 1rem 2.4rem}
   .is-gate .gate-input{font-size:1rem}
   .is-gate .gate-paste{min-height:44px;padding:0 .8rem;font-size:.875rem}
 }
 @media (prefers-reduced-motion:reduce){
-  .gate-paste{transition:none}
+  .gate-paste,.gate-guest-btn{transition:none}
+  .gate-guest-btn:hover{translate:none}
 }
 `
 
@@ -524,6 +579,13 @@ const blogStudyGatePage = `{{template "bloghead" .}}
       <p class="gate-err" id="sg-error" role="alert"></p>
     </form>
     <p class="gate-foot" id="sg-hint">{{.Hint}}</p>
+    {{if .ShowGuestEntry}}
+    <a class="gate-guest-btn" href="/blog/quiz/guest">我没有身份令牌，进入本地游客模式</a>
+    <div class="gate-guest-warn" role="note" aria-label="本地游客数据防丢提醒">
+      <svg class="gate-guest-warn-ico" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+      <p class="gate-guest-warn-body"><strong>重要提醒：</strong>本地游客模式的刷题记录、闪卡进度与错题本仅保存在当前浏览器。清理浏览器缓存、切换设备/浏览器，或苹果手机长期未打开（Safari 策略），数据都会永久丢失且无法找回！</p>
+    </div>
+    {{end}}
     {{if .ShowMigrate}}
     <details class="gate-mig">
       <summary>本机有旧错题本？</summary>

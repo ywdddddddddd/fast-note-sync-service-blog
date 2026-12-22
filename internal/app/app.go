@@ -4,10 +4,12 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"embed"
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +24,7 @@ import (
 	"golang.org/x/mod/semver"
 
 	"github.com/gin-gonic/gin/binding"
+	_ "github.com/glebarez/sqlite" // registers the "sqlite" driver used by the WAL checkpoint below
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -108,6 +111,20 @@ func (a *App) Close() error {
 		}
 	}
 
+	// Fold each WAL back into its database file before the handles go away.
+	//
+	// A -wal that is never checkpointed is not lost, but it does mean every restart has to
+	// replay it and every backup taken without the -wal is silently incomplete. The quiz handle
+	// was just closed, so its file has no other connection and TRUNCATE can actually shrink it;
+	// the main database still has gorm's pool open, so it only gets PASSIVE.
+	//
+	// 在句柄消失之前把每个 WAL 折回数据库文件。
+	//
+	// 从未 checkpoint 的 -wal 不会丢数据，但它意味着每次重启都要重放，而任何不连 -wal 一起备份的
+	// 备份都是静默不完整的。刷题句柄刚关，它的文件再无其它连接，TRUNCATE 才能真正收缩文件；
+	// 主库还开着 gorm 连接池，所以只做 PASSIVE。
+	a.checkpointWALs(context.Background())
+
 	if a.Dao != nil && a.Dao.BleveMgr != nil {
 		if err := a.Dao.BleveMgr.CloseAll(); err != nil {
 			a.logger.Error("failed to close all Bleve indexes", zap.Error(err))
@@ -127,6 +144,103 @@ func (a *App) Close() error {
 		a.logger.Info("Database connection closed")
 	}
 	return nil
+}
+
+// checkpointWALs performs the best-effort WAL checkpoints that must happen before the database
+// handles are closed.
+//
+// Contract: it never returns an error and never blocks the exit. A checkpoint that reports
+// busy!=0 means another connection (or an OS-level reader) held a lock; the frames stay in the
+// WAL and are replayed on the next start, which is correct but worth a warning. Treating that as
+// a failure would turn a routine busy window into a shutdown that looks broken.
+//
+// checkpointWALs 执行关闭数据库句柄前必须发生的、尽力而为的 WAL checkpoint。
+//
+// 契约：它从不返回错误，也从不阻断退出。checkpoint 报 busy!=0 意味着另一个连接（或操作系统层面的
+// 读者）持有锁；帧留在 WAL 里，下次启动时重放，这是正确行为，但值得记一条 Warn。把它当失败处理
+// 会把一次寻常的忙碌窗口变成看起来坏掉的停机。
+func (a *App) checkpointWALs(ctx context.Context) {
+	if a.config == nil {
+		return
+	}
+
+	// quiz-user.sqlite3: JSON-heavy writes, and its WAL is the one that grows the most between
+	// restarts. TRUNCATE here is safe because QuizV2Service.Close already ran.
+	//
+	// quiz-user.sqlite3：写 JSON 很多，它的 WAL 是两次重启之间长得最快的。这里的 TRUNCATE 是安全的，
+	// 因为 QuizV2Service.Close 已经执行过。
+	if path := strings.TrimSpace(a.config.Blog.QuizUserDBFile()); path != "" {
+		a.checkpointSQLiteFile(ctx, path, "TRUNCATE", "quiz-user")
+	}
+
+	if a.DB == nil {
+		return
+	}
+	if dbType := strings.TrimSpace(a.config.Database.Type); dbType != "" && !strings.EqualFold(dbType, "sqlite") {
+		// MySQL and Postgres have no WAL file of this kind; their durability is the storage
+		// engine's own concern.
+		// MySQL 与 Postgres 没有这种 WAL 文件；它们的持久性是存储引擎自己的事。
+		return
+	}
+	sqlDB, err := a.DB.DB()
+	if err != nil {
+		a.logger.Warn("wal checkpoint: main database handle unavailable", zap.Error(err))
+		return
+	}
+	if busy, _, _, err := sqliteWALCheckpoint(ctx, sqlDB, "PASSIVE"); err != nil {
+		a.logger.Warn("wal checkpoint: main database", zap.Error(err))
+	} else if busy != 0 {
+		a.logger.Warn("wal checkpoint: main database busy, frames left in WAL", zap.Int("busy", busy))
+	}
+}
+
+// checkpointSQLiteFile checkpoints one SQLite file through a short-lived connection.
+//
+// The handle is opened after the engine's own handle is closed, so no reader competes for the
+// lock and TRUNCATE can actually truncate. A missing file is not an error: quiz features can be
+// disabled.
+//
+// checkpointSQLiteFile 通过一条短命连接为单个 SQLite 文件做 checkpoint。
+//
+// 句柄在引擎自己的句柄关闭之后才打开，因此没有读者争锁，TRUNCATE 才能真正截断。文件不存在不是错误：
+// 刷题功能可以被关闭。
+func (a *App) checkpointSQLiteFile(ctx context.Context, path, mode, label string) {
+	if _, err := os.Stat(path); err != nil {
+		return
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		a.logger.Warn("wal checkpoint: open "+label, zap.Error(err))
+		return
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	if busy, frames, done, err := sqliteWALCheckpoint(ctx, db, mode); err != nil {
+		a.logger.Warn("wal checkpoint: "+label, zap.Error(err))
+	} else if busy != 0 {
+		a.logger.Warn("wal checkpoint: "+label+" busy, frames left in WAL",
+			zap.Int("busy", busy), zap.Int("frames", frames), zap.Int("checkpointed", done))
+	} else if frames > 0 {
+		a.logger.Info("wal checkpoint: "+label+" folded",
+			zap.Int("frames", frames), zap.Int("checkpointed", done))
+	}
+}
+
+// sqliteWALCheckpoint runs one `PRAGMA wal_checkpoint(...)` and reads its three-column result
+// (busy, log, checkpointed).
+//
+// mode is always one of the literals in this file — it is never taken from a request — so
+// building the statement by concatenation cannot introduce an injection surface.
+//
+// sqliteWALCheckpoint 执行一次 `PRAGMA wal_checkpoint(...)` 并读取它的三列结果
+// （busy、log、checkpointed）。mode 永远是本文件里的字面量、绝不来自请求，因此拼接语句不存在注入面。
+func sqliteWALCheckpoint(ctx context.Context, db *sql.DB, mode string) (busy, frames, done int, err error) {
+	if db == nil {
+		return 0, 0, 0, fmt.Errorf("nil database handle")
+	}
+	err = db.QueryRowContext(ctx, "PRAGMA wal_checkpoint("+mode+")").Scan(&busy, &frames, &done)
+	return busy, frames, done, err
 }
 
 // Config gets application configuration

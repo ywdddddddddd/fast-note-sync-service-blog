@@ -83,6 +83,17 @@ type FSRSCard struct {
 	DayYmd       string `json:"dayYmd"`
 	DayFailed    int    `json:"dayFailed"`
 
+	// StabilityBeforeDay is the stability the card held when the current study day started.
+	// It is the ceiling of the same-day rescue rule: a flashback answered right after a lapse
+	// may reinforce the card, but never past the memory it had before the first answer of the
+	// day — otherwise three minutes of re-flashing would beat answering it right the first time.
+	// SubmitAnswer writes it when it rolls the day counters over, so within one day it stays put.
+	//
+	// StabilityBeforeDay 是当前学习日开始时的 stability，也是同日补救规则的天花板：答错之后回闪
+	// 答对可以强化卡片，但绝不越过这一天首次作答之前的记忆——否则三分钟的回闪会赢过第一次就答对。
+	// SubmitAnswer 在跨学习日清零计数时写入它，因此同一天内它保持不变。
+	StabilityBeforeDay float64 `json:"stabilityBeforeDay"`
+
 	// LastInterval is the interval this card was given at its last review, in days. OverdueDays
 	// is how late that review was. LastInterval is the scheduler's own memory of what it
 	// promised, so a deferral that moves due_at cannot rewrite it.

@@ -126,3 +126,66 @@ func TestPreprocessMathEndToEnd(t *testing.T) {
 		t.Errorf("fenced $notmath$ was converted: %s", got)
 	}
 }
+
+// TestPreprocessMathLeavesFencedDisplayUntouched pins that display math inside fenced code
+// blocks is never extracted into a math block.
+// TestPreprocessMathLeavesFencedDisplayUntouched 钉住围栏代码块里的独立公式绝不被提取成 math-block。
+func TestPreprocessMathLeavesFencedDisplayUntouched(t *testing.T) {
+	src := "```math\n$$x^2$$\n$$\ny=1\n$$\n```\n\n正文 $$z^2$$"
+	got := preprocessMath(src)
+	if !strings.Contains(got, "$$x^2$$") {
+		t.Fatalf("fenced single-line $$ was altered: %q", got)
+	}
+	if !strings.Contains(got, "$$\ny=1\n$$") {
+		t.Fatalf("fenced multi-line $$ was altered: %q", got)
+	}
+	if strings.Contains(got, `math-block" role="math">x^2`) {
+		t.Fatalf("fenced formula became a math block: %q", got)
+	}
+	if !strings.Contains(got, `math-block" role="math">z^2`) {
+		t.Fatalf("outside display formula missing: %q", got)
+	}
+}
+
+// TestPreprocessMathLeavesInlineCodeDollarsUntouched pins that $…$ and $$…$$ inside inline code
+// spans stay literal.
+// TestPreprocessMathLeavesInlineCodeDollarsUntouched 钉住行内代码中的 $…$ 与 $$…$$ 保持字面。
+func TestPreprocessMathLeavesInlineCodeDollarsUntouched(t *testing.T) {
+	src := "代码 `$x$` 和 `$$y$$` 以及正文 $z$"
+	got := preprocessMath(src)
+	for _, want := range []string{"`$x$`", "`$$y$$`"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("inline code %q was altered: %q", want, got)
+		}
+	}
+	if !strings.Contains(got, `math-inline" role="math">z<`) {
+		t.Fatalf("outside inline math missing: %q", got)
+	}
+	if strings.Contains(got, "math-block") {
+		t.Fatalf("inline code display syntax became a math block: %q", got)
+	}
+}
+
+// TestPreprocessMathManyDisplayBlocks pins linear-scale rewriting of many display blocks.
+// TestPreprocessMathManyDisplayBlocks 钉住大量独立公式的线性规模改写。
+func TestPreprocessMathManyDisplayBlocks(t *testing.T) {
+	const count = 2000
+	src := strings.Repeat("$$a$$ ", count)
+	got := preprocessMath(src)
+	if n := strings.Count(got, `class="math-block"`); n != count {
+		t.Fatalf("converted %d display blocks, want %d", n, count)
+	}
+	if strings.Contains(got, mathBlockPrefix) {
+		t.Fatalf("unrestored math block placeholder remains")
+	}
+}
+
+// TestPreprocessMathCapsPathologicalRewrites pins the per-note safety cap.
+// TestPreprocessMathCapsPathologicalRewrites 钉住单篇笔记的改写安全上限。
+func TestPreprocessMathCapsPathologicalRewrites(t *testing.T) {
+	src := strings.Repeat("$$a$$ ", mathMaxPlaceholders+50)
+	got := preprocessMath(src)
+	if n := strings.Count(got, `class="math-block"`); n != mathMaxPlaceholders {
+		t.Fatalf("converted %d display blocks, want cap %d", n, mathMaxPlaceholders)
+	}
+}

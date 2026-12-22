@@ -128,15 +128,23 @@ func TestBlockIDIgnoresMath(t *testing.T) {
 // TestBlockIDIgnoresCode keeps `^id` inside code literal. A pre-pass over the raw Markdown would
 // eat it; the AST transformer must not, because there it is content the reader has to see.
 //
+// Only real code is protected: an inline span and a fenced block. A line indented by four spaces
+// is a paragraph in this renderer (see TestIndentedCodeBlockDisabled in blog_syntax_test.go),
+// so a trailing `^id` there is a block reference like any other paragraph's, and it is asserted
+// separately below rather than silently dropped from the table.
+//
 // TestBlockIDIgnoresCode 让代码里的 `^id` 保持字面。对原始 Markdown 做预处理会把它吃掉；
 // AST 转换器不能这么做，因为在那里它是读者必须看见的内容。
+//
+// 只有真正的代码受保护：行内代码与围栏代码块。本渲染器里缩进四空格的行是段落
+// （见 blog_syntax_test.go 的 TestIndentedCodeBlockDisabled），因此那里的行尾 `^id`
+// 与任何段落的块引用一样生效；这一点在下面单独断言，而不是从表里悄悄删掉。
 func TestBlockIDIgnoresCode(t *testing.T) {
 	md := newTestMarkdown()
 
 	cases := []struct{ name, src, marker string }{
 		{"行内代码", "调用 `fn ^code-1` 即可\n", "^code-1"},
 		{"围栏代码块", "```\nvalue ^fence-1\n```\n", "^fence-1"},
-		{"缩进代码块", "    value ^indent-1\n", "^indent-1"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -149,6 +157,22 @@ func TestBlockIDIgnoresCode(t *testing.T) {
 			}
 		})
 	}
+
+	// The indented line is no longer code: four leading spaces do not open a code block in this
+	// renderer, so the line is a paragraph and its trailing `^indent-1` is a block reference.
+	// Binding the id is the correct outcome here, not a misjudgement.
+	//
+	// 缩进行不再是代码：本渲染器里行首四个空格不会打开代码块，因此该行是段落，
+	// 行尾的 `^indent-1` 就是块引用。这里绑定 id 是正确结果，而不是误判。
+	t.Run("缩进四空格是段落而非代码块", func(t *testing.T) {
+		got := render(t, md, "    value ^indent-1\n")
+		if !strings.Contains(got, `id="b-indent-1"`) {
+			t.Fatalf("缩进段落应支持绑定块 id:\n%s", got)
+		}
+		if strings.Contains(got, "<pre>") || strings.Contains(got, "<code") {
+			t.Fatalf("缩进段落不得渲染为代码块:\n%s", got)
+		}
+	})
 }
 
 // TestBlockIDOnLongLine guards the tail budget: a single line longer than the scan window must

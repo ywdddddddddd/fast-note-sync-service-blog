@@ -166,6 +166,19 @@ type BlogConfig struct {
 	// 删掉其中一条，用该口令签发的 Cookie 会在下一次请求时立即失效。
 	QuizPassphrases []string `yaml:"quiz-passphrases"`
 
+	// QuizOwnerPassphrases are the owner's own passphrases (#2). They authenticate exactly like a
+	// reader passphrase — a browser sends one string and gets one profile — but the profile they
+	// map to is recognised as the owner, which is what turns on the admin scope of the feedback
+	// inbox. They are deliberately NOT part of AllQuizPassphrases (see that method): merging them
+	// would let a reader passphrase be reordered into position [0] and silently change the cookie
+	// signing key.
+	//
+	// QuizOwnerPassphrases 是站主自己的口令（#2）。它们与读者口令的认证方式完全相同——浏览器发一个字
+	// 符串、得到一个档案——但它们映射到的档案会被识别为站主，这正是反馈收件箱 admin 视图的开关。
+	// 它们刻意不进入 AllQuizPassphrases（见该方法）：合并会让某条读者口令被重排到第 [0] 位，从而
+	// 静默改变 Cookie 签名密钥。
+	QuizOwnerPassphrases []string `yaml:"quiz-owner-passphrases"`
+
 	// AITipQRPath is the static tip QR image served publicly at /blog/ai-tip-qr.jpg for both
 	// the blog Q&A panel and the quiz AI diagnostic card.
 	//
@@ -181,6 +194,13 @@ type BlogConfig struct {
 	// 而不是可选项；想要更省钱的单段初稿必须显式关闭。
 	QuizAISelfVerify *bool `yaml:"quiz-ai-self-verify"`
 
+	// QuizRelatedNotes turns on related-note / textbook-chunk recall on quiz questions.
+	// Unset or nil means off: only an explicit true enables it.
+	//
+	// QuizRelatedNotes 开启刷题页面的关联笔记/课本切片召回。未配置或为 nil 时一律关闭，
+	// 仅显式设为 true 时开启。
+	QuizRelatedNotes *bool `yaml:"quiz-related-notes"`
+
 	// QuizAlgoVersion pins the SRS algorithm of the whole site. 2 (the default) is FSRS-5; 1 is
 	// the emergency rollback to the v1 scheduler, and any other value is read as 2.
 	//
@@ -194,6 +214,14 @@ type BlogConfig struct {
 	// 它做成站点级开关而不是按档案的偏好，因为回滚是运维一次性的决定，不该由读者自选；
 	// 用指针则使手工编辑删掉该键时仍保留 v2 行为。
 	QuizAlgoVersion *int `yaml:"quiz-algo-version"`
+
+	// QuizCustomBankLimit caps how many questions one profile may keep in its own imported
+	// custom banks. Unset means 50000; a negative value reads as 0, which disables importing
+	// without needing a second switch.
+	//
+	// QuizCustomBankLimit 限制单个档案可导入自定义题库的题目总数。未配置为 50000；负数读作 0，
+	// 即关闭导入——运维因此无需额外开关就能停用该功能。
+	QuizCustomBankLimit *int `yaml:"quiz-custom-bank-limit"`
 }
 
 // QuizAISelfVerifyEnabled reports whether the AI explainer runs its verification pass.
@@ -205,6 +233,17 @@ type BlogConfig struct {
 // 未配置读作开启，使手工编辑删掉该键的配置仍保留「经过验证」的行为。
 func (b BlogConfig) QuizAISelfVerifyEnabled() bool {
 	return b.QuizAISelfVerify == nil || *b.QuizAISelfVerify
+}
+
+// QuizRelatedNotesEnabled reports whether related-note / textbook-chunk recall is enabled.
+//
+// Unset or nil returns false; only an explicit true enables it.
+//
+// QuizRelatedNotesEnabled 报告是否开启关联笔记/课本切片召回。
+//
+// 未配置或为 nil 时一律返回 false，仅显式为 true 时返回 true。
+func (b BlogConfig) QuizRelatedNotesEnabled() bool {
+	return b.QuizRelatedNotes != nil && *b.QuizRelatedNotes
 }
 
 // EffectiveQuizAlgoVersion returns the SRS algorithm version the site runs: 1 only when the
@@ -226,6 +265,21 @@ func (b BlogConfig) EffectiveQuizAlgoVersion() int {
 		return 1
 	}
 	return 2
+}
+
+// EffectiveQuizCustomBankLimit returns the per-profile custom-bank question cap: 50000 when the
+// key is absent, 0 when the operator set a negative value, and the configured number otherwise.
+//
+// EffectiveQuizCustomBankLimit 返回单档案自定义题库的题目上限：未配置时为 50000，运维设为负数时为 0，
+// 其余情况返回配置值。
+func (b BlogConfig) EffectiveQuizCustomBankLimit() int {
+	if b.QuizCustomBankLimit == nil {
+		return 50000
+	}
+	if *b.QuizCustomBankLimit < 0 {
+		return 0
+	}
+	return *b.QuizCustomBankLimit
 }
 
 // DislikeBurst reports whether the dislike burst is enabled, defaulting to on.
@@ -301,6 +355,29 @@ func (b BlogConfig) AllQuizPassphrases() []string {
 	add(b.QuizPassphrase)
 	for _, p := range b.QuizPassphrases {
 		add(p)
+	}
+	return out
+}
+
+// QuizOwnerPassphraseList returns the owner passphrases trimmed, de-duplicated and with blanks
+// dropped. It is a separate reader of the same list rather than a merge into AllQuizPassphrases,
+// so the cookie signing key's position [0] can never move because of an owner entry (#2).
+//
+// QuizOwnerPassphraseList 返回去空白、去重的站主口令列表。它是对同一份配置的独立读取，而不是并进
+// AllQuizPassphrases，因此 Cookie 签名密钥的第 [0] 位绝不会因为一条站主口令而移动（#2）。
+func (b BlogConfig) QuizOwnerPassphraseList() []string {
+	out := make([]string, 0, len(b.QuizOwnerPassphrases))
+	seen := make(map[string]struct{}, len(b.QuizOwnerPassphrases))
+	for _, raw := range b.QuizOwnerPassphrases {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
 	}
 	return out
 }

@@ -114,6 +114,21 @@ const (
 	blogReactPerMinute = 20
 	blogReactBurst     = 20
 
+	// blogVisitPerMinute is how many page-view beacons one address may send per minute.
+	//
+	// Generous on purpose: a reader refreshing several tabs or navigating rapidly should never
+	// notice a limit. It exists only to stop a tight script loop from hammering the visit queue
+	// and disk. No loopback exemption, matching allowFriendApply: no local baseline script
+	// bursts this endpoint, and keeping the rule uniform lets a test or operator observe 429.
+	//
+	// blogVisitPerMinute 是一位访客每分钟可以发送的页面浏览信标数。
+	//
+	// 刻意宽松：读者同时刷新多个标签页或快速翻页不应感知到限流。它只用来挡住紧凑的脚本循环
+	// 反复冲击访问队列与磁盘。不回环豁免，与 allowFriendApply 一致：本地没有基线脚本会连发
+	// 此接口，规则统一也便于测试与运维手工复现 429。
+	blogVisitPerMinute = 120
+	blogVisitBurst     = 120
+
 	// blogFriendApplyPerHour is how many friend applications one address may submit per hour.
 	//
 	// Three, and the burst is the whole allowance: a person fills this form once, perhaps twice
@@ -183,6 +198,7 @@ type blogGuard struct {
 	asks    map[string]*blogGuardEntry // ask frequency buckets // 提问频次桶
 	reacts  map[string]*blogGuardEntry // reaction frequency buckets // 表态频次桶
 	applies map[string]*blogGuardEntry // friend-application buckets // 友链申请频次桶
+	visits  map[string]*blogGuardEntry // page-view beacon buckets // 访问信标频次桶
 	gens    map[string]*blogGuardEntry // generation locks (one answer per address) // 生成锁（每地址一次回答）
 
 	// askActive is the number of generation slots held right now, across every address. It is
@@ -218,6 +234,7 @@ func newBlogGuard() *blogGuard {
 		asks:       make(map[string]*blogGuardEntry),
 		reacts:     make(map[string]*blogGuardEntry),
 		applies:    make(map[string]*blogGuardEntry),
+		visits:     make(map[string]*blogGuardEntry),
 		gens:       make(map[string]*blogGuardEntry),
 		askTimeout: blogAskTimeout,
 		votes:      make(map[string]struct{}),
@@ -440,6 +457,7 @@ func (g *blogGuard) sweepLocked(now time.Time) {
 	}{
 		{g.asks, blogGuardIdleTTL},
 		{g.reacts, blogGuardIdleTTL},
+		{g.visits, blogGuardIdleTTL},
 		{g.gens, blogGuardIdleTTL},
 		{g.applies, blogFriendApplyIdleTTL},
 	} {
@@ -653,6 +671,17 @@ func (g *blogGuard) allowReact(key, slug, kind string, delta int64) reactDecisio
 	return reactAllowed
 }
 
+// allowVisit reports whether this address may send a page-view beacon now.
+//
+// allowVisit 返回该地址此刻是否可以发送页面浏览信标。
+func (g *blogGuard) allowVisit(key string) bool {
+	now := g.now()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.sweepLocked(now)
+	return g.entryLocked(g.visits, key, blogVisitPerMinute, blogVisitBurst, now).lim.AllowN(now, 1)
+}
+
 // allowFriendApply reports whether this address may submit a friend application now.
 //
 // No loopback exemption, unlike allowAsk and allowReact. Those two exist because diagnostic and
@@ -679,6 +708,7 @@ func (g *blogGuard) resetForTest(now func() time.Time) {
 	g.asks = make(map[string]*blogGuardEntry)
 	g.reacts = make(map[string]*blogGuardEntry)
 	g.applies = make(map[string]*blogGuardEntry)
+	g.visits = make(map[string]*blogGuardEntry)
 	g.gens = make(map[string]*blogGuardEntry)
 	g.votes = make(map[string]struct{})
 	g.askActive = 0

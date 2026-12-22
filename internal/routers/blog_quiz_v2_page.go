@@ -47,6 +47,8 @@ type quizPageView struct {
 	blogChrome
 	InitialTab  string
 	GateEnabled bool
+	// IsGuest 标记当前响应是否为免口令本地游客模式外壳（/blog/quiz/guest）。
+	IsGuest bool
 }
 
 // registerBlogQuizV2PageRoutes wires the two pages and the workbench script.
@@ -71,6 +73,13 @@ func registerBlogQuizV2PageRoutes(r gin.IRoutes, appContainer *app.App) {
 	r.GET("/blog/quiz/wrong-book", wrong)
 	r.HEAD("/blog/quiz/wrong-book", wrong)
 
+	// 本地游客模式独立外壳：不走口令 Cookie 门禁，仍挂 private/no-store 防止共享缓存错混。
+	guest := func(c *gin.Context) {
+		serveBlogQuizPageMode(c, appContainer, "plan", "/blog/quiz/guest", true)
+	}
+	r.GET("/blog/quiz/guest", guest)
+	r.HEAD("/blog/quiz/guest", guest)
+
 	// The workbench logic. It is the only asset under this prefix that is not behind the gate:
 	// the gate page itself needs no script, and a browser that is about to be shown the unlock
 	// page has no use for 200 KB of answering UI. Serving it publicly also means the long
@@ -89,6 +98,18 @@ func registerBlogQuizV2PageRoutes(r gin.IRoutes, appContainer *app.App) {
 	}
 	r.GET("/blog/quiz.js", script)
 	r.HEAD("/blog/quiz.js", script)
+
+	// 游客本地适配器脚本：公开、长缓存，必须先于 quiz.js 执行以挂接 __qzGuestFetch。
+	guestScript := func(c *gin.Context) {
+		if _, ok := blogEnabled(c, appContainer); !ok {
+			return
+		}
+		c.Header("Content-Type", "application/javascript; charset=utf-8")
+		c.Header("Cache-Control", "public, max-age=31536000, immutable")
+		c.String(http.StatusOK, blogQuizV2GuestScript)
+	}
+	r.GET("/blog/quiz-guest.js", guestScript)
+	r.HEAD("/blog/quiz-guest.js", guestScript)
 
 	// Static tip QR image shared by the blog Q&A panel ("问道 AI") and the quiz AI coach card.
 	// Public by design — it carries no reader state and must remain visible on unlocked blog pages.
@@ -135,16 +156,23 @@ func quizTipQRContentType(path string) string {
 // 门禁在任何渲染之前检查，它发出的页面与书架用的是同一个：一个口令、一个 Cookie、一个解锁页。
 // 未配置口令时门禁被完全跳过，这正是自托管部署保持原样的原因。
 func serveBlogQuizPage(c *gin.Context, appContainer *app.App, initialTab, next string) {
+	serveBlogQuizPageMode(c, appContainer, initialTab, next, false)
+}
+
+func serveBlogQuizPageMode(c *gin.Context, appContainer *app.App, initialTab, next string, isGuest bool) {
 	cfg, ok := blogEnabled(c, appContainer)
 	if !ok {
 		return
 	}
-	svc := quizV2Service(appContainer)
-	gateEnabled := svc != nil && svc.GateEnabled()
-	if gateEnabled {
-		if _, authed := resolveStudyProfile(c, svc); !authed {
-			renderStudyGatePage(c, appContainer, next, "刷题")
-			return
+	gateEnabled := false
+	if !isGuest {
+		svc := quizV2Service(appContainer)
+		gateEnabled = svc != nil && svc.GateEnabled()
+		if gateEnabled {
+			if _, authed := resolveStudyProfile(c, svc); !authed {
+				renderStudyGatePage(c, appContainer, next, "刷题")
+				return
+			}
 		}
 	}
 
@@ -186,6 +214,7 @@ func serveBlogQuizPage(c *gin.Context, appContainer *app.App, initialTab, next s
 		},
 		InitialTab:  initialTab,
 		GateEnabled: gateEnabled,
+		IsGuest:     isGuest,
 	}); err != nil {
 		blogFail(c, appContainer, err.Error())
 		return
@@ -224,7 +253,7 @@ const blogQuizV2Page = `{{template "bloghead" .}}
 <div class="shell">
 {{template "blogtopbar" .}}
 
-<main id="fns-quiz-app" class="fns-quiz quiz-app" data-initial-tab="{{.InitialTab}}" data-gate-enabled="{{if .GateEnabled}}1{{else}}0{{end}}">
+<main id="fns-quiz-app" class="fns-quiz quiz-app" data-initial-tab="{{.InitialTab}}" data-gate-enabled="{{if .GateEnabled}}1{{else}}0{{end}}"{{if .IsGuest}} data-mode="guest"{{end}}>
   <noscript>
     <div class="qz-card">
       <h1 class="qz-h">刷题工作台需要 JavaScript</h1>
@@ -235,7 +264,8 @@ const blogQuizV2Page = `{{template "bloghead" .}}
 
 {{template "blogfooter" .}}
 </div>
-<script defer src="/blog/quiz.js?v={{quizAssetVer}}"></script>
+{{if .IsGuest}}<script defer src="/blog/quiz-guest.js?v={{quizAssetVer}}"></script>
+{{end}}<script defer src="/blog/quiz.js?v={{quizAssetVer}}"></script>
 </body>
 </html>`
 

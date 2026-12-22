@@ -6,28 +6,16 @@ import (
 	"testing"
 
 	"github.com/yuin/goldmark"
-	"github.com/yuin/goldmark/extension"
-	"github.com/yuin/goldmark/parser"
-	"github.com/yuin/goldmark/renderer/html"
 )
 
-// newTestMarkdown mirrors the production goldmark configuration in NewShareService. If the two
-// drift apart the tests stop proving anything about the real pipeline.
+// newTestMarkdown is the production renderer, not a copy of its configuration: the syntax tests
+// must prove what the real pipeline does, and a second goldmark built here would silently drift
+// away from the one the reader gets (it already had, over WithHardWraps).
 //
-// newTestMarkdown 复刻 NewShareService 里的生产 goldmark 配置。两者一旦分叉，
-// 测试就不再能证明真实管线的行为。
+// newTestMarkdown 就是生产渲染器，而不是它配置的一份副本：语法测试必须证明真实管线的行为，
+// 而在这里另建一个 goldmark 会悄悄与读者拿到的那个分叉（在 WithHardWraps 上已经分叉过了）。
 func newTestMarkdown() goldmark.Markdown {
-	return goldmark.New(
-		goldmark.WithExtensions(
-			extension.GFM,
-			extension.CJK,
-			extension.Footnote,
-			extension.Typographer,
-			Mark,
-		),
-		goldmark.WithParserOptions(parser.WithAutoHeadingID(), blogBlockIDOptions()),
-		goldmark.WithRendererOptions(html.WithUnsafe()),
-	)
+	return newBlogMarkdown()
 }
 
 func render(t *testing.T, md goldmark.Markdown, src string) string {
@@ -90,14 +78,15 @@ func TestCJKSoftBreak(t *testing.T) {
 		t.Errorf("CJK text lost: %q", cjk)
 	}
 
-	// Latin text must keep its separator. goldmark emits the raw newline for a Latin soft break
-	// (the browser collapses it to a space), so the assertion is "a separator survived", not
-	// "it is literally a space".
+	// Latin text must keep its separator. With WithHardWraps (which production uses) the soft
+	// break becomes <br>; without it goldmark emits the raw newline. Either way a separator must
+	// survive.
 	//
-	// 拉丁文本必须保留分隔。对拉丁软换行，goldmark 输出的是原始换行符（浏览器会把它折叠成
-	// 空格），因此断言是「分隔仍然存在」，而不是「它字面上就是空格」。
+	// 拉丁文本必须保留分隔。生产开启 WithHardWraps，软换行会变成 <br>；不开启时 goldmark
+	// 输出原始换行符。无论哪种形式，分隔都必须存在。
 	latin := render(t, md, "first line\nsecond line")
-	if !strings.Contains(latin, "first line\nsecond line") && !strings.Contains(latin, "first line second line") {
+	if !strings.Contains(latin, "first line<br>") && !strings.Contains(latin, "first line\nsecond line") &&
+		!strings.Contains(latin, "first line second line") {
 		t.Errorf("latin soft break lost its separator: %q", latin)
 	}
 
@@ -259,25 +248,34 @@ func TestCalloutAllBuiltInTypes(t *testing.T) {
 	}
 }
 
-// TestCalloutFolding pins the "+"/"-" markers: "-" is collapsed, "+" is expanded, and the
-// native <details> element is what provides the toggle (no JavaScript).
+// TestCalloutFolding pins the "+"/"-" markers: they are stripped from the title and never
+// produce a collapsible <details> wrapper — body folding is disabled on the blog.
 //
-// TestCalloutFolding 固定 "+"/"-" 标记的语义："-" 默认收起，"+" 默认展开，
-// 开关由原生 <details> 提供（无需 JavaScript）。
+// TestCalloutFolding 固定 "+"/"-" 标记的语义：它们会从标题里剥掉，且绝不生成可折叠的
+// <details> 包裹——博客正文禁止折叠。
 func TestCalloutFolding(t *testing.T) {
 	identity := func(s string) string { return s }
 
-	collapsed := preprocessCallouts("> [!faq]- 收起\n> 正文", identity)
-	if !strings.Contains(collapsed, "<details>") {
-		t.Errorf("collapsed callout should render a closed <details>: %s", collapsed)
-	}
-	if strings.Contains(collapsed, "<details open>") {
-		t.Errorf("collapsed callout must not be open: %s", collapsed)
-	}
-
-	expanded := preprocessCallouts("> [!faq]+ 展开\n> 正文", identity)
-	if !strings.Contains(expanded, "<details open>") {
-		t.Errorf("expanded callout should render an open <details>: %s", expanded)
+	for _, tc := range []struct {
+		name string
+		src  string
+		want string
+	}{
+		{"collapsed", "> [!faq]- 收起\n> 正文", `callout-title">收起<`},
+		{"expanded", "> [!faq]+ 展开\n> 正文", `callout-title">展开<`},
+	} {
+		got := preprocessCallouts(tc.src, identity)
+		for _, forbidden := range []string{"<details", "<summary", "callout-title\">收起-", "callout-title\">展开+"} {
+			if strings.Contains(got, forbidden) {
+				t.Errorf("%s callout must render open without %q: %s", tc.name, forbidden, got)
+			}
+		}
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("%s callout title marker not stripped: %s", tc.name, got)
+		}
+		if !strings.Contains(got, "正文") {
+			t.Errorf("%s callout lost its body: %s", tc.name, got)
+		}
 	}
 }
 
@@ -325,5 +323,244 @@ func TestCalloutNestedInlineAtLeastDegrades(t *testing.T) {
 	// documented degradation, not a failure — but the outer wrapper must exist.
 	if !strings.Contains(got, "Outer") {
 		t.Errorf("outer title lost: %s", got)
+	}
+}
+
+// TestIndentedCodeBlockDisabled pins the one deliberate deviation from CommonMark: four leading
+// spaces — or a tab — do not start a code block. These notes are written in Obsidian, where a
+// code block is a fenced block and nothing else, and the CommonMark rule turned an indented list
+// item inside a quote into a black scrolling CODE box. That was the reported defect.
+//
+// The same deviation must not delete text: a line indented by four columns used to be a code
+// block, and once that parser is gone no other default parser claims such a line, so every case
+// below also asserts that the words survived.
+//
+// TestIndentedCodeBlockDisabled 固定了唯一一处对 CommonMark 的刻意偏离：行首四个空格——或一个
+// 制表符——不会开始一个代码块。这些笔记写在 Obsidian 里，那里代码块只有围栏块，而 CommonMark
+// 的这条规则把引用框里一个缩进的列表项变成了黑底横向滚动的 CODE 框。那就是被报告的缺陷。
+//
+// 同一次偏离不许吞掉文字：缩进四列的行原本是代码块，而一旦那个解析器被移除，其余任何默认解析器
+// 都不认领这样的行，因此下面每个用例同时断言文字仍然存在。
+func TestIndentedCodeBlockDisabled(t *testing.T) {
+	md := newTestMarkdown()
+
+	cases := []struct {
+		name string
+		in   string
+		// want are substrings the output must contain: the words that used to be swallowed.
+		// want 是输出必须包含的子串：那些原本会被吞掉的文字。
+		want []string
+		// not are substrings that must be absent: the code box, and the list marker left as
+		// literal text.
+		// not 是必须缺席的子串：代码框，以及被当成字面量留下的列表标记。
+		not []string
+	}{
+		{
+			// The note from the defect report, verbatim: a numbered question, a bullet, a blank
+			// quote line, then a bullet indented by four spaces.
+			//
+			// 缺陷报告里的那篇笔记，逐字照抄：编号问题、一个圆点、一行空的引用，
+			// 然后是一个缩进四格的圆点。
+			name: "the reported note",
+			in: "> 3. 为什么垫高 2.5 mm 不会弄伤关节？\n" +
+				"> * 角度极小：下颌以关节髁突为圆心...\n" +
+				">\n" +
+				">     * **恢复息止𬌗间隙与肌肉舒适区**：注意患者初诊主诉 **“下颌静息位不舒服”**...\n",
+			want: []string{
+				"<blockquote>",
+				"<li>为什么垫高 2.5 mm 不会弄伤关节？</li>",
+				"<li>",
+				"<strong>恢复息止𬌗间隙与肌肉舒适区</strong>",
+				"<strong>“下颌静息位不舒服”</strong>",
+			},
+			not: []string{"<pre>", "<code", "* **", "* <strong>"},
+		},
+		{
+			// Two sibling items in a row: the second one arrives on the Continue path, where the
+			// over-indentation has already been consumed by the enclosing containers. It must
+			// still become its own list item rather than a literal asterisk inside the first
+			// one's paragraph.
+			//
+			// 连续两个同级项：第二个走的是 Continue 路径，此时过度缩进已被外层容器吃掉。
+			// 它仍然必须成为自己的列表项，而不是变成第一项段落里的字面量星号。
+			name: "two sibling over-indented items in a row",
+			in: "> 3. 问题\n" +
+				"> * 第一点\n" +
+				">\n" +
+				">     * **第二点**\n" +
+				">     * **第三点**\n",
+			want: []string{
+				"<li>问题</li>",
+				"<strong>第二点</strong>",
+				"<strong>第三点</strong>",
+			},
+			not: []string{"<pre>", "<code", "* **", "* <strong>"},
+		},
+		{
+			// Deeper than any list item allows, which is what the defect looked like with a
+			// wider indent. The words must survive as a list item, not as a code block and not
+			// as a literal asterisk.
+			//
+			// 比任何列表项允许的都深，也就是缺陷在缩进更宽时的样子。文字必须作为列表项存活，
+			// 而不是作为代码块，也不是作为字面量星号。
+			name: "over-indented list item inside a quote",
+			in:   "> * 父项\n>\n>         * **子项**\n",
+			// The blank quote line makes the list loose, so the parent's text is a paragraph
+			// inside the item; the child is a real list item of its own.
+			//
+			// 空的引用行使列表变成 loose 列表，因此父项的文字是项内的一个段落；
+			// 子项则是一个真正的列表项。
+			want: []string{"<p>父项</p>", "<li><strong>子项</strong></li>"},
+			not:  []string{"<pre>", "<code", "* <strong>"},
+		},
+		{
+			name: "four spaces before a paragraph",
+			in:   "第一段\n\n    缩进四空格的行\n",
+			want: []string{"第一段", "缩进四空格的行"},
+			not:  []string{"<pre>", "<code"},
+		},
+		{
+			name: "a tab before a paragraph",
+			in:   "第一段\n\n\t缩进Tab的行\n",
+			want: []string{"第一段", "缩进Tab的行"},
+			not:  []string{"<pre>", "<code"},
+		},
+		{
+			name: "four spaces inside a quote",
+			in:   "> 引用第一行\n>\n>     缩进四空格的行\n",
+			want: []string{"引用第一行", "缩进四空格的行"},
+			not:  []string{"<pre>", "<code"},
+		},
+		{
+			name: "a tab inside a quote",
+			in:   "> 引用第一行\n>\n>\t缩进Tab的行\n",
+			want: []string{"引用第一行", "缩进Tab的行"},
+			not:  []string{"<pre>", "<code"},
+		},
+		{
+			// A wrapped paragraph keeps its indented continuation: the paragraph is already
+			// open, so the indented line is a soft break, not a new block.
+			//
+			// 折行的段落保留它缩进的续行：段落已经打开，因此缩进行是软换行而不是新块。
+			name: "indented continuation of an open paragraph",
+			in:   "第一段\n    续行文本\n",
+			want: []string{"第一段", "续行文本"},
+			not:  []string{"<pre>", "<code"},
+		},
+	}
+
+	for _, c := range cases {
+		got := render(t, md, c.in)
+		for _, w := range c.want {
+			if !strings.Contains(got, w) {
+				t.Errorf("%s: output %q does not contain %q", c.name, got, w)
+			}
+		}
+		for _, n := range c.not {
+			if strings.Contains(got, n) {
+				t.Errorf("%s: output %q must not contain %q", c.name, got, n)
+			}
+		}
+	}
+}
+
+// TestFencedCodeBlocksStillRender is the other half of the same contract: removing the indented
+// code block parser must not touch fenced blocks, and the indentation *inside* a fence is code and
+// must be preserved byte for byte.
+//
+// TestFencedCodeBlocksStillRender 是同一契约的另一半：移除缩进代码块解析器不得影响围栏块，而围栏
+// 内部的缩进是代码，必须逐字节保留。
+func TestFencedCodeBlocksStillRender(t *testing.T) {
+	md := newTestMarkdown()
+
+	cases := []struct {
+		name string
+		in   string
+		want []string
+	}{
+		{
+			name: "backtick fence with a language and an indented line",
+			in:   "```go\n    func f() {}\n```\n",
+			want: []string{`<pre><code class="language-go">    func f() {}`, "</code></pre>"},
+		},
+		{
+			name: "tilde fence with an indented line",
+			in:   "~~~\n    x := 1\n~~~\n",
+			want: []string{"<pre><code>    x := 1", "</code></pre>"},
+		},
+		{
+			name: "fence inside a list item",
+			in:   "- A\n\n  ```\n      deep\n  ```\n",
+			want: []string{"<li>", "<pre><code>    deep", "</code></pre>"},
+		},
+	}
+	for _, c := range cases {
+		got := render(t, md, c.in)
+		for _, w := range c.want {
+			if !strings.Contains(got, w) {
+				t.Errorf("%s: output %q does not contain %q", c.name, got, w)
+			}
+		}
+	}
+}
+
+// TestNestedListsSurvive is the guard on the fix: the indented-line parser only ever sees a line
+// that is indented relative to the containers already open, so a legitimate nested list — two
+// spaces per level, four spaces at the third — must come out exactly as before, both at the top
+// level and inside a quote.
+//
+// TestNestedListsSurvive 是这次修复的护栏：缩进行解析器只会看到相对于已打开容器缩进的行，因此
+// 合法的嵌套列表——每层两格、第三层四格——必须与从前完全一致，顶层与引用框内都是如此。
+func TestNestedListsSurvive(t *testing.T) {
+	md := newTestMarkdown()
+
+	cases := []struct {
+		name string
+		in   string
+	}{
+		{"three levels", "- A\n  - B\n    - C\n"},
+		{"three levels inside a quote", "> - A\n>   - B\n>     - C\n"},
+		{"four levels", "- A\n  - B\n    - C\n      - D\n"},
+		{"ordered inside unordered", "- A\n  1. B\n  2. C\n"},
+	}
+	for _, c := range cases {
+		got := render(t, md, c.in)
+		if n := strings.Count(got, "<ul>") + strings.Count(got, "<ol>"); n < 2 {
+			t.Errorf("%s: expected nested lists, got %q", c.name, got)
+		}
+		for _, leaf := range []string{"A", "B", "C"} {
+			if !strings.Contains(got, leaf) {
+				t.Errorf("%s: lost %q: %q", c.name, leaf, got)
+			}
+		}
+		if strings.Contains(got, "<pre>") || strings.Contains(got, "<code") {
+			t.Errorf("%s: a nested list must not become code: %q", c.name, got)
+		}
+	}
+}
+
+// TestTableAndFootnoteStillWork guards the extension parsers across the block parser swap: the
+// table extension and the footnote extension register their own parsers, and the swap must leave
+// them registered. A table row and a footnote definition are the two shapes an over-eager block
+// parser list replacement would break first.
+//
+// TestTableAndFootnoteStillWork 守护块级解析器替换之后的扩展解析器：表格与脚注扩展各自注册自己的
+// 解析器，替换必须让它们仍然注册着。表格行与脚注定义，正是粗暴替换块级解析器清单时最先被破坏的
+// 两种形态。
+func TestTableAndFootnoteStillWork(t *testing.T) {
+	md := newTestMarkdown()
+
+	table := render(t, md, "| 项目 | 值 |\n| --- | --- |\n| 甲 | 1 |\n")
+	for _, want := range []string{"<table>", "<th>项目</th>", "<td>甲</td>"} {
+		if !strings.Contains(table, want) {
+			t.Errorf("table output %q does not contain %q", table, want)
+		}
+	}
+
+	footnote := render(t, md, "正文[^1]\n\n[^1]: 脚注内容\n")
+	for _, want := range []string{"footnote", "脚注内容"} {
+		if !strings.Contains(footnote, want) {
+			t.Errorf("footnote output %q does not contain %q", footnote, want)
+		}
 	}
 }

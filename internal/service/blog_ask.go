@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"go.uber.org/zap"
 
@@ -392,6 +393,7 @@ type askCorpus struct {
 	// 分享就会永远对不上：实时列表包含该 id、语料丢弃它，于是每次提问都重建。
 	activeIDs []int64
 	built     time.Time
+	ttl       time.Duration
 }
 
 // sameIDSet reports whether two id lists contain exactly the same ids, ignoring order.
@@ -439,6 +441,68 @@ type askRuntime struct {
 // 而首选线路又总是先试，于是每个问题都要先付掉它的整个往返。实测对一个持续返回 403 的
 // 端点，这是每次提问 1–6 秒的纯浪费。
 const askRouteCooldown = 120 * time.Second
+
+const (
+	// askCorpusCacheMaxUIDs bounds the per-runtime published-corpus map.
+	// askCorpusCacheMaxUIDs 限制每个运行时缓存已发布语料的用户数。
+	askCorpusCacheMaxUIDs = 16
+
+	// askCorpusMaxPlainBytes caps one note's stripped text kept in the corpus.
+	// askCorpusMaxPlainBytes 限制语料中单篇笔记保留的纯文本字节数。
+	askCorpusMaxPlainBytes = 512 << 10
+)
+
+func (rt *askRuntime) cleanExpiredCorpusLocked(now time.Time) {
+	for id, entry := range rt.corpus {
+		if entry == nil {
+			delete(rt.corpus, id)
+			continue
+		}
+		if entry.ttl > 0 && now.Sub(entry.built) >= entry.ttl {
+			delete(rt.corpus, id)
+		}
+	}
+}
+
+func (rt *askRuntime) putCorpusLocked(uid int64, c *askCorpus) {
+	if rt.corpus == nil {
+		rt.corpus = make(map[int64]*askCorpus)
+	}
+	rt.cleanExpiredCorpusLocked(time.Now())
+	rt.corpus[uid] = c
+	for len(rt.corpus) > askCorpusCacheMaxUIDs {
+		var oldestID int64
+		var oldestBuilt time.Time
+		found := false
+		for id, entry := range rt.corpus {
+			var built time.Time
+			if entry != nil {
+				built = entry.built
+			}
+			if !found || built.Before(oldestBuilt) {
+				oldestID, oldestBuilt, found = id, built, true
+			}
+		}
+		if !found {
+			break
+		}
+		delete(rt.corpus, oldestID)
+	}
+}
+
+func truncateUTF8Bytes(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	if max <= 0 {
+		return ""
+	}
+	n := max
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
 
 func (s *shareService) askRT() *askRuntime {
 	s.askMu.Lock()
@@ -494,6 +558,7 @@ func invalidateAskCorpus(uid int64) {
 		delete(rt.corpus, uid)
 		rt.mu.Unlock()
 	}
+	invalidateAskVectorCaches(uid)
 }
 
 // askRouteKey identifies a route for pacing and cooldown bookkeeping.
@@ -589,9 +654,14 @@ func (s *shareService) publishedCorpus(ctx context.Context, uid int64, ttl time.
 	// 因此每次提问都用权威 id 列表校验缓存。该查询只读一张表、返回约 145 个 id；
 	// 实测代价是几毫秒，而端到端回答约两秒。
 	if ttl > 0 {
+		now := time.Now()
 		rt.mu.Lock()
+		rt.cleanExpiredCorpusLocked(now)
 		cached, ok := rt.corpus[uid]
-		fresh := ok && time.Since(cached.built) < ttl
+		fresh := ok && now.Sub(cached.built) < ttl
+		if ok && !fresh {
+			delete(rt.corpus, uid)
+		}
 		rt.mu.Unlock()
 
 		if fresh {
@@ -631,6 +701,10 @@ func (s *shareService) publishedCorpus(ctx context.Context, uid int64, ttl time.
 		}
 		seen[note.Path] = struct{}{}
 
+		plain := blogPlainText(note.Content, 0)
+		if len(plain) > askCorpusMaxPlainBytes {
+			plain = truncateUTF8Bytes(plain, askCorpusMaxPlainBytes)
+		}
 		n := &askNote{
 			ID:          note.ID,
 			VaultID:     note.VaultID,
@@ -638,7 +712,7 @@ func (s *shareService) publishedCorpus(ctx context.Context, uid int64, ttl time.
 			Hash:        note.PathHash,
 			Title:       strings.TrimSuffix(pathBase(note.Path), ".md"),
 			Slug:        s.BuildLocalShortLink(uid, sh.ID),
-			Plain:       blogPlainText(note.Content, 0),
+			Plain:       plain,
 			ContentHash: note.ContentHash,
 			Sort:        float64(firstNonZero(note.UpdatedTimestamp, note.Mtime, note.Ctime)),
 		}
@@ -683,8 +757,9 @@ func (s *shareService) publishedCorpus(ctx context.Context, uid int64, ttl time.
 	}
 
 	if ttl > 0 && sigOK {
+		c.ttl = ttl
 		rt.mu.Lock()
-		rt.corpus[uid] = c
+		rt.putCorpusLocked(uid, c)
 		rt.mu.Unlock()
 	}
 	return c, nil
