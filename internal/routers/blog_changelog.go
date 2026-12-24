@@ -20,8 +20,8 @@ import (
 // 更新记录页（/blog/changelog）与三天内自动更新弹窗脚本（/blog/changelog.js）。
 
 const (
-	blogChangelogAssetVer   = "c3"
-	blogChangelogLatestDate = "2026-12-22"
+	blogChangelogAssetVer   = "c4"
+	blogChangelogLatestDate = "2026-12-24"
 	blogChangelogFirstDate  = "2026-10-19"
 )
 
@@ -60,8 +60,8 @@ type blogChangelogView struct {
 	AskEnabled  bool
 }
 
-// blogChangelogEntries is the full changelog history, from 2026-10-19 to 2026-12-22.
-// blogChangelogEntries 是 2026-10-19 至 2026-12-22 的完整更新记录。
+// blogChangelogEntries is the full changelog history, from 2026-10-19 to 2026-12-24.
+// blogChangelogEntries 是 2026-10-19 至 2026-12-24 的完整更新记录。
 var blogChangelogEntries = []blogChangelogEntry{
 	{
 		Date: "2026-10-19", Month: "2026-10", Tags: []string{"site", "fix"}, Major: true,
@@ -175,15 +175,19 @@ var blogChangelogEntries = []blogChangelogEntry{
 		Date: "2026-12-22", Month: "2026-12", Tags: []string{"quiz", "ai", "site", "fix"}, Major: true,
 		Text: "刷题新增重复题标记与相似题跳过、快斩模式、AI 诊断支持填卡点、加练一组、超百题续拉、缓坡重启和免口令游客模式；调整 3D 列车镜头，修了 iOS 划词冲突和几处移动端排版问题。",
 	},
+	{
+		Date: "2026-12-24", Month: "2026-12", Tags: []string{"site", "quiz", "fix"}, Major: true,
+		Text: "上线更新记录页与新域名直连；新增 3D 圣诞贺卡和可叠加日夜的全站飘雪开关，上架五科期末考点题库，修了移动端弹窗居中位置。",
+	},
 }
 
 // blogChangelogPopupItems is the compact summary shown in the 3-day update popup.
 // blogChangelogPopupItems 是三天内更新弹窗展示的精简摘要。
 var blogChangelogPopupItems = []blogChangelogPopupItem{
-	{Date: "12-22", Text: "刷题新增重复题标记与相似题跳过、快斩模式、加练一组、超百题续拉与缓坡重启"},
-	{Date: "12-22", Text: "AI 解析与错因诊断重写，支持填入自己卡住的地方"},
-	{Date: "12-22", Text: "上线免口令游客模式（进度存本地浏览器，支持导入 1,000 题）"},
-	{Date: "12-22", Text: "3D 列车镜头改为平视停稳转看站牌，修复 iOS 划词冲突与几处排版问题"},
+	{Date: "12-24", Text: "新增 3D 圣诞贺卡（支持定制祝福、生成海报/视频分享）"},
+	{Date: "12-24", Text: "新增全站飘雪主题，开关位于日夜按钮旁，支持亮/暗叠加"},
+	{Date: "12-24", Text: "上线五科期末考点题库，修复移动端弹窗居中位置"},
+	{Date: "12-24", Text: "上线更新记录页与新域名直连"},
 }
 
 // blogChangelogAssetCacheControl returns the cache header for one script request.
