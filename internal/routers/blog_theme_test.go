@@ -656,6 +656,63 @@ func TestBlogThemeBtnInPostAndPageTemplates(t *testing.T) {
 	}
 }
 
+// TestBlogSnowBtnWiring 验证飘雪开关按钮与脚本接入全站：共享外壳、文章页、页面笔记都包含
+// #fns-snow 与 christmas-popup.js / snow.js，且样式表包含 .snow-btn 规则。
+func TestBlogSnowBtnWiring(t *testing.T) {
+	if !strings.Contains(blogChromePartials, blogSnowBtnPartial) {
+		t.Error("blogChromePartials must embed blogSnowBtnPartial")
+	}
+	if n := strings.Count(blogThemeBtnPartial, `id="fns-theme"`); n != 1 {
+		t.Errorf("blogThemeBtnPartial has %d #fns-theme buttons, want 1", n)
+	}
+	if !strings.Contains(blogThemeBtnPartial, `id="fns-snow"`) {
+		t.Error("blogThemeBtnPartial must include #fns-snow next to #fns-theme")
+	}
+	for _, want := range []string{
+		`src="/blog/christmas-popup.js?v={{christmasAssetVer}}"`,
+		`src="/blog/snow.js?v={{snowAssetVer}}"`,
+	} {
+		if !strings.Contains(blogChromePartials, want) {
+			t.Errorf("blogChromePartials missing %q", want)
+		}
+	}
+
+	var postBuf, pageBuf bytes.Buffer
+	if err := blogPostTmpl.Execute(&postBuf, blogPostView{Title: "t · s", SiteName: "s", PostTitle: "标题", ActiveSlug: "slug"}); err != nil {
+		t.Fatalf("execute blogPostTmpl: %v", err)
+	}
+	if err := blogPageTmpl.Execute(&pageBuf, blogPageView{PageTitle: "友链", SiteName: "s", PageAlias: "friends"}); err != nil {
+		t.Fatalf("execute blogPageTmpl: %v", err)
+	}
+	for name, out := range map[string]string{
+		"article page": postBuf.String(),
+		"page note":    pageBuf.String(),
+	} {
+		for _, want := range []string{
+			`id="fns-snow"`,
+			"/blog/christmas-popup.js?v=" + blogChristmasAssetVer,
+			"/blog/snow.js?v=" + blogSnowAssetVer,
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s missing %q", name, want)
+			}
+		}
+	}
+
+	for _, want := range []string{
+		".snow-btn{",
+		".snow-ico{",
+		`.snow-btn[data-snow="on"]`,
+		"@keyframes fns-snow-spin",
+		"@keyframes fns-snow-pop",
+		"prefers-reduced-motion:reduce",
+	} {
+		if !strings.Contains(blogCSS, want) {
+			t.Errorf("blogCSS missing %q", want)
+		}
+	}
+}
+
 // TestBlogRailPanelNotInRiseOrReveal 验证右侧 .rail>.panel 不再参与 fns-rise 延迟入场，
 // 也不在 .reveal 选择器中（首屏立即可见，不闪烁）。
 func TestBlogRailPanelNotInRiseOrReveal(t *testing.T) {

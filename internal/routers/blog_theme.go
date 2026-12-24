@@ -1153,11 +1153,11 @@ html.table-full-open{overflow:hidden}
         换行的页脚链接上下留了 0.35rem 行距，外扩后最高处相接而不交叉；
      3. 不吞掉别的控件 —— 每个 ::after 只挂在自身链接上，z-index 不提升，
         因此顶栏主题键、下拉触发器的命中区不受影响。 */
-.topnav a,.topnav-feed,.dd-sum,.theme-btn,.footer a,.sec-more,.pill,.brand-mark,
+.topnav a,.topnav-feed,.dd-sum,.theme-btn,.snow-btn,.footer a,.sec-more,.pill,.brand-mark,
 .nav-search-btn{
   position:relative;
 }
-.topnav a::after,.topnav-feed::after,.dd-sum::after,.theme-btn::after,
+.topnav a::after,.topnav-feed::after,.dd-sum::after,.theme-btn::after,.snow-btn::after,
 .footer a::after,.sec-more::after,.pill::after,.brand-mark::after,
 .nav-search-btn::after{
   content:"";position:absolute;
@@ -4393,6 +4393,52 @@ html.dark .card-pin{
   transition:background .18s ease,color .18s ease;
 }
 .theme-btn:hover{background:var(--muted);color:var(--foreground)}
+/* 飘雪开关：与 .theme-btn 同尺寸、同圆角、同悬停语汇，紧挨在主题键右侧。
+   开启时图标缓慢自转并染上霜蓝，点击时播放一次弹跳旋转。 */
+.snow-btn{
+  display:inline-flex;align-items:center;justify-content:center;
+  width:32px;height:32px;flex:0 0 32px;border:1px solid transparent;border-radius:8px;
+  background:transparent;color:var(--muted-foreground);cursor:pointer;
+  transition:background .18s ease,color .18s ease,border-color .18s ease,box-shadow .18s ease;
+}
+.snow-btn:hover{background:var(--muted);color:var(--foreground)}
+.snow-ico{
+  width:18px;height:18px;display:block;
+  transition:transform .28s ease,color .2s ease;
+}
+.snow-btn:hover .snow-ico{transform:rotate(22deg)}
+.snow-btn[data-snow="on"]{
+  color:#4a76a8;
+  background:color-mix(in srgb,#4a76a8 12%,transparent);
+  border-color:color-mix(in srgb,#4a76a8 28%,transparent);
+  box-shadow:0 0 0 1px color-mix(in srgb,#4a76a8 10%,transparent);
+}
+.snow-btn[data-snow="on"] .snow-ico{animation:fns-snow-spin 12s linear infinite}
+html.dark .snow-btn[data-snow="on"]{
+  color:#93c5fd;
+  background:color-mix(in srgb,#93c5fd 16%,transparent);
+  border-color:color-mix(in srgb,#93c5fd 30%,transparent);
+  box-shadow:0 0 0 1px color-mix(in srgb,#93c5fd 12%,transparent);
+}
+@media (prefers-color-scheme:dark){
+  html:not(.light) .snow-btn[data-snow="on"]{
+    color:#93c5fd;
+    background:color-mix(in srgb,#93c5fd 16%,transparent);
+    border-color:color-mix(in srgb,#93c5fd 30%,transparent);
+    box-shadow:0 0 0 1px color-mix(in srgb,#93c5fd 12%,transparent);
+  }
+}
+.snow-btn.is-burst .snow-ico{animation:fns-snow-pop .48s cubic-bezier(.22,1,.36,1)}
+@keyframes fns-snow-spin{to{transform:rotate(360deg)}}
+@keyframes fns-snow-pop{
+  0%{transform:scale(1) rotate(0)}
+  45%{transform:scale(1.22) rotate(90deg)}
+  100%{transform:scale(1) rotate(180deg)}
+}
+@media (prefers-reduced-motion:reduce){
+  .snow-btn .snow-ico{transition:none;animation:none}
+  .snow-btn.is-burst .snow-ico{animation:none}
+}
 /* 基线图标与动画层共用一个 19px 盒子。静态 SVG 的 viewBox 是 16 单位满幅，
    图案铺到 19px 之后墨迹约 14px，与下面缩放过的三份动画同一个视觉尺寸。 */
 .theme-btn .ti{display:none;width:19px;height:19px}
@@ -5020,7 +5066,7 @@ body.is-post .rail.is-spring,.graph-panel.is-spring{transition:none!important}
   .dock-thumb{width:44px;height:44px}
   .dock-b svg{width:22px;height:22px}
   .pg{min-width:44px;height:44px}
-  .theme-btn,.burger{width:44px;height:44px}
+  .theme-btn,.snow-btn,.burger{width:44px;height:44px}
   /* 抽屉里的关闭钮：两类抽屉（目录/大纲）共用 .fns-tab，右侧那一枚是关闭入口。 */
   .fns-tab{min-width:44px;min-height:44px}
   /* 图谱面板与全屏层的关闭钮。 */

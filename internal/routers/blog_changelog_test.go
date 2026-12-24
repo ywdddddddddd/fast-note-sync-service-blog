@@ -340,6 +340,17 @@ func TestBlogChangelogCSSParityAndBalance(t *testing.T) {
 	if strings.Contains(blogChangelogPopupCSS, ".chg-hint") {
 		t.Error("blogChangelogPopupCSS must not contain .chg-hint")
 	}
+	if strings.Contains(blogChangelogPopupCSS, "align-items:flex-end") {
+		t.Error("blogChangelogPopupCSS must not contain align-items:flex-end")
+	}
+	mobileStart := strings.Index(blogChangelogPopupCSS, "@media (max-width:560px){")
+	if mobileStart < 0 {
+		t.Fatal("blogChangelogPopupCSS is missing @media (max-width:560px)")
+	}
+	mobileBlock := blogChangelogPopupCSS[mobileStart:]
+	if !strings.Contains(mobileBlock, ".chg-scrim{align-items:center;") {
+		t.Errorf("blogChangelogPopupCSS mobile rule must center .chg-scrim, got: %s", mobileBlock)
+	}
 }
 
 func TestBlogChangelogDayDiffBoundaries(t *testing.T) {
@@ -411,6 +422,34 @@ func TestBlogChangelogEntriesIntegrity(t *testing.T) {
 				t.Errorf("entry %d contains forbidden text %q", i, bad)
 			}
 		}
+	}
+}
+
+func TestBlogChangelogPopupPausedFlag(t *testing.T) {
+	if blogChangelogAssetVer != "c3" {
+		t.Errorf("blogChangelogAssetVer = %q, want c3", blogChangelogAssetVer)
+	}
+	if !blogChangelogPopupPaused {
+		t.Fatal("blogChangelogPopupPaused = false, want true")
+	}
+	src := blogChangelogPopupScript()
+	for _, want := range []string{
+		"var PAUSED = true;",
+		"if (PAUSED) return;",
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("popup script is missing %q", want)
+		}
+	}
+	if strings.Contains(src, "__CHANGELOG_") {
+		t.Error("popup script still contains unresolved __CHANGELOG_ placeholder")
+	}
+
+	orig := blogChangelogPopupPaused
+	defer func() { blogChangelogPopupPaused = orig }()
+	blogChangelogPopupPaused = false
+	if got := blogChangelogPopupScript(); !strings.Contains(got, "var PAUSED = false;") {
+		t.Error("popup script should emit var PAUSED = false; when paused is false")
 	}
 }
 

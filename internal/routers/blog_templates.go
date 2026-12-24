@@ -47,8 +47,10 @@ var blogAssetFuncs = template.FuncMap{
 	// 不同的事件失效：主题与阅读脚本编译在二进制里、随每次部署改变（assetVer 是进程启动时刻），
 	// 而 search.js 携带手工递增的令牌，使那一年的 immutable 缓存只在字节真的变化时才被打破。
 	// 共用 head 片段与两个阅读模板都从这里取它，这正是「一个常量就够」的原因。
-	"searchAssetVer": func() string { return blogSearchAssetVer },
+	"searchAssetVer":    func() string { return blogSearchAssetVer },
 	"changelogAssetVer": func() string { return blogChangelogAssetVer },
+	"christmasAssetVer": func() string { return blogChristmasAssetVer },
+	"snowAssetVer":      func() string { return blogSnowAssetVer },
 	// The theme script is a template function rather than a field on every view: there are six
 	// separate <head> blocks across four files, and adding a field would have meant touching six
 	// view structs — every one of which could be forgotten, leaving that page stuck in light mode
@@ -1281,6 +1283,8 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
      that one constant changes every page's URL at once. -->
 <script defer src="/blog/search.js?v={{searchAssetVer}}"></script>
 <script defer src="/blog/changelog.js?v={{changelogAssetVer}}"></script>
+<script defer src="/blog/christmas-popup.js?v={{christmasAssetVer}}"></script>
+<script defer src="/blog/snow.js?v={{snowAssetVer}}"></script>
 
   <!-- Mobile edge tabs and their drawers.
        Only rendered on reading pages: the home page has no in-page outline, and its side columns
@@ -2440,6 +2444,8 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
      The token is searchAssetVer too, the same constant bloghead and the article page use. -->
 <script defer src="/blog/search.js?v={{searchAssetVer}}"></script>
 <script defer src="/blog/changelog.js?v={{changelogAssetVer}}"></script>
+<script defer src="/blog/christmas-popup.js?v={{christmasAssetVer}}"></script>
+<script defer src="/blog/snow.js?v={{snowAssetVer}}"></script>
 
   <!-- Mobile edge tabs and their drawers.
        Only rendered on reading pages: the home page has no in-page outline, and its side columns

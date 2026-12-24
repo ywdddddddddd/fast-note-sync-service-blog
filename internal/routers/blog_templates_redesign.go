@@ -28,7 +28,7 @@ const blogThemeBtnPartial = `<button type="button" class="theme-btn" id="fns-the
     <svg class="ti ti-auto" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0a8 8 0 1 0 0 16A8 8 0 0 0 8 0Zm5.9 5h-2.3A13 13 0 0 0 10.3 1.6 6.5 6.5 0 0 1 13.9 5ZM8 1.6c.6.8 1.2 2 1.6 3.4H6.4C6.8 3.6 7.4 2.4 8 1.6ZM6.1 1.6A13 13 0 0 0 4.8 5H2.1a6.5 6.5 0 0 1 4-3.4ZM1.6 6.5h2.8a15 15 0 0 0 0 3H1.6a6.5 6.5 0 0 1 0-3Zm3 4.5c.2 1 .5 2 1 2.9a6.5 6.5 0 0 1-3.5-2.9h2.5Zm3.4 3.4a11 11 0 0 1-1.6-3.4h3.2a11 11 0 0 1-1.6 3.4Zm2.3-4.4c.1-1 .1-2 0-3H5.7a13 13 0 0 0 0 3h4.6Zm.6 3.9c.4-.9.7-1.9.9-2.9h2.5a6.5 6.5 0 0 1-3.4 2.9Zm1.1-4.4c.1-1 .1-2 0-3h2.8a6.5 6.5 0 0 1 0 3h-2.8Z"/></svg>
     <svg class="ti ti-dark" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M9.6.75a.75.75 0 0 1 .44.87 5.5 5.5 0 0 0 6.68 6.68.75.75 0 0 1 .87.44 7 7 0 1 1-7.99-7.99Z"/></svg>
     <svg class="ti ti-light" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm0 1.5a.75.75 0 0 1 .75.75v1a.75.75 0 0 1-1.5 0v-1A.75.75 0 0 1 8 13.5Zm0-12a.75.75 0 0 1 .75.75v1a.75.75 0 0 1-1.5 0v-1A.75.75 0 0 1 8 1.5Zm6.5 6.5a.75.75 0 0 1-.75.75h-1a.75.75 0 0 1 0-1.5h1a.75.75 0 0 1 .75.75Zm-12 0a.75.75 0 0 1-.75.75h-1a.75.75 0 0 1 0-1.5h1a.75.75 0 0 1 .75.75Zm10.6-4.6a.75.75 0 0 1 0 1.06l-.7.71a.75.75 0 1 1-1.06-1.06l.7-.71a.75.75 0 0 1 1.06 0ZM4.66 9.94a.75.75 0 0 1 0 1.06l-.7.71A.75.75 0 0 1 2.9 10.65l.7-.71a.75.75 0 0 1 1.06 0Zm8.6 2.77a.75.75 0 0 1-1.06 0l-.7-.71a.75.75 0 1 1 1.06-1.06l.7.7a.75.75 0 0 1 0 1.07ZM4.66 6.06a.75.75 0 0 1-1.06 0l-.7-.7A.75.75 0 1 1 3.96 4.3l.7.7a.75.75 0 0 1 0 1.06Z"/></svg>
-  </button>`
+  </button>` + "\n  " + blogSnowBtnPartial
 
 var blogChromePartials = `
 {{define "bloghead"}}<!DOCTYPE html>
@@ -65,6 +65,8 @@ var blogChromePartials = `
      constant to bump, and every page's URL changes with it. -->
 <script defer src="/blog/search.js?v={{searchAssetVer}}"></script>
 <script defer src="/blog/changelog.js?v={{changelogAssetVer}}"></script>
+<script defer src="/blog/christmas-popup.js?v={{christmasAssetVer}}"></script>
+<script defer src="/blog/snow.js?v={{snowAssetVer}}"></script>
 <style>{{.CSS}}</style>
 </head>
 {{end}}

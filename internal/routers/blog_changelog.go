@@ -20,10 +20,15 @@ import (
 // 更新记录页（/blog/changelog）与三天内自动更新弹窗脚本（/blog/changelog.js）。
 
 const (
-	blogChangelogAssetVer   = "c2"
+	blogChangelogAssetVer   = "c3"
 	blogChangelogLatestDate = "2026-12-22"
 	blogChangelogFirstDate  = "2026-10-19"
 )
+
+// Temporarily pause the 3-day update popup while the Christmas card popup takes priority.
+// Flip back to false to restore the 3-day update popup.
+// 圣诞卡片弹窗优先展示期间，暂时暂停三天内更新弹窗；改回 false 即可恢复三天内更新弹窗。
+var blogChangelogPopupPaused = true
 
 // blogChangelogEntry is one timeline row.
 // blogChangelogEntry 是时间轴上的一条记录。
@@ -214,7 +219,9 @@ func blogChangelogPopupScript() string {
 	latestJSON, _ := json.Marshal(blogChangelogLatestDate)
 	itemsJSON, _ := json.Marshal(blogChangelogPopupItems)
 	cssJSON, _ := json.Marshal(blogChangelogPopupCSS)
+	pausedJSON, _ := json.Marshal(blogChangelogPopupPaused)
 	s := blogChangelogPopupJS
+	s = strings.Replace(s, "__CHANGELOG_PAUSED__", string(pausedJSON), 1)
 	s = strings.Replace(s, "__CHANGELOG_LATEST__", string(latestJSON), 1)
 	s = strings.Replace(s, "__CHANGELOG_ITEMS__", string(itemsJSON), 1)
 	s = strings.Replace(s, "__CHANGELOG_CSS__", string(cssJSON), 1)
@@ -668,7 +675,7 @@ html.light{--chg-border-soft:#00000012;--chg-dot-ring:color-mix(in srgb,var(--gs
 .chg-btn-primary{background:var(--primary);color:var(--primary-foreground);border-color:var(--primary)}
 .chg-btn-primary:hover{background:var(--primary);opacity:.88}
 @media (max-width:560px){
-  .chg-scrim{align-items:flex-end;padding:.65rem}
+  .chg-scrim{align-items:center;padding:.85rem}
   .chg-card{max-width:100%;border-radius:1rem}
 }
 @media (prefers-reduced-motion:reduce){
@@ -682,6 +689,7 @@ html.light{--chg-border-soft:#00000012;--chg-dot-ring:color-mix(in srgb,var(--gs
 const blogChangelogPopupJS = `
 (function () {
   'use strict';
+  var PAUSED = __CHANGELOG_PAUSED__;
   var LATEST = __CHANGELOG_LATEST__;
   var ITEMS = __CHANGELOG_ITEMS__;
   var CSS = __CHANGELOG_CSS__;
@@ -707,6 +715,8 @@ const blogChangelogPopupJS = `
     if (isNaN(tUtc) || isNaN(lUtc)) return NaN;
     return Math.round((tUtc - lUtc) / 86400000);
   }
+
+  if (PAUSED) return;
 
   var diff = diffDays(shanghaiToday(), LATEST);
   if (!(diff >= 0 && diff <= 3)) return;
