@@ -104,6 +104,9 @@ func TestQuizV2GuestScriptStaticGate(t *testing.T) {
 			t.Errorf("GUEST_CSS: `html.dark %s` has no `html:not(.light) %s` twin", sel, sel)
 		}
 	}
+	if !strings.Contains(css, "body.qz-immersive .qzg-topbar{display:none}") {
+		t.Error("GUEST_CSS must hide .qzg-topbar when body.qz-immersive is active")
+	}
 
 	// 语法检查（Node --check）。
 	nodeCheckModule(t, "blogQuizV2GuestScript", src)

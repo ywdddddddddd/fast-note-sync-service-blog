@@ -5107,6 +5107,7 @@ const blogQuizV2GuestScript = `
     '}',
     'html.dark .qzg-topbar{background:color-mix(in srgb,#d97706 20%,var(--card));border-bottom-color:color-mix(in srgb,#f59e0b 45%,var(--border))}',
     'html:not(.light) .qzg-topbar{background:color-mix(in srgb,#d97706 20%,var(--card));border-bottom-color:color-mix(in srgb,#f59e0b 45%,var(--border))}',
+    'body.qz-immersive .qzg-topbar{display:none}',
     '.qzg-topbar-lead{display:flex;align-items:center;gap:.45rem;font-weight:600;color:#b45309}',
     'html.dark .qzg-topbar-lead{color:#fbbf24}',
     'html:not(.light) .qzg-topbar-lead{color:#fbbf24}',
