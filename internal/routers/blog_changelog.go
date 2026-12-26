@@ -20,8 +20,8 @@ import (
 // 更新记录页（/blog/changelog）与三天内自动更新弹窗脚本（/blog/changelog.js）。
 
 const (
-	blogChangelogAssetVer   = "c5"
-	blogChangelogLatestDate = "2026-12-24"
+	blogChangelogAssetVer   = "c6"
+	blogChangelogLatestDate = "2026-12-27"
 	blogChangelogFirstDate  = "2026-10-19"
 )
 
@@ -60,8 +60,8 @@ type blogChangelogView struct {
 	AskEnabled  bool
 }
 
-// blogChangelogEntries is the full changelog history, from 2026-10-19 to 2026-12-24.
-// blogChangelogEntries 是 2026-10-19 至 2026-12-24 的完整更新记录。
+// blogChangelogEntries is the full changelog history, from 2026-10-19 to 2026-12-27.
+// blogChangelogEntries 是 2026-10-19 至 2026-12-27 的完整更新记录。
 var blogChangelogEntries = []blogChangelogEntry{
 	{
 		Date: "2026-10-19", Month: "2026-10", Tags: []string{"site", "fix"}, Major: true,
@@ -179,15 +179,19 @@ var blogChangelogEntries = []blogChangelogEntry{
 		Date: "2026-12-24", Month: "2026-12", Tags: []string{"site", "quiz", "fix"}, Major: true,
 		Text: "上线更新记录页与新域名直连；新增 3D 圣诞贺卡和可叠加日夜的全站飘雪开关，上架五科期末考点题库，修了移动端弹窗居中位置。",
 	},
+	{
+		Date: "2026-12-27", Month: "2026-12", Tags: []string{"quiz", "site", "fix"}, Major: true,
+		Text: "全面优化刷题读写、缓存与前端渲染速度，拆出刷题样式表预压缩并修复游客做题顶栏遮挡；主站波浪线改为仅双波浪线划线（不再误伤 1~2mm 数值范围）；精简友链 3D 列车脚本并改并行加载与显存回收；下线圣诞贺卡，保留飘雪开关。",
+	},
 }
 
 // blogChangelogPopupItems is the compact summary shown in the 3-day update popup.
 // blogChangelogPopupItems 是三天内更新弹窗展示的精简摘要。
 var blogChangelogPopupItems = []blogChangelogPopupItem{
-	{Date: "12-24", Text: "新增 3D 圣诞贺卡（支持定制祝福、生成海报/视频分享）"},
-	{Date: "12-24", Text: "新增全站飘雪主题，开关位于日夜按钮旁，支持亮/暗叠加"},
-	{Date: "12-24", Text: "上线五科期末考点题库，修复移动端弹窗居中位置"},
-	{Date: "12-24", Text: "上线更新记录页与新域名直连"},
+	{Date: "12-27", Text: "全面优化刷题前后端与游客模式速度，修了游客做题顶栏遮挡"},
+	{Date: "12-27", Text: "主站改为仅双波浪线触发删除线，1~2mm 这类范围不再被误划"},
+	{Date: "12-27", Text: "优化友链 3D 列车加载与显存占用，下线圣诞贺卡、保留飘雪开关"},
+	{Date: "12-24", Text: "上线五科期末考点题库、更新记录页与新域名直连"},
 }
 
 // blogChangelogAssetCacheControl returns the cache header for one script request.

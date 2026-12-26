@@ -71,8 +71,8 @@ func TestBlogChangelogPageRenders(t *testing.T) {
 	for _, want := range []string{
 		"更新记录",
 		"2026-10-19",
-		"2026-12-24",
-		"29 条",
+		"2026-12-27",
+		"30 条",
 		"记一下这个站从 2026 年 10 月开始改过什么。",
 		"始于",
 		"最近更新",
@@ -112,7 +112,7 @@ func TestBlogChangelogPageRenders(t *testing.T) {
 		t.Errorf("changelog page has %d theme buttons, want exactly 1 (from blogtopbar)", n)
 	}
 
-	// Extract the embedded ENTRIES JSON and confirm all 29 entries survived intact.
+	// Extract the embedded ENTRIES JSON and confirm all 30 entries survived intact.
 	const marker = "var ENTRIES = "
 	start := strings.Index(body, marker)
 	if start < 0 {
@@ -127,8 +127,8 @@ func TestBlogChangelogPageRenders(t *testing.T) {
 	if err := json.Unmarshal([]byte(body[start:start+end]), &got); err != nil {
 		t.Fatalf("embedded ENTRIES is not valid JSON: %v", err)
 	}
-	if len(got) != 29 {
-		t.Fatalf("embedded ENTRIES has %d entries, want 29", len(got))
+	if len(got) != 30 {
+		t.Fatalf("embedded ENTRIES has %d entries, want 30", len(got))
 	}
 	if !reflect.DeepEqual(got, blogChangelogEntries) {
 		t.Errorf("embedded ENTRIES differs from blogChangelogEntries")
@@ -175,7 +175,7 @@ func TestBlogChangelogScriptServesAndCaches(t *testing.T) {
 
 	for _, want := range []string{
 		"最近有更新",
-		"2026-12-24",
+		"2026-12-27",
 		"3 天内",
 		"知道了",
 		"查看完整记录",
@@ -387,8 +387,8 @@ func TestBlogChangelogDayDiffBoundaries(t *testing.T) {
 }
 
 func TestBlogChangelogEntriesIntegrity(t *testing.T) {
-	if len(blogChangelogEntries) != 29 {
-		t.Fatalf("len(blogChangelogEntries) = %d, want 29", len(blogChangelogEntries))
+	if len(blogChangelogEntries) != 30 {
+		t.Fatalf("len(blogChangelogEntries) = %d, want 30", len(blogChangelogEntries))
 	}
 	if len(blogChangelogPopupItems) != 4 {
 		t.Fatalf("len(blogChangelogPopupItems) = %d, want 4", len(blogChangelogPopupItems))
@@ -426,8 +426,8 @@ func TestBlogChangelogEntriesIntegrity(t *testing.T) {
 }
 
 func TestBlogChangelogPopupPausedFlag(t *testing.T) {
-	if blogChangelogAssetVer != "c5" {
-		t.Errorf("blogChangelogAssetVer = %q, want c5", blogChangelogAssetVer)
+	if blogChangelogAssetVer != "c6" {
+		t.Errorf("blogChangelogAssetVer = %q, want c6", blogChangelogAssetVer)
 	}
 	if blogChangelogPopupPaused {
 		t.Fatal("blogChangelogPopupPaused = true, want false")
