@@ -166,6 +166,9 @@ class Elem {
   dispatch(ev, arg) {
     const l = (this.listeners[ev] || []).slice();
     for (let i = 0; i < l.length; i++) { l[i].call(this, arg || { target: this }); }
+    if (ev === 'change' && this.parentNode && this.parentNode.dispatch) {
+      this.parentNode.dispatch(ev, arg || { target: this });
+    }
   }
   click() {
     if (this.disabled) { return; }
@@ -1258,6 +1261,16 @@ function fetchShim(path, opt) {
       resp.userState.status = 4;
       resp.srs = { qid: q, state: 4, stability: 999, difficulty: 1, reps: 5, lapses: 0, dueAt: 0, lastReviewAt: 1, nextLabel: '已掌握，不再推送', explain: [] };
       resp.dailyStats = { dayYmd: '2026-12-11', planId: 'plan-1', planTodayUniqueDone: 5, profileTodayUniqueDone: 7, planTodayDone: 5, profileTodayDone: 8 };
+      if (globalThis.__FAIL_LEARNED) {
+        globalThis.__FAIL_LEARNED = false;
+        return Promise.resolve(errResp(500, 'learn fail'));
+      }
+      if (globalThis.__HOLD_LEARNED) {
+        globalThis.__HOLD_LEARNED = false;
+        return new Promise(function (resolve) {
+          globalThis.__RESOLVE_LEARNED = function () { resolve(json(resp)); };
+        });
+      }
       return Promise.resolve(json(resp));
     }
     if (globalThis.__FLASHBACK_CAP && body && body.isFlashback) {
@@ -1877,6 +1890,28 @@ function permOrder(permKey, round, n) {
   assert(all('.qz-tree-row.is-bank').every(function (r) {
     return r.querySelector('.qz-caret').getAttribute('aria-expanded') === 'false';
   }), 'every bank starts collapsed in new plan');
+  /* 折叠态勾选父节点：不创建子节点 DOM，但提交范围必须准确无遗漏。 */
+  (function () {
+    all('.qz-tree-row.is-bank')[0].querySelector('.qz-tree-t').click();
+  })();
+  await flush(8);
+  await wait(250);
+  (function () {
+    var est = lastReq('/plans/estimate');
+    eq((est.body.scope.banks || []).join(','), 'final',
+      'checking a collapsed bank parent submits its bank scope without expanding');
+    eq(count('.qz-tree-row.is-l2'), 0, 'collapsed bank creates no child row DOM');
+    var bankRow = all('.qz-tree-row.is-bank')[0];
+    eq(bankRow.querySelector('input').checked, true, 'collapsed bank checkbox reflects whole-bank selection');
+    bankRow.querySelector('.qz-tree-t').click();
+  })();
+  await flush(8);
+  await wait(250);
+  (function () {
+    var est = lastReq('/plans/estimate');
+    eq((est.body.scope.banks || []).length, 0, 'unchecking the collapsed bank clears its scope');
+    eq(count('.qz-tree-row.is-l2'), 0, 'collapsed bank still has no child row DOM');
+  })();
   all('.qz-tree-row.is-bank')[0].querySelector('.qz-caret').click(); await flush(2);
   (function () {
     var cb = all('.qz-tree-group')[0].querySelector('.qz-tree-row.is-l2').querySelector('input');
@@ -1893,6 +1928,13 @@ function permOrder(permKey, round, n) {
       'the bank shows a half tick while a descendant is checked');
   })();
   all('.qz-tree-group')[0].querySelector('.qz-tree-row.is-l2').querySelector('.qz-caret').click(); await flush(2);
+  (function () {
+    var l3 = all('.qz-tree-group')[0].querySelectorAll('.qz-tree-row.is-l3').filter(function (r) {
+      return r.textContent.indexOf('医学细胞生物学') >= 0;
+    })[0];
+    if (l3) { l3.querySelector('.qz-caret').click(); }
+  })();
+  await flush(2);
   (function () {
     var leaf = all('.qz-tree-row.is-l4').filter(function (r) {
       return r.textContent.indexOf('第二章 细胞膜') >= 0;
@@ -1921,6 +1963,8 @@ function permOrder(permKey, round, n) {
     l1cb.dispatch('change', { target: l1cb });
   })();
   await flush(6);
+  all('.qz-tree-row.is-bank')[1].querySelector('.qz-caret').click();
+  await flush(2);
   var subjectRow = all('.qz-tree-group')[1].querySelector('.qz-tree-row.is-l2');
   var subjectCb = subjectRow.querySelector('input');
   subjectCb.checked = true;
@@ -1972,9 +2016,7 @@ function permOrder(permKey, round, n) {
     var dl = one('#qz-deadline');
     assert(dl !== null && dl.value === '', 'a plan without a deadline leaves the date picker empty');
     assert(one('#qz-subj-order') !== null, 'the subject-order list exists');
-    eq(count('.qz-subj-row'), 1, 'the order list holds the one subject the plan already has');
-    assert(one('.qz-subj-row').textContent.indexOf('口腔颌面外科学') >= 0,
-      'the order list names the subject from the directory, not from a hardcoded table');
+    eq(count('.qz-subj-row'), 0, 'the order list is not rendered while the mode is balanced');
     assert(one('#qz-subj-preset').hidden === false,
       'a subject plan offers the basic-to-clinic preset');
     assert(one('#qz-subj-order').parentNode.hidden === true,
@@ -1983,6 +2025,11 @@ function permOrder(permKey, round, n) {
   clickText('.qz-pill', '自定义顺序'); await flush(4);
   assert(one('#qz-subj-order').parentNode.hidden === false,
     'choosing 自定义顺序 unfolds the order list');
+  (function () {
+    eq(count('.qz-subj-row'), 1, 'the order list holds the one subject the plan already has');
+    assert(one('.qz-subj-row').textContent.indexOf('口腔颌面外科学') >= 0,
+      'the order list names the subject from the directory, not from a hardcoded table');
+  })();
   /* 再勾一个学科：清单必须跟着范围走，而且新来的排在末尾。 */
   expand(all('.qz-tree-row.is-bank')[0].querySelector('.qz-caret')); await flush(4);
   (function () {
@@ -2474,6 +2521,7 @@ function permOrder(permKey, round, n) {
     assert(mis.classList.contains('is-sm') && mis.classList.contains('is-soft'),
       'the misclick key is a small soft key, not a second primary');
     mis.click();
+    assert(one('.qz-misclick-btn') === null, 'misclick optimistically restores the unanswered bar');
   })();
   await flush(12);
   (function () {
@@ -2537,6 +2585,11 @@ function permOrder(permKey, round, n) {
   /* qMode 2: multiple choice */
   rowButtons()[1].click(); await flush(8);
   assert(count('.qz-opt') === 3, 'qMode 2 renders its three options');
+  (function () {
+    var q2Stem = one('.qz-qstem').innerHTML;
+    assert(q2Stem.indexOf('qz-ann-ln') >= 0 && q2Stem.indexOf('qz-hl') < 0,
+      'a line with zero annotations uses the inlineFmt fast path inside .qz-ann-ln');
+  })();
   assert(one('#qz-confirm').disabled === true, 'qMode 2 confirm starts disabled');
   all('.qz-opt')[0].click();
   all('.qz-opt')[1].click(); await flush(2);
@@ -4416,6 +4469,8 @@ function permOrder(permKey, round, n) {
     assert(learned !== null && learned.textContent === '已会',
       'unlimited mode bottom bar offers the 已会 key');
     learned.click();
+    assert(one('.qz-learned-btn') === null, '已会 optimistically removes the 已会 key before the response');
+    assert(one('.qz-srsbar') !== null, '已会 optimistically paints the SRS bar');
   })();
   await flush(12);
   (function () {
@@ -5534,6 +5589,94 @@ function permOrder(permKey, round, n) {
     eq(count('.qz-res-row'), 0, '取消收藏 removes the row');
   })();
 
+  /* ── 已会乐观 UI + 切题防乱序 + 失败回滚不污染当前题 ── */
+  await repaintHome();
+  clickText('.qz-tab', '章节刷题'); await flush(8);
+  clickText('.qz-bank', '口腔专业期末考试题'); await flush(8);
+  expand(byText('.qz-acc-h', '大一期末')[0]); await flush(4);
+  expand(byText('.qz-node.is-group', '医学细胞生物学')[0].querySelector('.qz-node-h')); await flush(4);
+  clickText('.qz-node', '第二章 细胞膜'); await flush(12);
+  globalThis.__HOLD_LEARNED = true;
+  (function () {
+    var learned = one('.qz-learned-btn');
+    assert(learned !== null, 'chapter session offers 已会');
+    learned.click();
+    assert(one('.qz-learned-btn') === null, '已会 optimistically removes the 已会 key before the response');
+    assert(byText('.qz-btn', '下一题').length === 1, '已会 optimistically swaps the bar to 下一题');
+    clickText('.qz-btn', '下一题');
+  })();
+  await flush(6);
+  assert(one('.qz-qstem').textContent.indexOf('跨膜转运') >= 0, 'switched to Q9 while learned response is pending');
+  (function () {
+    var r = globalThis.__RESOLVE_LEARNED;
+    globalThis.__RESOLVE_LEARNED = null;
+    if (r) { r(); }
+  })();
+  await flush(12);
+  (function () {
+    var optA = one('.qz-opt[data-orig="A"]');
+    var optB = one('.qz-opt[data-orig="B"]');
+    assert(optA && !optA.disabled && !optA.getAttribute('data-state'), 'stale learned response never marks Q9 option A');
+    assert(optB && !optB.disabled && !optB.getAttribute('data-state'), 'stale learned response never marks Q9 option B');
+    assert(one('#qz-fold') && !one('#qz-fold').classList.contains('is-open'), 'stale learned response never opens Q9 fold');
+    assert(one('.qz-qstem').textContent.indexOf('跨膜转运') >= 0, 'stale learned response never switches away from Q9');
+  })();
+  globalThis.__FAIL_LEARNED = true;
+  (function () {
+    var learned = one('.qz-learned-btn');
+    assert(learned !== null, 'Q9 offers 已会');
+    learned.click();
+    assert(one('.qz-learned-btn') === null, 'Q9 已会 optimistically removes the key');
+    clickText('.qz-btn', '下一题');
+  })();
+  await flush(12);
+  (function () {
+    assert(text().indexOf('操作失败') >= 0, 'failed 已会 surfaces an error toast');
+    assert(one('.qz-qstem').textContent.indexOf('关于细胞膜的结构') >= 0, 'failed 已会 never switches back to Q9');
+    var optA = one('.qz-opt[data-orig="A"]');
+    assert(optA && !optA.disabled && !optA.getAttribute('data-state'), 'failed 已会 never disables Q11 options');
+    iconBtn('上一题').click();
+  })();
+  await flush(8);
+  (function () {
+    assert(one('.qz-qstem').textContent.indexOf('跨膜转运') >= 0, 'returning to Q9 shows the rolled-back question');
+    assert(one('.qz-learned-btn') !== null, 'failed 已会 rollback restores Q9 已会 key');
+    var optA = one('.qz-opt[data-orig="A"]');
+    assert(optA && !optA.disabled && !optA.getAttribute('data-state'), 'failed 已会 rollback restores Q9 options');
+  })();
+  iconBtn('退出刷题').click(); await flush(10);
+
+  /* ── 静默预取：会话代际 sessionGen 丢弃旧批次响应 ── */
+  await repaintHome();
+  globalThis.__QUEUE_OVERRIDE = {
+    plan: PLAN, reviewCount: 0, newCount: 1, questions: [Q1],
+    hasMore: true, isExtraGroup: false, remainingNew: 1, remainingReview: 0, totalRemaining: 1,
+    softOverflow: false, softOverflowAt: -1
+  };
+  globalThis.__QUEUE_NEXT_QUESTIONS = [Q2];
+  globalThis.__HOLD_QUEUE_NEXT = true;
+  one('.qz-cta-b.is-new').click(); await flush(12);
+  assert(typeof globalThis.__RESOLVE_QUEUE_NEXT === 'function', 'boundary prefetch is in flight');
+  iconBtn('退出刷题').click(); await flush(10);
+  globalThis.__QUEUE_OVERRIDE = {
+    plan: PLAN, reviewCount: 0, newCount: 1, questions: [Q1],
+    hasMore: false, isExtraGroup: false, remainingNew: 0, remainingReview: 0, totalRemaining: 0,
+    softOverflow: false, softOverflowAt: -1
+  };
+  one('.qz-cta-b.is-new').click(); await flush(12);
+  (function () {
+    var r = globalThis.__RESOLVE_QUEUE_NEXT;
+    globalThis.__RESOLVE_QUEUE_NEXT = null;
+    if (r) { r(); }
+  })();
+  await flush(12);
+  assert(one('.qz-imm-count').textContent.indexOf('1 / 1') >= 0, 'stale prefetch from old sessionGen is discarded');
+  assert(one('.qz-qstem').textContent.indexOf('最外层') >= 0, 'new session stays on its own question');
+  iconBtn('退出刷题').click(); await flush(10);
+  globalThis.__QUEUE_OVERRIDE = null;
+  globalThis.__QUEUE_NEXT_QUESTIONS = null;
+  globalThis.__HOLD_QUEUE_NEXT = false;
+
 console.log('requests: ' + REQUESTS.length);
   if (failures > 0) {
     console.error('DOM SMOKE FAILED: ' + failures + ' assertion(s)');
@@ -5888,8 +6031,14 @@ func TestQuizV2ScriptUsesTheFontScaleNotInlineSizes(t *testing.T) {
 			t.Errorf("blogQuizV2Script never mentions %q", want)
 		}
 	}
-	if blogQuizV2AssetVer != "q25" {
-		t.Errorf("blogQuizV2AssetVer = %q, want q25", blogQuizV2AssetVer)
+	if !regexp.MustCompile(`^q26-[0-9a-f]{8}$`).MatchString(blogQuizV2AssetVer) {
+		t.Errorf("blogQuizV2AssetVer = %q, want q26-<8 hex content hash>", blogQuizV2AssetVer)
+	}
+	if !regexp.MustCompile(`^q26-[0-9a-f]{8}$`).MatchString(quizGuestAssetVer) {
+		t.Errorf("quizGuestAssetVer = %q, want q26-<8 hex content hash>", quizGuestAssetVer)
+	}
+	if !regexp.MustCompile(`^q26-[0-9a-f]{8}$`).MatchString(quizCSSVer) {
+		t.Errorf("quizCSSVer = %q, want q26-<8 hex content hash>", quizCSSVer)
 	}
 	if strings.Contains(blogQuizV2Script, "M12 2.6v3.1") {
 		t.Error("blogQuizV2Script still carries the old sun-ray gear icon path")
@@ -6157,7 +6306,7 @@ func TestQuizV2GuestPageAndGateRoutes(t *testing.T) {
 					t.Errorf("/blog/quiz/guest body missing %s", want)
 				}
 			}
-			guestTag := `<script defer src="/blog/quiz-guest.js?v=` + blogQuizV2AssetVer + `"></script>`
+			guestTag := `<script defer src="/blog/quiz-guest.js?v=` + quizGuestAssetVer + `"></script>`
 			mainTag := `<script defer src="/blog/quiz.js?v=` + blogQuizV2AssetVer + `"></script>`
 			gIdx := strings.Index(body, guestTag)
 			mIdx := strings.Index(body, mainTag)
@@ -6220,5 +6369,59 @@ func TestQuizV2GuestPageAndGateRoutes(t *testing.T) {
 		strings.Contains(shelfBody, `class="gate-guest-warn"`) ||
 		strings.Contains(shelfBody, `href="/blog/quiz/guest"`) {
 		t.Errorf("shelf gate page must not render quiz guest entry")
+	}
+}
+
+// TestQuizV2PerfContracts pins the performance contracts added in the static-asset / interaction
+// optimization round: content-hashed assets, LRU rich-line cache, 0-annotation fast path, optimistic
+// op sequence guards, sessionGen prefetch isolation, lazy tree/accordion rendering, and CSS motion
+// / mobile GPU rules.
+//
+// TestQuizV2PerfContracts 钉住本轮静态资源与交互流畅度优化的契约：内容哈希、富文本 LRU 缓存、
+// 0 批注快路径、乐观序列号防乱序、sessionGen 预取隔离、折叠树懒渲染与移动端 CSS 动效规则。
+func TestQuizV2PerfContracts(t *testing.T) {
+	for _, want := range []string{
+		"RICH_CACHE_MAX = 300",
+		"if (!kept.length)",
+		"inlineFmt(line)",
+		"q._opSeq",
+		"isCurrentCard",
+		"sessionGen",
+		"_prefetching",
+		"function warmPlanBatch",
+		"function warmQuestionBatch",
+		"function maybeWarmNext",
+		"_qzTreeCtx",
+		"_qzAcc",
+		"_qzGroup",
+		"_optRowsKey",
+		"_orderSensitive",
+	} {
+		if !strings.Contains(blogQuizV2Script, want) {
+			t.Errorf("blogQuizV2Script is missing perf contract %q", want)
+		}
+	}
+	for _, banned := range []string{"querySelectorAll('input:checked')", "querySelectorAll(\"input:checked\")"} {
+		if strings.Contains(blogQuizV2Script, banned) {
+			t.Errorf("blogQuizV2Script relies on DOM checked inputs instead of pure memory: %q", banned)
+		}
+	}
+	for _, want := range []string{
+		".qz-tree,.qz-acc,.qz-sheetp-b,.qz-list{content-visibility:auto;contain-intrinsic-size:auto 48px}",
+		"@keyframes qzFoldIn{from{opacity:0}to{opacity:1}}",
+		".qz-fold.is-open{",
+		".qz-imm-top{height:52px;padding:0 .35rem;background:var(--background);backdrop-filter:none;-webkit-backdrop-filter:none}",
+		".qz-imm-bar{padding:.5rem .6rem calc(.5rem + env(safe-area-inset-bottom,0px));background:var(--background);backdrop-filter:none;-webkit-backdrop-filter:none}",
+	} {
+		if !strings.Contains(blogQuizV2CSS, want) {
+			t.Errorf("blogQuizV2CSS is missing perf rule %q", want)
+		}
+	}
+	foldBody, ok := cssRuleBody(blogQuizV2CSS, ".qz-fold")
+	if !ok {
+		t.Fatal("blogQuizV2CSS has no .qz-fold rule")
+	}
+	if strings.Contains(foldBody, "grid-template-rows") {
+		t.Errorf(".qz-fold still animates layout with grid-template-rows: %s", foldBody)
 	}
 }

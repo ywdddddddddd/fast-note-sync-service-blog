@@ -176,7 +176,7 @@ func (s *QuizV2Service) ListQuizAnnotations(ctx context.Context, profileID strin
 	if len(keys) == 0 {
 		return resp, nil
 	}
-	db, err := s.user()
+	db, err := s.readDB()
 	if err != nil {
 		return nil, err
 	}
@@ -290,7 +290,7 @@ func (s *QuizV2Service) UpsertQuizAnnotation(ctx context.Context, profileID stri
 	if err != nil {
 		return nil, err
 	}
-	db, err := s.user()
+	db, err := s.writeDB()
 	if err != nil {
 		return nil, err
 	}
@@ -398,7 +398,7 @@ func (s *QuizV2Service) PatchQuizAnnotation(ctx context.Context, profileID strin
 	if note != nil && qv2RuneLen(*note) > qv2AnnotationMaxNoteRunes {
 		return nil, ErrQuizAnnotationTooLong
 	}
-	db, err := s.user()
+	db, err := s.writeDB()
 	if err != nil {
 		return nil, err
 	}
@@ -439,7 +439,7 @@ func (s *QuizV2Service) DeleteQuizAnnotation(ctx context.Context, profileID stri
 	if id <= 0 {
 		return nil
 	}
-	db, err := s.user()
+	db, err := s.writeDB()
 	if err != nil {
 		return err
 	}

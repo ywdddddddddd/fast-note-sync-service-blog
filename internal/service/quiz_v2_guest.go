@@ -1071,38 +1071,58 @@ func (s *QuizV2Service) GuestGetFacets(ctx context.Context, bank, subjectID, cha
 	if !IsQuizGuestAllowedBank(bank) {
 		return nil, ErrGuestForbidden
 	}
-	bankDB, idx, err := s.bankAndIndex()
+	bankDB, idx, gen, err := s.bankAndIndexGen()
 	if err != nil {
 		return nil, err
 	}
-	banks := &qv2Banks{sys: bankDB}
-
-	wBank := &qv2Where{}
-	wBank.add("bank_key = ?", bank)
-	subjects, err := qv2QueryFacetGroups(ctx, banks, wBank, "subject_id", "subject_name")
+	subjectID = strings.TrimSpace(subjectID)
+	chapterID = strings.TrimSpace(chapterID)
+	key := fmt.Sprintf("guestfacets|%d|%s|%s|%s", gen, bank, subjectID, chapterID)
+	val, err := s.sysAggGetOrLoad(ctx, key, gen, qv2SysAggCacheTTL, func(loadCtx context.Context) (any, error) {
+		banks := &qv2Banks{sys: bankDB, bankGen: gen}
+		wBank := &qv2Where{}
+		wBank.add("bank_key = ?", bank)
+		subjects, err := qv2QueryFacetGroups(loadCtx, banks, wBank, "subject_id", "subject_name")
+		if err != nil {
+			return nil, err
+		}
+		wSubject := wBank.clone()
+		qv2NodeFilter(wSubject, "subject_id", subjectID, idx)
+		chapters, err := qv2QueryFacetGroups(loadCtx, banks, wSubject, "chapter_id", "chapter_name")
+		if err != nil {
+			return nil, err
+		}
+		wAll := wSubject.clone()
+		qv2NodeFilter(wAll, "chapter_id", chapterID, idx)
+		types, err := s.qv2ScopeTypeBreakdown(loadCtx, banks, wAll)
+		if err != nil {
+			return nil, err
+		}
+		return &dto.QuizGuestFacetsResp{
+			QuizQuestionFacetsResp: dto.QuizQuestionFacetsResp{
+				Subjects: subjects,
+				Chapters: chapters,
+				Types:    types,
+			},
+			Years: []string{},
+		}, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	wSubject := wBank.clone()
-	qv2NodeFilter(wSubject, "subject_id", strings.TrimSpace(subjectID), idx)
-	chapters, err := qv2QueryFacetGroups(ctx, banks, wSubject, "chapter_id", "chapter_name")
-	if err != nil {
-		return nil, err
+	resp, _ := val.(*dto.QuizGuestFacetsResp)
+	if resp == nil {
+		return &dto.QuizGuestFacetsResp{
+			QuizQuestionFacetsResp: *qv2EmptyQuestionFacets(),
+			Years:                  []string{},
+		}, nil
 	}
-	wAll := wSubject.clone()
-	qv2NodeFilter(wAll, "chapter_id", strings.TrimSpace(chapterID), idx)
-	types, err := qv2ScopeTypeBreakdown(ctx, banks, wAll)
-	if err != nil {
-		return nil, err
-	}
-	return &dto.QuizGuestFacetsResp{
-		QuizQuestionFacetsResp: dto.QuizQuestionFacetsResp{
-			Subjects: subjects,
-			Chapters: chapters,
-			Types:    types,
-		},
-		Years: []string{},
-	}, nil
+	cp := *resp
+	cp.Subjects = append([]dto.QuizFacetNodeDTO{}, resp.Subjects...)
+	cp.Chapters = append([]dto.QuizFacetNodeDTO{}, resp.Chapters...)
+	cp.Types = append([]dto.QuizTypeCountDTO{}, resp.Types...)
+	cp.Years = append([]string{}, resp.Years...)
+	return &cp, nil
 }
 
 // GuestEvalAnswer 无状态执行游客判分与 FSRS-5 调度。
@@ -1310,7 +1330,7 @@ func (s *QuizV2Service) ImportGuestProgress(ctx context.Context, profileID strin
 		return resp, nil
 	}
 
-	userDB, err := s.user()
+	userDB, err := s.writeDB()
 	if err != nil {
 		return nil, err
 	}
@@ -1358,6 +1378,7 @@ func (s *QuizV2Service) ImportGuestProgress(ctx context.Context, profileID strin
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
+		s.bumpProfileVersion(profileID)
 	}
 
 	for start := 0; start < len(validStates); start += qv2ChunkSize {
@@ -1404,6 +1425,7 @@ func (s *QuizV2Service) ImportGuestProgress(ctx context.Context, profileID strin
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
+		s.bumpProfileVersion(profileID)
 	}
 
 	return resp, nil

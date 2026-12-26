@@ -25,10 +25,8 @@ package routers
 //	· 原地反馈。答对答错先乐观上色、解析手风琴原地 0fr→1fr 展开、底部决策栏原地换成
 //	  下一组键。整页重建会让读者正在读的那一行跳走，这是这类界面最伤人的一处。
 //
-// blogQuizV2AssetVer 是脚本 URL 上的版本令牌。手工递增而不是用进程启动时刻：
-// 这份脚本编译在二进制里，但它那一年的 immutable 缓存只在字节真的变化时才值得打破，
-// 一个每次重启都变的令牌会让读者在「根本没碰它」的部署后重新下载一遍。
-const blogQuizV2AssetVer = "q25"
+// blogQuizV2AssetVer 是脚本 URL 上的内容哈希版本令牌，定义在 blog_quiz_v2_page.go：
+// 这份脚本编译在二进制里，immutable 缓存只在字节真的变化时才值得打破。
 
 // blogQuizV2Script 是工作台的全部交互。
 //
@@ -173,6 +171,31 @@ const blogQuizV2Script = `
      <mark class="qz-hl qz-hl-n1..n4" data-ann-id="...">；用户高亮优先于加粗与对错。 */
   var ANN_COLORS = ['n1', 'n2', 'n3', 'n4'];
   var richAnnCtx = null;
+  var annVer = 0;
+  var richCache = {};
+  var richCacheOrder = [];
+  var RICH_CACHE_MAX = 300;
+  function richCacheGet(key) {
+    if (!Object.prototype.hasOwnProperty.call(richCache, key)) { return null; }
+    var val = richCache[key];
+    var at = richCacheOrder.indexOf(key);
+    if (at >= 0) { richCacheOrder.splice(at, 1); richCacheOrder.push(key); }
+    return val;
+  }
+  function richCacheSet(key, val) {
+    if (Object.prototype.hasOwnProperty.call(richCache, key)) { richCache[key] = val; return; }
+    richCache[key] = val;
+    richCacheOrder.push(key);
+    while (richCacheOrder.length > RICH_CACHE_MAX) {
+      var old = richCacheOrder.shift();
+      delete richCache[old];
+    }
+  }
+  function annBump() {
+    annVer = (annVer + 1) % 1000000;
+    richCache = {};
+    richCacheOrder = [];
+  }
 
   function annAnchorKey(q, field) {
     if (!q) { return ''; }
@@ -333,8 +356,20 @@ const blogQuizV2Script = `
   }
   function richLine(line, lineIdx, annItems, ctx) {
     var activeCtx = ctx || richAnnCtx;
+    var cacheKey = (activeCtx
+      ? (String(activeCtx.anchorKey || '') + '|' + String(activeCtx.field || '') + '|' + annVer)
+      : 'plain') + '|' + lineIdx + '|' + fnv1a(String(line == null ? '' : line));
+    var hit = richCacheGet(cacheKey);
+    if (hit !== null) { return hit; }
     var kept = annItems && annItems.length ? annValidForLine(annItems, lineIdx, line) : [];
-    if (!kept.length && !activeCtx) { return inlineFmt(line); }
+    if (!kept.length) {
+      var fast = inlineFmt(line);
+      var fastHtml = activeCtx
+        ? ('<span class="qz-ann-ln" data-ann-line="' + lineIdx + '">' + fast + '</span>')
+        : fast;
+      richCacheSet(cacheKey, fastHtml);
+      return fastHtml;
+    }
     var meta = annAnalyzeInline(line);
     var out = '';
     var pos = 0;
@@ -350,10 +385,11 @@ const blogQuizV2Script = `
       pos = a.end;
     }
     if (pos < meta.runes.length) { out += renderRichRange(meta, pos, meta.runes.length); }
-    if (activeCtx) {
-      return '<span class="qz-ann-ln" data-ann-line="' + lineIdx + '">' + out + '</span>';
-    }
-    return out;
+    var html = activeCtx
+      ? ('<span class="qz-ann-ln" data-ann-line="' + lineIdx + '">' + out + '</span>')
+      : out;
+    richCacheSet(cacheKey, html);
+    return html;
   }
   function rich(s) {
     var text = String(s == null ? '' : s).replace(/\r\n|\r/g, '\n');
@@ -3102,6 +3138,7 @@ const blogQuizV2Script = `
       function (v) {
         scheduleMode = v === 'custom' ? 'custom' : 'balanced';
         orderBox.hidden = scheduleMode !== 'custom';
+        renderOrder();
       }));
 
     body.appendChild(numPicker('微块大小（5–100 题）', batchSize, [5, 10, 20, 50],
@@ -3230,6 +3267,13 @@ const blogQuizV2Script = `
     }
 
     function renderOrder() {
+      if (scheduleMode !== 'custom' || orderBox.hidden) {
+        clear(orderList);
+        var presetHidden = qs('#qz-subj-preset');
+        if (presetHidden) { presetHidden.hidden = false; }
+        orderTip.hidden = true;
+        return;
+      }
       initOrder();
       clear(orderList);
       if (!orderRows.length) {
@@ -3881,9 +3925,34 @@ const blogQuizV2Script = `
   function buildScopeTree(host, trees, sel, changed, openState) {
     var open = openState || initTreeOpen(trees, sel);
     clear(host);
+    var ctx = { host: host, trees: trees, sel: sel, changed: changed, open: open, records: [] };
 
+    function syncStates() {
+      for (var i = 0; i < ctx.records.length; i++) {
+        var rec = ctx.records[i];
+        if (rec.isBank) {
+          var bChecked = !!sel.banks[rec.bankId];
+          rec.cb.checked = bChecked;
+          var partial = false;
+          if (!bChecked) {
+            for (var r = 0; r < rec.roots.length; r++) {
+              if (selFlag(sel, rec.roots[r]) || hasCheckedDescendant(sel, rec.roots[r])) { partial = true; break; }
+            }
+          }
+          rec.cb.indeterminate = partial;
+        } else {
+          var inherited = !!sel.banks[rec.bankId];
+          for (var p = 0; p < rec.path.length - 1; p++) {
+            if (selFlag(sel, rec.path[p])) { inherited = true; break; }
+          }
+          var checked = selFlag(sel, rec.node) || inherited;
+          rec.cb.checked = checked;
+          rec.cb.indeterminate = !checked && hasCheckedDescendant(sel, rec.node);
+        }
+      }
+    }
     function redraw() {
-      buildScopeTree(host, trees, sel, changed, open);
+      syncStates();
       changed();
     }
 
@@ -3971,6 +4040,23 @@ const blogQuizV2Script = `
       });
     }
 
+    function fillNodeBody(rec) {
+      if (!rec || rec.filled || !rec.body) { return; }
+      rec.filled = true;
+      for (var i = 0; i < rec.kids.length; i++) {
+        var c = rec.kids[i];
+        appendNode(rec.body, rec.bankId, rec.roots, c, rec.path.concat([c]), rec.depth + 1);
+      }
+    }
+
+    function fillBankBody(rec) {
+      if (!rec || rec.filled || !rec.body) { return; }
+      rec.filled = true;
+      for (var i = 0; i < rec.roots.length; i++) {
+        appendNode(rec.body, rec.bankId, rec.roots, rec.roots[i], [rec.roots[i]], 1);
+      }
+    }
+
     function appendNode(parent, bankId, roots, node, path, depth) {
       var id = treeNodeId(node);
       var title = String(pick(node, ['title', 'name'], '未命名'));
@@ -3985,74 +4071,136 @@ const blogQuizV2Script = `
       }
       cb.checked = selFlag(sel, node) || inherited;
       cb.indeterminate = !cb.checked && hasCheckedDescendant(sel, node);
-      on(cb, 'click', function (e) {
-        if (e && e.stopPropagation) { e.stopPropagation(); }
-      });
       var cbWrap = el('span', 'qz-tree-cb');
       cbWrap.appendChild(cb);
       row.appendChild(cbWrap);
 
-      var box = null;
       var caret = null;
-      function toggleSub(e) {
-        if (e && e.preventDefault) { e.preventDefault(); }
-        if (e && e.stopPropagation) { e.stopPropagation(); }
-        if (!caret || !box) { return; }
-        open.subjects[id] = !open.subjects[id];
-        caret.setAttribute('aria-expanded', open.subjects[id] ? 'true' : 'false');
-        box.hidden = !open.subjects[id];
-      }
+      var box = null;
+      var subOpen = !!open.subjects[id];
       if (kids.length) {
-        var subOpen = !!open.subjects[id];
         caret = caretBtn(subOpen, '展开下级');
         row.appendChild(caret);
         box = el('div', 'qz-tree-body');
         box.hidden = !subOpen;
-        kids.forEach(function (c) {
-          appendNode(box, bankId, roots, c, path.concat([c]), depth + 1);
-        });
-        on(caret, 'click', toggleSub);
       }
 
       row.appendChild(el('span', 'qz-tree-t', title));
-      var tbBadge = appendNodeTypes(row, node, 3, 'qz-tree-types');
+      appendNodeTypes(row, node, 3, 'qz-tree-types');
       var tbTitle = breakdownTitle(pick(node, ['typeBreakdown'], []));
       row.title = tbTitle ? (title + ' · ' + tbTitle) : title;
       row.appendChild(el('span', 'qz-tree-n', num(pick(node, ['questionCount', 'count'], 0), 0) + ' 题'));
       parent.appendChild(row);
       if (box) { parent.appendChild(box); }
 
-      function applyUncheck() {
-        uncheckNode(bankId, roots, path);
-        if (kids.length) {
-          var matches = findSameNameSelected(title, bankId);
-          redraw();
-          if (matches.length) { promptLinkUncheck(title, matches, redraw); }
-          return;
-        }
+      var rec = {
+        isBank: false, bankId: bankId, roots: roots, node: node, path: path,
+        depth: depth, title: title, kids: kids, row: row, cb: cb,
+        caret: caret, body: box, filled: false
+      };
+      row._qzRec = rec;
+      ctx.records.push(rec);
+      if (box && subOpen) { fillNodeBody(rec); }
+    }
+
+    function toggleNode(rec) {
+      if (!rec || !rec.kids.length || !rec.body) { return; }
+      var id = treeNodeId(rec.node);
+      var next = !!rec.body.hidden;
+      open.subjects[id] = next;
+      rec.caret.setAttribute('aria-expanded', next ? 'true' : 'false');
+      rec.body.hidden = !next;
+      if (next) { fillNodeBody(rec); }
+    }
+
+    function toggleBank(rec) {
+      if (!rec || !rec.body) { return; }
+      var next = !!rec.body.hidden;
+      open.banks[rec.bankId] = next;
+      rec.caret.setAttribute('aria-expanded', next ? 'true' : 'false');
+      rec.body.hidden = !next;
+      if (next) { fillBankBody(rec); }
+    }
+
+    function applyCheck(rec) {
+      checkNode(rec.bankId, rec.path);
+      redraw();
+    }
+
+    function applyUncheck(rec) {
+      uncheckNode(rec.bankId, rec.roots, rec.path);
+      if (rec.kids.length) {
+        var matches = findSameNameSelected(rec.title, rec.bankId);
         redraw();
+        if (matches.length) { promptLinkUncheck(rec.title, matches, redraw); }
+        return;
       }
-      function applyCheck() {
-        checkNode(bankId, path);
-        redraw();
-      }
-      on(cb, 'change', function () {
-        if (cb.checked) { applyCheck(); } else { applyUncheck(); }
-      });
-      on(cbWrap, 'click', function (e) {
-        if (e && e.target === cb) { return; }
-        if (e && e.stopPropagation) { e.stopPropagation(); }
-        if (cb.checked) { cb.checked = false; applyUncheck(); } else { cb.checked = true; applyCheck(); }
-      });
-      on(row, 'click', function (e) {
-        if (e && e.target) {
-          if (e.target === cb) { return; }
-          if (cbWrap && (e.target === cbWrap || (cbWrap.contains && cbWrap.contains(e.target)))) { return; }
-          if (caret && (e.target === caret || (caret.contains && caret.contains(e.target)))) { return; }
+      redraw();
+    }
+
+    function applyBankSelection(rec, wantOn) {
+      if (wantOn) { sel.banks[rec.bankId] = true; } else { delete sel.banks[rec.bankId]; }
+      /* 整库勾选覆盖下层，取消整库也连带清掉下层：两种情况下显式条目都只会让
+         scope 变大且互相矛盾。 */
+      rec.roots.forEach(function (n) { clearBranch(sel, n); });
+      redraw();
+    }
+
+    ctx.handleClick = function (e) {
+      var t = e && e.target ? e.target : null;
+      if (!t) { return; }
+      var caret = closestEl(t, '.qz-caret-btn');
+      if (caret) {
+        var rowC = caret.parentNode;
+        var recC = rowC && rowC._qzRec;
+        if (recC) {
+          if (e && e.preventDefault) { e.preventDefault(); }
+          if (e && e.stopPropagation) { e.stopPropagation(); }
+          if (recC.isBank) { toggleBank(recC); } else { toggleNode(recC); }
         }
-        if (cb.checked) { applyUncheck(); } else { applyCheck(); }
+        return;
+      }
+      if (t.tagName && String(t.tagName).toLowerCase() === 'input') { return; }
+      var row = closestEl(t, '.qz-tree-row');
+      if (!row) { return; }
+      var rec = row._qzRec;
+      if (!rec) { return; }
+      if (rec.isBank) {
+        applyBankSelection(rec, !sel.banks[rec.bankId]);
+      } else if (rec.cb.checked) {
+        applyUncheck(rec);
+      } else {
+        applyCheck(rec);
+      }
+    };
+
+    ctx.handleChange = function (e) {
+      var t = e && e.target ? e.target : null;
+      if (!t || !t.tagName || String(t.tagName).toLowerCase() !== 'input') { return; }
+      var row = closestEl(t, '.qz-tree-row');
+      var rec = row && row._qzRec;
+      if (!rec) { return; }
+      if (rec.isBank) {
+        applyBankSelection(rec, !!rec.cb.checked);
+      } else if (rec.cb.checked) {
+        applyCheck(rec);
+      } else {
+        applyUncheck(rec);
+      }
+    };
+
+    if (!host._qzTreeBound) {
+      host._qzTreeBound = true;
+      on(host, 'click', function (e) {
+        var c = host._qzTreeCtx;
+        if (c && c.handleClick) { c.handleClick(e); }
+      });
+      on(host, 'change', function (e) {
+        var c = host._qzTreeCtx;
+        if (c && c.handleChange) { c.handleChange(e); }
       });
     }
+    host._qzTreeCtx = ctx;
 
     trees.forEach(function (t) {
       var roots = arr(t.nodes);
@@ -4074,9 +4222,6 @@ const blogQuizV2Script = `
         });
       }
       bankCb.indeterminate = hasPartial;
-      on(bankCb, 'click', function (e) {
-        if (e && e.stopPropagation) { e.stopPropagation(); }
-      });
       var bankCbWrap = el('span', 'qz-tree-cb');
       bankCbWrap.appendChild(bankCb);
       bankRow.appendChild(bankCbWrap);
@@ -4089,44 +4234,16 @@ const blogQuizV2Script = `
 
       var bankBody = el('div', 'qz-tree-body');
       bankBody.hidden = !bankOpen;
-
-      function toggleBank(e) {
-        if (e && e.preventDefault) { e.preventDefault(); }
-        if (e && e.stopPropagation) { e.stopPropagation(); }
-        open.banks[t.id] = !open.banks[t.id];
-        bankCaret.setAttribute('aria-expanded', open.banks[t.id] ? 'true' : 'false');
-        bankBody.hidden = !open.banks[t.id];
-      }
-      on(bankCaret, 'click', toggleBank);
-
-      function applyBankSelection(wantOn) {
-        if (wantOn) { sel.banks[t.id] = true; } else { delete sel.banks[t.id]; }
-        /* 整库勾选覆盖下层，取消整库也连带清掉下层：两种情况下显式条目都只会让
-           scope 变大且互相矛盾。 */
-        roots.forEach(function (n) { clearBranch(sel, n); });
-        redraw();
-      }
-      on(bankRow, 'click', function (e) {
-        if (e && e.target) {
-          if (e.target === bankCb) { return; }
-          if (bankCbWrap && (e.target === bankCbWrap || (bankCbWrap.contains && bankCbWrap.contains(e.target)))) { return; }
-          if (e.target === bankCaret || (bankCaret.contains && bankCaret.contains(e.target))) { return; }
-        }
-        applyBankSelection(!sel.banks[t.id]);
-      });
-      on(bankCbWrap, 'click', function (e) {
-        if (e && e.target === bankCb) { return; }
-        if (e && e.stopPropagation) { e.stopPropagation(); }
-        applyBankSelection(!sel.banks[t.id]);
-      });
-      on(bankCb, 'change', function () {
-        applyBankSelection(!!bankCb.checked);
-      });
-
-      roots.forEach(function (n) { appendNode(bankBody, t.id, roots, n, [n], 1); });
-
       group.appendChild(bankBody);
+
+      var bankRec = {
+        isBank: true, bankId: t.id, roots: roots, row: bankRow,
+        cb: bankCb, caret: bankCaret, body: bankBody, filled: false
+      };
+      bankRow._qzRec = bankRec;
+      ctx.records.push(bankRec);
       host.appendChild(group);
+      if (bankOpen) { fillBankBody(bankRec); }
     });
   }
 
@@ -4355,6 +4472,52 @@ const blogQuizV2Script = `
     accHost.id = 'qz-acc';
     host.appendChild(accHost);
 
+    function toggleAcc(rec) {
+      if (!rec || !rec.kids.length) { if (rec) { openNode(rec.node, S.bank); } return; }
+      var next = !!rec.box.hidden;
+      S.open[rec.nid] = next;
+      rec.box.hidden = !next;
+      rec.h.setAttribute('aria-expanded', next ? 'true' : 'false');
+      if (next) { rec.fill(); }
+    }
+    function toggleGroup(rec) {
+      if (!rec) { return; }
+      var next = !!rec.box.hidden;
+      S.open[rec.nid] = next;
+      rec.box.hidden = !next;
+      rec.h.setAttribute('aria-expanded', next ? 'true' : 'false');
+      if (next) { rec.fill(); }
+    }
+
+    on(accHost, 'click', function (e) {
+      var t = e && e.target ? e.target : null;
+      if (!t) { return; }
+      var act = closestEl(t, '.qz-node-act');
+      if (act && act._qzOpenNode) {
+        if (e && e.preventDefault) { e.preventDefault(); }
+        openNode(act._qzOpenNode.node, S.bank, act._qzOpenNode.parent);
+        return;
+      }
+      var nodeH = closestEl(t, '.qz-node-h');
+      if (nodeH) {
+        var grp = nodeH.parentNode;
+        var grec = grp && grp._qzGroup;
+        if (grec) { toggleGroup(grec); }
+        return;
+      }
+      var accH = closestEl(t, '.qz-acc-h');
+      if (accH) {
+        var wrap = accH.parentNode;
+        var arec = wrap && wrap._qzAcc;
+        if (arec) { toggleAcc(arec); }
+        return;
+      }
+      var nodeEl = closestEl(t, '.qz-node');
+      if (nodeEl && !nodeEl.classList.contains('is-group') && nodeEl._qzOpenNode) {
+        openNode(nodeEl._qzOpenNode.node, S.bank, nodeEl._qzOpenNode.parent);
+      }
+    });
+
     function renderAccordion() {
       clear(accHost);
       var nodes = S.trees[S.bank];
@@ -4441,16 +4604,15 @@ const blogQuizV2Script = `
 
       var box = el('div', 'qz-acc-b');
       box.hidden = !open || !kids.length;
-      kids.forEach(function (c) { box.appendChild(nodeRow(c, node, kw)); });
+      var filled = false;
+      function fill() {
+        if (filled) { return; }
+        filled = true;
+        kids.forEach(function (c) { box.appendChild(nodeRow(c, node, kw)); });
+      }
+      if (open && kids.length) { fill(); }
       wrap.appendChild(box);
-
-      on(h, 'click', function () {
-        if (!kids.length) { openNode(node, S.bank); return; }
-        open = !open;
-        S.open[nid] = open;
-        box.hidden = !open;
-        h.setAttribute('aria-expanded', open ? 'true' : 'false');
-      });
+      wrap._qzAcc = { node: node, nid: nid, kids: kids, h: h, box: box, fill: fill };
       return wrap;
     }
 
@@ -4479,25 +4641,21 @@ const blogQuizV2Script = `
       var act = el('button', 'qz-node-act', '整科开刷');
       act.type = 'button';
       act.setAttribute('aria-label', '整科开刷 ' + String(pick(node, ['title', 'name'], '未命名')));
-      on(act, 'click', function (e) {
-        if (e && e.preventDefault) { e.preventDefault(); }
-        if (e && e.stopPropagation) { e.stopPropagation(); }
-        openNode(node, S.bank, parent);
-      });
+      act._qzOpenNode = { node: node, parent: parent };
       row.appendChild(act);
       group.appendChild(row);
 
       var box = el('div', 'qz-acc-b');
       box.hidden = !open;
-      kids.forEach(function (c) { box.appendChild(leafRow(c, node)); });
+      var filled = false;
+      function fill() {
+        if (filled) { return; }
+        filled = true;
+        kids.forEach(function (c) { box.appendChild(leafRow(c, node)); });
+      }
+      if (open) { fill(); }
       group.appendChild(box);
-
-      on(h, 'click', function () {
-        open = !open;
-        S.open[nid] = open;
-        box.hidden = !open;
-        h.setAttribute('aria-expanded', open ? 'true' : 'false');
-      });
+      row._qzGroup = { node: node, parent: parent, nid: nid, kids: kids, h: h, box: box, fill: fill };
       return group;
     }
 
@@ -4508,7 +4666,7 @@ const blogQuizV2Script = `
       appendNodeTypes(row, node, 2, 'qz-node-types');
       row.appendChild(nodeBar(node));
       row.appendChild(nodeMeta(node, false));
-      on(row, 'click', function () { openNode(node, S.bank, parent); });
+      row._qzOpenNode = { node: node, parent: parent };
       return row;
     }
 
@@ -5419,7 +5577,7 @@ const blogQuizV2Script = `
     }
   }
 
-  function fetchQuestions(wb, offset) {
+  function fetchQuestions(wb, offset, guardGen) {
     var p = wb.params || {};
     var parts = [];
     function add(k, v) {
@@ -5440,6 +5598,10 @@ const blogQuizV2Script = `
     add('scope_key', wb.scopeKey);
 
     return apiGet(API + '/questions?' + parts.join('&')).then(function (r) {
+      if (guardGen !== undefined &&
+        (S.wb !== wb || wb.sessionGen !== guardGen || sessionGen !== guardGen)) {
+        return null;
+      }
       var items = arr(r && r.questions);
       if (wb._iidSeq === undefined) { wb._iidSeq = wb.list.length; }
       for (var i = 0; i < items.length; i++) {
@@ -5480,9 +5642,12 @@ const blogQuizV2Script = `
 
   var imm = null;
   var skipPop = 0;
+  var sessionGen = 0;
 
   function openSession(opts) {
     if (S.wb) { exitSession(false); }
+    sessionGen++;
+    var gen = sessionGen;
     var wb = {
       title: opts.title || '刷题',
       mode: opts.mode || 'chapter',
@@ -5501,6 +5666,10 @@ const blogQuizV2Script = `
       batchSize: num(opts.batchSize, 0),
       _iidSeq: 0,
       _pendingNextIdx: -1,
+      _prefetching: false,
+      _prefetchTarget: -1,
+      _prefetchErr: null,
+      sessionGen: gen,
       idx: 0,
       state: {}, answers: {}, marked: {}, drafts: {}, notes: {}, fav: {}, wrong: {}, srs: {},
       startedAt: Date.now(), correct: 0, done: 0,
@@ -5545,10 +5714,11 @@ const blogQuizV2Script = `
       if (wb.isExtraGroup === true) { wb.hasMore = false; }
       resetListState(wb, 'openSession');
       hydrate(wb);
+      var annListP = loadAnnotationsFor(wb);
       paintCard();
       paintBar();
-      loadAnnotationsFor(wb).then(function () {
-        if (S.wb === wb) { paintCard(); paintBar(); }
+      annListP.then(function (res) {
+        if (S.wb === wb && res && res.touchedCurrent) { paintCard(); paintBar(); }
       });
       return wb;
     }
@@ -5557,12 +5727,13 @@ const blogQuizV2Script = `
     fetchQuestions(wb, 0).then(function () {
       if (S.wb !== wb) { return; }
       hydrate(wb);
+      var annFetchP = loadAnnotationsFor(wb);
       paintCard();
       paintBar();
       if (!wb.list.length) { toast('这个范围里没有题', true); }
       else { restoreCheckpoint(wb); }
-      return loadAnnotationsFor(wb).then(function () {
-        if (S.wb === wb) { paintCard(); paintBar(); }
+      return annFetchP.then(function (res) {
+        if (S.wb === wb && res && res.touchedCurrent) { paintCard(); paintBar(); }
       });
     }).catch(function (err) {
       if (S.wb !== wb) { return; }
@@ -5573,9 +5744,16 @@ const blogQuizV2Script = `
     return wb;
   }
 
+  function bootViewSig() {
+    var b = S.boot || {};
+    return JSON.stringify([b.plans, b.wrongBookCount, b.favoriteCount, b.totalDone,
+      b.totalCorrect, b.todayDone, b.todayCorrect, S.daily]);
+  }
+
   function exitSession(useHistory) {
     var wb = S.wb;
     if (!wb) { return; }
+    sessionGen++;
     if (wb.autoTimer) { clearTimeout(wb.autoTimer); wb.autoTimer = 0; }
     if (wb.exam && wb.exam.timer) { clearInterval(wb.exam.timer); wb.exam.timer = 0; }
     flushSticky();
@@ -5601,9 +5779,11 @@ const blogQuizV2Script = `
       skipPop++;
       try { window.history.back(); } catch (e) { skipPop = Math.max(0, skipPop - 1); }
     }
+    var tabAtExit = S.tab;
+    var sigBefore = bootViewSig();
     paintView();
     refreshBoot().then(function () {
-      if (!S.wb) { paintView(); }
+      if (!S.wb && S.tab === tabAtExit && bootViewSig() !== sigBefore) { paintView(); }
     });
   }
 
@@ -5709,6 +5889,7 @@ const blogQuizV2Script = `
     var wb = S.wb;
     if (!imm || !imm.fill || !wb) { return; }
     imm.fill.style.width = pct(wb.idx + 1, Math.max(1, wb.list.length)) + '%';
+    if (sheetNode) { updateSheet(wb); }
   }
 
   function paintCount() {
@@ -5819,6 +6000,7 @@ const blogQuizV2Script = `
       host.appendChild(wrap);
     }
     if (explainOpen(q) && relatedEnabled()) { ensureRelated(q); }
+    maybeWarmNext(wb);
   }
 
   function paintBar() {
@@ -6083,7 +6265,7 @@ const blogQuizV2Script = `
       suf.textContent = srsIsMastered(s) ? '' : ' · 下次复习';
       why.hidden = !factors(s);
       if (why.hidden) { syncWhy(false); }
-      refreshSrs(q);
+      refreshSrsBadge(q);
     }
 
     /* 三个键的顺序是刻意的：最左边永远是读者最可能点的那个（真会，即已掌握）。
@@ -6182,6 +6364,7 @@ const blogQuizV2Script = `
 
     syncLabel(cur);
     renderActs(cur);
+    row._qzSync = function (s) { syncLabel(s); renderActs(s); };
     return row;
   }
 
@@ -6197,18 +6380,8 @@ const blogQuizV2Script = `
      五项硬防护：① loadingMore 互斥锁；② 按 qid 去重；③ 空数组立即停续拉并收尾；
      ④ 网络/500 只弹错误 toast、保持当前题并允许重试，绝不误调 finishWB；⑤ 列表/进度/答题卡
      全部按 wb.list.length 渲染防越界。 */
-  function loadMorePlanQueue(wb, targetIdx, restore) {
-    if (!wb || wb.mode !== 'plan' || !wb.planID) { return; }
-    if (wb.loadingMore) { return; }
-    if (wb.isExtraGroup === true) {
-      wb.hasMore = false;
-      finishWB();
-      return;
-    }
-    wb.loadingMore = true;
-    var target = num(targetIdx, wb.idx);
-    if (target < 0) { target = wb.idx; }
-    wb._pendingNextIdx = target;
+  /* planQueuePathFor 构造计划续拉/静默预取共用的 /queue 路径。 */
+  function planQueuePathFor(wb, restore) {
     var kind = wb.kind === 'review' ? 'review' : 'new';
     var exclude = [];
     var seenEx = {};
@@ -6229,36 +6402,140 @@ const blogQuizV2Script = `
     }
     var path = API + '/plans/' + encodeURIComponent(wb.planID) + '/queue?kind=' + encodeURIComponent(kind);
     if (exclude.length) { path += '&exclude=' + encodeURIComponent(exclude.join(',')); }
+    return path;
+  }
+
+  /* maybeWarmNext 在批次边界静默拉下一批：只追加 wb.list，不切题不重绘。
+     用 wb._prefetching 去重，并用 sessionGen 丢弃切计划/切筛选/退出后的旧响应。 */
+  function maybeWarmNext(wb) {
+    if (!wb || S.wb !== wb || wb.mode === 'exam') { return; }
+    if (wb._prefetching || wb.loadingMore || wb._prefetchErr) { return; }
+    if (wb.mode === 'plan') {
+      if (wb.hasMore !== true || wb.isExtraGroup === true || !wb.planID) { return; }
+      if (wb.list.length - wb.idx > 5) { return; }
+      warmPlanBatch(wb);
+      return;
+    }
+    if (wb.list.length < num(wb.total, 0) && wb.list.length - wb.idx <= 10) {
+      warmQuestionBatch(wb);
+    }
+  }
+
+  function appendPlanIncoming(wb, r, reason) {
+    var incoming = arr(r && r.questions);
+    var seen = {};
+    for (var si = 0; si < wb.list.length; si++) {
+      if (wb.list[si] && wb.list[si].qid) { seen[wb.list[si].qid] = true; }
+    }
+    if (wb._iidSeq === undefined) { wb._iidSeq = wb.list.length; }
+    var added = 0;
+    for (var j = 0; j < incoming.length; j++) {
+      var rawQ = incoming[j] || {};
+      var qid = String(rawQ.qid || '');
+      if (!qid || seen[qid]) { continue; }
+      seen[qid] = true;
+      var q = normQ(rawQ);
+      q._iid = 'q' + (wb._iidSeq++);
+      resetAttemptState(q, reason);
+      wb.list.push(q);
+      added++;
+    }
+    wb.remainingNew = num(r && r.remainingNew, 0);
+    wb.remainingReview = num(r && r.remainingReview, 0);
+    wb.totalRemaining = num(r && r.totalRemaining, 0);
+    var more = !!(r && r.hasMore === true) && !(r && r.isExtraGroup === true) && added > 0;
+    wb.hasMore = more;
+    if (added > 0) {
+      wb.total = Math.max(num(wb.total, 0), wb.list.length + wb.totalRemaining);
+    }
+    notifySimDupSkipped(r && r.simDupSkipped);
+    return added;
+  }
+
+  function warmPlanBatch(wb) {
+    var gen = wb.sessionGen;
+    wb._prefetching = true;
+    var path = planQueuePathFor(wb, null);
+    apiGet(path).then(function (r) {
+      if (S.wb !== wb || wb.sessionGen !== gen || sessionGen !== gen) {
+        wb._prefetching = false;
+        return;
+      }
+      var added = appendPlanIncoming(wb, r, 'prefetch');
+      if (!added) { wb.hasMore = false; }
+      wb._prefetching = false;
+      if (added) { hydrate(wb); }
+      var target = num(wb._prefetchTarget, -1);
+      wb._prefetchTarget = -1;
+      if (target >= 0) {
+        if (!added || target >= wb.list.length) { finishWB(); return; }
+        wb.idx = target;
+        paintCard('next');
+        paintBar();
+        if (imm && imm.scroll && typeof imm.scroll.scrollTop === 'number') { imm.scroll.scrollTop = 0; }
+        maybeBatchRestHint(wb, target);
+      }
+    }).catch(function (err) {
+      if (wb.sessionGen === gen) { wb._prefetching = false; }
+      if (S.wb !== wb || wb.sessionGen !== gen || sessionGen !== gen) { return; }
+      if (num(wb._prefetchTarget, -1) >= 0) {
+        wb._prefetchTarget = -1;
+        toast('加载下一批失败：' + ((err && err.message) || '网络异常'), true);
+      } else {
+        wb._prefetchErr = err || { message: '网络异常' };
+      }
+    });
+  }
+
+  function warmQuestionBatch(wb) {
+    var gen = wb.sessionGen;
+    var offset = wb.list.length;
+    wb._prefetching = true;
+    fetchQuestions(wb, offset, gen).then(function (r) {
+      if (S.wb !== wb || wb.sessionGen !== gen || sessionGen !== gen) {
+        wb._prefetching = false;
+        return;
+      }
+      wb._prefetching = false;
+      if (r) { hydrate(wb); }
+      var target = num(wb._prefetchTarget, -1);
+      wb._prefetchTarget = -1;
+      if (target >= 0) {
+        if (!r || target >= wb.list.length) { finishWB(); return; }
+        wb.idx = target;
+        paintCard('next');
+        paintBar();
+        if (imm && imm.scroll && typeof imm.scroll.scrollTop === 'number') { imm.scroll.scrollTop = 0; }
+      }
+    }).catch(function (err) {
+      if (wb.sessionGen === gen) { wb._prefetching = false; }
+      if (S.wb !== wb || wb.sessionGen !== gen || sessionGen !== gen) { return; }
+      if (num(wb._prefetchTarget, -1) >= 0) {
+        wb._prefetchTarget = -1;
+        toast('下一页没取到：' + ((err && err.message) || '网络异常'), true);
+      } else {
+        wb._prefetchErr = err || { message: '网络异常' };
+      }
+    });
+  }
+
+  function loadMorePlanQueue(wb, targetIdx, restore) {
+    if (!wb || wb.mode !== 'plan' || !wb.planID) { return; }
+    if (wb.loadingMore) { return; }
+    if (wb.isExtraGroup === true) {
+      wb.hasMore = false;
+      finishWB();
+      return;
+    }
+    wb.loadingMore = true;
+    var target = num(targetIdx, wb.idx);
+    if (target < 0) { target = wb.idx; }
+    wb._pendingNextIdx = target;
+    var path = planQueuePathFor(wb, restore);
     apiGet(path).then(function (r) {
       wb.loadingMore = false;
       if (S.wb !== wb) { return; }
-      var incoming = arr(r && r.questions);
-      var seen = {};
-      for (var si = 0; si < wb.list.length; si++) {
-        if (wb.list[si] && wb.list[si].qid) { seen[wb.list[si].qid] = true; }
-      }
-      if (wb._iidSeq === undefined) { wb._iidSeq = wb.list.length; }
-      var added = 0;
-      for (var j = 0; j < incoming.length; j++) {
-        var rawQ = incoming[j] || {};
-        var qid = String(rawQ.qid || '');
-        if (!qid || seen[qid]) { continue; }
-        seen[qid] = true;
-        var q = normQ(rawQ);
-        q._iid = 'q' + (wb._iidSeq++);
-        resetAttemptState(q, 'loadMore');
-        wb.list.push(q);
-        added++;
-      }
-      wb.remainingNew = num(r && r.remainingNew, 0);
-      wb.remainingReview = num(r && r.remainingReview, 0);
-      wb.totalRemaining = num(r && r.totalRemaining, 0);
-      var more = !!(r && r.hasMore === true) && !(r && r.isExtraGroup === true) && added > 0;
-      wb.hasMore = more;
-      if (added > 0) {
-        wb.total = Math.max(num(wb.total, 0), wb.list.length + wb.totalRemaining);
-      }
-      notifySimDupSkipped(r && r.simDupSkipped);
+      var added = appendPlanIncoming(wb, r, 'loadMore');
       if (!added) {
         wb.hasMore = false;
         wb._pendingNextIdx = -1;
@@ -6275,8 +6552,6 @@ const blogQuizV2Script = `
       wb._pendingNextIdx = -1;
       paintCard('next');
       paintBar();
-      paintProg();
-      paintCount();
       if (imm && imm.scroll && typeof imm.scroll.scrollTop === 'number') { imm.scroll.scrollTop = 0; }
       maybeBatchRestHint(wb, target);
     }).catch(function (err) {
@@ -6290,8 +6565,6 @@ const blogQuizV2Script = `
         wb.total = Math.max(num(wb.total, 0), wb.list.length);
         paintCard();
         paintBar();
-        paintProg();
-        paintCount();
       }
       toast('加载下一批失败：' + (err.message || '网络异常'), true);
     });
@@ -6307,13 +6580,27 @@ const blogQuizV2Script = `
     if (n < 0) { return; }
     if (n >= wb.list.length) {
       if (wb.mode === 'plan') {
+        if (wb._prefetchErr) {
+          var pe = wb._prefetchErr;
+          wb._prefetchErr = null;
+          toast('加载下一批失败：' + (pe.message || '网络异常'), true);
+          return;
+        }
         if (wb.hasMore === true) {
+          if (wb._prefetching) { wb._prefetchTarget = n; return; }
           if (!wb.loadingMore) { loadMorePlanQueue(wb, n); }
           return;
         }
         finishWB();
         return;
       }
+      if (wb._prefetchErr) {
+        var qe = wb._prefetchErr;
+        wb._prefetchErr = null;
+        toast('下一页没取到：' + (qe.message || '网络异常'), true);
+        return;
+      }
+      if (wb._prefetching) { wb._prefetchTarget = n; return; }
       if (wb.list.length < wb.total && !wb.loadingMore) {
         wb.loadingMore = true;
         fetchQuestions(wb, wb.list.length).then(function () {
@@ -6339,6 +6626,7 @@ const blogQuizV2Script = `
     paintBar();
     if (imm && imm.scroll && typeof imm.scroll.scrollTop === 'number') { imm.scroll.scrollTop = 0; }
     if (dir === 'next') { maybeBatchRestHint(wb, n); }
+    maybeWarmNext(wb);
   }
 
   function finishWB() {
@@ -6414,8 +6702,6 @@ const blogQuizV2Script = `
           wb.idx = target;
           paintCard('next');
           paintBar();
-          paintProg();
-          paintCount();
         }).catch(function (err) {
           if (S.wb !== wb) { return; }
           wb.list.splice(Math.min(i, wb.list.length), 0, q);
@@ -6423,8 +6709,6 @@ const blogQuizV2Script = `
           wb.total = Math.max(num(wb.total, 0), wb.list.length);
           paintCard();
           paintBar();
-          paintProg();
-          paintCount();
           toast('下一页没取到：' + (err.message || '网络异常'), true);
         });
         return;
@@ -6434,8 +6718,6 @@ const blogQuizV2Script = `
     }
     paintCard('next');
     paintBar();
-    paintProg();
-    paintCount();
     if (imm && imm.scroll && typeof imm.scroll.scrollTop === 'number') { imm.scroll.scrollTop = 0; }
   }
 
@@ -6684,13 +6966,16 @@ const blogQuizV2Script = `
   var ORDER_SENSITIVE_RE = /(以上|上述|下面?|前[两三四五二]?[项个]?|其余|所有选项).*(均|都|全|各)?(对|错|是|否|正确|错误|不对|不是|符合|一致|成立|除外)|选项\s*[A-E]|[A-E]\s*[和与及+、\/]\s*[A-E].*(?:均|都|全|对|错|正确|错误|是)|^[A-E]{2,}(?:均|都)?(?:对|错|正确|错误)?$/i;
 
   function hasOrderSensitiveOptions(q) {
+    if (!q) { return false; }
+    if (q._orderSensitive !== undefined) { return !!q._orderSensitive; }
     var lists = [arr(q && q.optionList), arr(q && q.groupOptions)];
     for (var i = 0; i < lists.length; i++) {
       for (var j = 0; j < lists[i].length; j++) {
         var text = String((lists[i][j] && lists[i][j].text) || '').trim();
-        if (text && ORDER_SENSITIVE_RE.test(text)) { return true; }
+        if (text && ORDER_SENSITIVE_RE.test(text)) { q._orderSensitive = true; return true; }
       }
     }
+    q._orderSensitive = false;
     return false;
   }
 
@@ -6732,6 +7017,10 @@ const blogQuizV2Script = `
      走同一套排列，因此「A–E 五个备选答案」与下面的按钮永远对得上。 */
   function optionRows(q) {
     var src = (q.groupType === 'b1' && q.groupOptions.length) ? q.groupOptions : arr(q.optionList);
+    var cacheKey = String(num(q._flashRound, 0)) + '|' + (S.recite ? 1 : 0) + '|' +
+      (S.prefs.shuffleOptions ? 1 : 0) + '|' + (S.prefs.shuffleFlashback !== false ? 1 : 0) + '|' +
+      (S.wb && S.wb.sessionSeed ? S.wb.sessionSeed : '') + '|' + src.length;
+    if (q._optRowsKey === cacheKey && q._optRowsCache) { return q._optRowsCache; }
     var idx = permIndexes(q, src.length);
     var rows = [];
     for (var i = 0; i < idx.length; i++) {
@@ -6742,6 +7031,8 @@ const blogQuizV2Script = `
         text: String(op.text == null ? '' : op.text)
       });
     }
+    q._optRowsKey = cacheKey;
+    q._optRowsCache = rows;
     return rows;
   }
 
@@ -7601,7 +7892,7 @@ const blogQuizV2Script = `
     return box;
   }
 
-  function refreshSrs(q, host) {
+  function refreshSrsBadge(q, host) {
     var wb = S.wb;
     var box = host || qs('#qz-srs', cardScope(q));
     if (!box) { return; }
@@ -7612,6 +7903,17 @@ const blogQuizV2Script = `
     }
     box.hidden = false;
     box.appendChild(el('span', 'qz-srs-badge', srsNextLabel(wb.srs[q.qid] || q.srs)));
+  }
+
+  function refreshSrs(q, host) {
+    refreshSrsBadge(q, host);
+    var wb = S.wb;
+    if (!wb || !q) { return; }
+    var barRow = imm && imm.bar ? qs('.qz-srsbar', imm.bar) : null;
+    if (!barRow) { barRow = qs('.qz-srsbar', document); }
+    if (barRow && typeof barRow._qzSync === 'function') {
+      barRow._qzSync(wb.srs[q.qid] || q.srs);
+    }
   }
 
   /* ── 11.3.1 单题轨迹（M11） ────────────────────────────────────────
@@ -7762,9 +8064,10 @@ const blogQuizV2Script = `
     if (!S.ann[key]) { S.ann[key] = []; }
     var list = S.ann[key];
     for (var i = 0; i < list.length; i++) {
-      if (String(list[i].id) === String(item.id)) { list[i] = item; return item; }
+      if (String(list[i].id) === String(item.id)) { list[i] = item; annBump(); return item; }
     }
     list.push(item);
+    annBump();
     return item;
   }
   function annSaveRemote(payload, cb) {
@@ -7802,6 +8105,7 @@ const blogQuizV2Script = `
           }
         }
       }
+      annBump();
       if (cb) { cb(r); }
       return r;
     });
@@ -7812,12 +8116,13 @@ const blogQuizV2Script = `
         if (!Object.prototype.hasOwnProperty.call(S.ann, key)) { continue; }
         S.ann[key] = S.ann[key].filter(function (x) { return String(x.id) !== String(id); });
       }
+      annBump();
       if (cb) { cb(); }
       return r;
     });
   }
   function loadAnnotationsFor(wb) {
-    if (!wb || !wb.list || !wb.list.length) { return Promise.resolve(); }
+    if (!wb || !wb.list || !wb.list.length) { return Promise.resolve({ touchedCurrent: false, count: 0 }); }
     var qids = [], groupKeys = [], seenQ = {}, seenG = {};
     for (var i = 0; i < wb.list.length; i++) {
       var q = wb.list[i];
@@ -7828,10 +8133,14 @@ const blogQuizV2Script = `
     var parts = [];
     if (qids.length) { parts.push('qids=' + encodeURIComponent(qids.join(','))); }
     if (groupKeys.length) { parts.push('groupKeys=' + encodeURIComponent(groupKeys.join(','))); }
-    if (!parts.length) { return Promise.resolve(); }
+    if (!parts.length) { return Promise.resolve({ touchedCurrent: false, count: 0 }); }
     return apiGet(API + '/annotations?' + parts.join('&')).then(function (r) {
       var items = arr(r && r.items);
       var fallbackKey = String((r && r.anchorKey) || '');
+      var currentQ = wb.list[wb.idx] || null;
+      var curKey = currentQ ? annAnchorKey(currentQ, 'stem') : '';
+      var curCaseKey = currentQ ? annAnchorKey(currentQ, 'case') : '';
+      var touchedCurrent = false;
       for (var j = 0; j < items.length; j++) {
         var it = items[j];
         if (!it) { continue; }
@@ -7839,6 +8148,10 @@ const blogQuizV2Script = `
         var key = String(it.anchorKey || (field === 'case'
           ? (it.groupKey || fallbackKey) : (it.qid || fallbackKey)));
         if (!key) { continue; }
+        if (currentQ && (key === curKey || (curCaseKey && key === curCaseKey) ||
+          String(it.qid || '') === String(currentQ.qid || ''))) {
+          touchedCurrent = true;
+        }
         if (!S.ann[key]) { S.ann[key] = []; }
         var list = S.ann[key];
         var found = false;
@@ -7847,8 +8160,9 @@ const blogQuizV2Script = `
         }
         if (!found) { list.push(it); }
       }
-      return r;
-    }).catch(function () { return null; });
+      if (items.length) { annBump(); }
+      return { touchedCurrent: touchedCurrent, count: items.length };
+    }).catch(function () { return { touchedCurrent: false, count: 0 }; });
   }
   function annOverlaps(q, field, line, start, end) {
     var items = annItemsFor(q, field);
@@ -8412,6 +8726,7 @@ const blogQuizV2Script = `
       if (!Object.prototype.hasOwnProperty.call(S.ann, key)) { continue; }
       S.ann[key] = (S.ann[key] || []).filter(function (x) { return String(x.id) !== String(id); });
     }
+    annBump();
   }
   function noteHasSignal(q) {
     if (!q) { return false; }
@@ -9143,6 +9458,68 @@ const blogQuizV2Script = `
     for (var i = 0; i < list.length; i++) { resetAttemptState(list[i], reason); }
   }
 
+  function copyMap(m) {
+    var o = {};
+    for (var k in (m || {})) {
+      if (Object.prototype.hasOwnProperty.call(m, k)) { o[k] = m[k]; }
+    }
+    return o;
+  }
+  function snapQFields(q) {
+    return {
+      correct: q.correct, answered: q.answered, userChoice: q.userChoice,
+      pending: arr(q.pending).slice(), correctAnswer: q.correctAnswer,
+      _selfRating: q._selfRating, _open: q._open, revealed: q.revealed,
+      _attemptId: q._attemptId, _attemptPh: q._attemptPh, _sending: q._sending,
+      _excluded: copyMap(q._excluded), _exTrace: arr(q._exTrace).slice(),
+      _diag: q._diag, _diagBusy: q._diagBusy, _shownAt: q._shownAt,
+      _activeMs: q._activeMs, _activeSince: q._activeSince,
+      _resetReason: q._resetReason, _reverting: q._reverting,
+      srs: q.srs, status: q.status, done: q.done, wasCorrect: q.wasCorrect,
+      lastChoice: q.lastChoice, fav: q.fav, inWrong: q.inWrong,
+      wrongCount: q.wrongCount, noteText: q.noteText
+    };
+  }
+  function restoreQFields(q, f) {
+    if (!q || !f) { return; }
+    for (var k in f) { if (Object.prototype.hasOwnProperty.call(f, k)) { q[k] = f[k]; } }
+  }
+  function snapAnswerState(q, wb) {
+    return {
+      q: snapQFields(q),
+      wb: {
+        done: wb.done, correct: wb.correct,
+        answers: copyMap(wb.answers), state: copyMap(wb.state),
+        wrong: copyMap(wb.wrong), srs: copyMap(wb.srs),
+        requeue: copyMap(wb.requeue), idx: wb.idx, list: wb.list.slice()
+      }
+    };
+  }
+  function restoreAnswerState(q, wb, snap) {
+    if (!q || !wb || !snap) { return; }
+    var curQ = wb.list[wb.idx] || null;
+    restoreQFields(q, snap.q);
+    var ws = snap.wb;
+    wb.done = ws.done; wb.correct = ws.correct;
+    wb.answers = copyMap(ws.answers); wb.state = copyMap(ws.state);
+    wb.wrong = copyMap(ws.wrong); wb.srs = copyMap(ws.srs);
+    wb.requeue = copyMap(ws.requeue); wb.list = ws.list.slice();
+    if (curQ) {
+      var at = wb.list.indexOf(curQ);
+      if (at >= 0) { wb.idx = at; }
+      else { wb.idx = Math.max(0, Math.min(ws.idx, wb.list.length - 1)); }
+    } else {
+      wb.idx = ws.idx;
+    }
+  }
+  function bumpOpSeq(q) {
+    q._opSeq = num(q._opSeq, 0) + 1;
+    return q._opSeq;
+  }
+  function isCurrentCard(wb, q) {
+    return !!(wb && S.wb === wb && wb.list[wb.idx] === q);
+  }
+
   function localJudge(q, choice, rating) {
     if (isSubjective(q)) { return num(rating, 0) >= 3; }
     var want = letters(q.answer);
@@ -9292,7 +9669,7 @@ const blogQuizV2Script = `
   /* resetSubjectivePending 把一道主观题退回「未作答、解析仍展开」。
      底栏的「已掌握 √」与 SRS 条的「已掌握 √」是同一个动作的两个入口，因此共用这一份：
      清作答态、退回进度、换新 attemptId 重起表，三个自评键重新出现。 */
-  function resetSubjectivePending(q, nextSrs, hadMastered) {
+  function applySubjectiveUnmaster(q, nextSrs, hadMastered) {
     var wb = S.wb;
     if (!wb || !q) { return; }
     dropSrsCard(wb, q, nextSrs);
@@ -9308,6 +9685,12 @@ const blogQuizV2Script = `
     if (wb.done > 0) { wb.done--; }
     if (hadMastered && wb.correct > 0) { wb.correct--; }
     q._attemptId = newAttemptId();
+  }
+
+  function resetSubjectivePending(q, nextSrs, hadMastered) {
+    var wb = S.wb;
+    if (!wb || !q) { return; }
+    applySubjectiveUnmaster(q, nextSrs, hadMastered);
     paintCard();
     paintBar();
     toast('已取消掌握，恢复正常复习');
@@ -9319,14 +9702,33 @@ const blogQuizV2Script = `
     if (!wb || !q) { return; }
     if (btn) { btn.disabled = true; }
     var wasCorrect = !!q.correct;
+    var attemptId = String(q._attemptId || '');
+    var snap = snapAnswerState(q, wb);
+    var seq = bumpOpSeq(q);
+    applySubjectiveUnmaster(q, null, wasCorrect);
+    if (isCurrentCard(wb, q)) {
+      paintCard();
+      paintBar();
+    }
     apiPost(API + '/srs/adjust', {
       qid: q.qid, planId: wb.planID || '', action: 'unmaster', rating: 0,
-      attemptId: String(q._attemptId || '')
+      attemptId: attemptId
     }).then(function (next) {
       if (S.wb !== wb) { return; }
-      resetSubjectivePending(q, next, wasCorrect);
+      if (seq !== q._opSeq) { return; }
+      dropSrsCard(wb, q, next);
+      if (isCurrentCard(wb, q)) { refreshSrs(q); }
+      toast('已取消掌握，恢复正常复习');
     }).catch(function (err) {
-      if (btn) { btn.disabled = false; }
+      if (seq !== q._opSeq) {
+        toast('取消掌握失败：' + (err.message || '网络异常'), true);
+        return;
+      }
+      restoreAnswerState(q, wb, snap);
+      if (isCurrentCard(wb, q)) {
+        paintCard();
+        paintBar();
+      }
       toast('取消掌握失败：' + (err.message || '网络异常'), true);
     });
   }
@@ -9362,9 +9764,10 @@ const blogQuizV2Script = `
     n.hidden = !txt;
   }
 
-  function sendAnswer(q, choice, rating, action) {
+  function sendAnswer(q, choice, rating, action, opts) {
     var wb = S.wb;
     if (!wb) { return; }
+    var seq = (opts && opts.seq !== undefined) ? opts.seq : bumpOpSeq(q);
     q._sending = true;
     setAttemptPhase(q, 'sending');
     var payload = {
@@ -9411,14 +9814,19 @@ const blogQuizV2Script = `
       q._sending = false;
       if (S.wb !== wb) { return r; }
       setAttemptPhase(q, 'done');
-      applyResult(q, r, choice, rating, action);
+      if (seq === q._opSeq) { applyResult(q, r, choice, rating, action, seq); }
       return r;
     }).catch(function (err) {
       q._sending = false;
       if (S.wb !== wb) { return null; }
+      if (seq !== q._opSeq) { return null; }
+      if (opts && typeof opts.onFail === 'function') {
+        opts.onFail(err);
+        return null;
+      }
       /* 服务端不可达时仍然本地判一次：读者至少能看到对错与解析。
          代价是这一次的进度没上云，所以必须说出来，而不是静静地把分数留在本地。 */
-      applyResult(q, null, choice, rating, action);
+      applyResult(q, null, choice, rating, action, seq);
       toast('这次作答没能同步：' + (err.message || '网络异常'), true);
       return null;
     });
@@ -9446,12 +9854,42 @@ const blogQuizV2Script = `
     if (btn) { btn.disabled = true; }
     var attemptId = String(q._attemptId || '');
     var backIdx = wb.idx;
-    sendAnswer(q, '', 0, 'learned').then(function (r) {
-      if (S.wb !== wb) { return; }
-      if (!r) {
-        if (btn) { btn.disabled = false; }
-        return;
+    var wasAnswered = !!q.answered;
+    var snap = snapAnswerState(q, wb);
+    var seq = bumpOpSeq(q);
+    var isCur = isCurrentCard(wb, q);
+    q.correctAnswer = q.correctAnswer || q.answer;
+    q.correct = true;
+    q.answered = true;
+    q.userChoice = '';
+    q.pending = [];
+    wb.answers[q.qid] = '';
+    if (!wasAnswered) { wb.done++; }
+    wb.state[q._iid] = 'ok';
+    if (isCur) {
+      applyOptionStates(q);
+      refreshSrs(q);
+      paintBar();
+      paintProg();
+      paintCount();
+    }
+    sendAnswer(q, '', 0, 'learned', {
+      seq: seq,
+      onFail: function (err) {
+        if (seq !== q._opSeq) {
+          toast('操作失败：' + (err.message || '网络异常'), true);
+          return;
+        }
+        restoreAnswerState(q, wb, snap);
+        if (isCurrentCard(wb, q)) {
+          paintCard();
+          paintBar();
+        }
+        toast('操作失败：' + (err.message || '网络异常'), true);
       }
+    }).then(function (r) {
+      if (S.wb !== wb) { return; }
+      if (!r) { return; }
       applyDailyStats(r.dailyStats);
       toastAction('已标为已会 · 今日不再推送', '撤回', function () {
         retractAnswer(q, attemptId, 'undo_learned', backIdx);
@@ -9465,10 +9903,18 @@ const blogQuizV2Script = `
     if (!q || !q.qid) { return; }
     var attemptId = newAttemptId();
     if (btn) { btn.disabled = true; }
+    var seq = bumpOpSeq(q);
+    var snap = snapQFields(q);
+    q.status = 4;
+    q.done = true;
+    q.wasCorrect = true;
+    q.answered = true;
+    q.correct = true;
     apiPost(API + '/answer', {
       qid: q.qid, choice: '', rating: 0, mode: 'wrong', scopeKey: '', planId: '',
       index: 0, isSrs: !!q.srs, action: 'learned', attemptId: attemptId
     }).then(function (r) {
+      if (seq !== q._opSeq) { return; }
       if (r && r.dailyStats) { applyDailyStats(r.dailyStats); }
       if (onDone) { onDone(r, false); }
       toastAction('已标为已会 · 今日不再推送', '撤回', function () {
@@ -9483,7 +9929,10 @@ const blogQuizV2Script = `
         });
       }, 10000);
     }).catch(function (err) {
-      if (btn) { btn.disabled = false; }
+      if (seq === q._opSeq) {
+        restoreQFields(q, snap);
+        if (btn) { btn.disabled = false; }
+      }
       toast('操作失败：' + (err.message || '网络异常'), true);
     });
   }
@@ -9522,25 +9971,24 @@ const blogQuizV2Script = `
       if (num(backIdx, -1) >= 0 && num(backIdx, 0) < wb.list.length) { wb.idx = num(backIdx, 0); }
       paintCard();
       paintBar();
-      paintProg();
-      paintCount();
       toast(reason === 'undo_learned' ? '已撤回「已会」，这道题回到队列' : '已撤回这次判定，请重新作答');
     }).catch(function (err) {
       toast('撤回失败：' + (err.message || '网络异常'), true);
     });
   }
 
-  function applyResult(q, r, choice, rating, action) {
+  function applyResult(q, r, choice, rating, action, seq) {
     var wb = S.wb;
     if (!wb) { return; }
     var isCurrent = (S.wb === wb && wb.list[wb.idx] === q);
+    var domOK = isCurrent && (seq === undefined || seq === q._opSeq);
     /* 服务端拒绝一次回闪（序号不符，或耗时不可能）时丢弃这次判定：不判分、不计数，
        并如实告诉读者今天已经回闪够三次，而不是让他对着一个没有反馈的按钮反复点。 */
     if (r && r.flashbackRejected) {
       q._sending = false;
       q.answered = false;
       q.pending = [];
-      if (isCurrent) {
+      if (domOK) {
         toast('今日已巩固 6 轮，暂入明日继续复习');
         paintBar();
       }
@@ -9556,12 +10004,10 @@ const blogQuizV2Script = `
       for (var ci = wb.list.length - 1; ci >= wb.idx; ci--) {
         if (wb.list[ci] && wb.list[ci].qid === q.qid) { wb.list.splice(ci, 1); }
       }
-      if (isCurrent) {
+      if (domOK) {
         if (wb.idx >= wb.list.length) { finishWB(); return; }
         paintCard('next');
         paintBar();
-        paintProg();
-        paintCount();
       }
       return;
     }
@@ -9571,34 +10017,49 @@ const blogQuizV2Script = `
       q._sending = false;
       q.answered = false;
       q.pending = [];
-      if (isCurrent) {
+      if (domOK) {
         toast('请先选择自评档位');
         paintBar();
       }
       return;
     }
+    var prevAnswered = !!q.answered;
+    var prevCorrect = !!q.correct;
+    var prevChoice = String(q.userChoice == null ? '' : q.userChoice);
+    var prevAnswer = String(q.correctAnswer || q.answer || '');
     var correct = action ? false : (r ? !!r.correct : localJudge(q, choice, rating));
     /* 「已会」不是一个判定：服务端把卡片推到毕业，这里把这一格涂成已掌握。
        它不计正确率（读者没有作答），也不排回闪。 */
     if (action === 'learned') {
-      q.correctAnswer = r && r.correctAnswer ? String(r.correctAnswer) : q.answer;
+      var learnedWant = r && r.correctAnswer ? String(r.correctAnswer) : q.answer;
+      var learnedSame = domOK && prevAnswered && prevCorrect === true &&
+        prevChoice === '' && prevAnswer === String(learnedWant || '');
+      q.correctAnswer = learnedWant;
       q.correct = true;
       q.answered = true;
       q.userChoice = '';
       q.pending = [];
       wb.answers[q.qid] = '';
-      wb.done++;
+      if (!prevAnswered) { wb.done++; }
       wb.state[q._iid] = 'ok';
       if (r && r.userState) { mergeUserState(q, r.userState); }
       if (r && r.srs) { wb.srs[q.qid] = r.srs; q.srs = r.srs; }
       if (r && r.dailyStats) { applyDailyStats(r.dailyStats); }
-      if (!isCurrent) { return; }
+      if (!domOK) { return; }
+      if (learnedSame) {
+        refreshSrs(q);
+        paintProg();
+        paintCount();
+        return;
+      }
       applyOptionStates(q);
       refreshSrs(q);
       paintBar();
       return;
     }
     var want = r && r.correctAnswer ? String(r.correctAnswer) : q.answer;
+    var same = domOK && prevAnswered && prevCorrect === correct &&
+      prevChoice === String(choice || '') && prevAnswer === String(want || '');
     q.correctAnswer = want;
     q.correct = correct;
     q.answered = true;
@@ -9634,11 +10095,17 @@ const blogQuizV2Script = `
       requeueFlashback(q, gap);
     }
 
-    if (!isCurrent) { return; }
-    applyOptionStates(q);
-    refreshFold(q);
-    refreshSrs(q);
-    paintBar();
+    if (!domOK) { return; }
+    if (same) {
+      refreshSrs(q);
+      paintProg();
+      paintCount();
+    } else {
+      applyOptionStates(q);
+      refreshFold(q);
+      refreshSrs(q);
+      paintBar();
+    }
     if (correct && r && r.quickSlashed === true) {
       var qsAttempt = String(r.attemptId || q._attemptId || '');
       var qsBackIdx = wb.idx;
@@ -9723,54 +10190,65 @@ const blogQuizV2Script = `
   function revertMisclick(q, btn) {
     var wb = S.wb;
     if (!wb || !q || q._reverting) { return; }
+    var attemptId = String(q._attemptId || '');
+    var wasCorrect = !!q.correct;
+    var snap = snapAnswerState(q, wb);
+    var seq = bumpOpSeq(q);
     q._reverting = true;
     if (btn) { btn.disabled = true; }
+    /* 乐观撤回：先拆回闪克隆、退进度、把题退回未作答，请求在后台跑。 */
+    for (var i = wb.list.length - 1; i > wb.idx; i--) {
+      var it = wb.list[i];
+      if (it && it._isFlashback && it._parentIid === q._iid && !it.answered) {
+        wb.list.splice(i, 1);
+        wb.requeue[q.qid] = Math.max(0, num(wb.requeue[q.qid], 0) - 1);
+      }
+    }
+    if (wb.done > 0) { wb.done--; }
+    if (wasCorrect && wb.correct > 0) { wb.correct--; }
+    delete wb.state[q._iid];
+    delete wb.wrong[q.qid];
+    resetAttemptState(q, 'misclick');
+    q.correct = false;
+    q.userChoice = '';
+    q._selfRating = 0;
+    q._open = undefined;
+    q._attemptId = newAttemptId();
+    delete wb.answers[q.qid];
+    dropSrsCard(wb, q, null);
+    if (isCurrentCard(wb, q)) {
+      paintCard();
+      paintBar();
+    }
     apiPost(API + '/answer/retract', {
       qid: q.qid,
-      attemptId: String(q._attemptId || ''),
+      attemptId: attemptId,
       reason: 'misclick',
       planId: wb.planID || ''
     }).then(function (r) {
       q._reverting = false;
       if (S.wb !== wb) { return; }
-      /* 1) 拆掉这次失败插入的回闪克隆。只动当前题之后的那些：
-         已经在身后的克隆已经过去了，删它会错位 wb.idx。 */
-      for (var i = wb.list.length - 1; i > wb.idx; i--) {
-        var it = wb.list[i];
-        if (it && it._isFlashback && it._parentIid === q._iid && !it.answered) {
-          wb.list.splice(i, 1);
-          wb.requeue[q.qid] = Math.max(0, num(wb.requeue[q.qid], 0) - 1);
-        }
-      }
-      /* 2) 这一次判定带来的进度与错题标记一并退回。
-         wrong 只在服务端确认这道题已不在错题本时才删：它可能是更早一次真的答错留下的。 */
+      if (seq !== q._opSeq) { return; }
       var us = (r && (r.restoredUserState || r.userState)) || null;
-      if (wb.done > 0) { wb.done--; }
-      if (q.correct && wb.correct > 0) { wb.correct--; }
-      delete wb.state[q._iid];
-      if (!(us && us.isWrongBook === true)) { delete wb.wrong[q.qid]; }
-      /* 3) 这道题回到干净未作答状态，并重新起表。 */
-      resetAttemptState(q, 'misclick');
-      q.correct = false;
-      q.userChoice = '';
-      q._selfRating = 0;
-      q._open = undefined;
-      q._attemptId = newAttemptId();
       if (us) { mergeUserState(q, us); }
-      /* 服务端保留的选择才是真的选择；否则这一题不该留着上一轮的答案。 */
+      if (us && us.isWrongBook === true) { wb.wrong[q.qid] = true; } else { delete wb.wrong[q.qid]; }
       var keptChoice = String((us && us.lastChoice) || '');
       if (keptChoice) { wb.answers[q.qid] = keptChoice; } else { delete wb.answers[q.qid]; }
-      /* 零稳定度的卡片已被服务端删掉：不清 q.srs，重答时会误发 isSrs: true。 */
       dropSrsCard(wb, q, r && (r.restoredSrs || r.srs));
-      /* 4) 重画：选项回到可选、解析收起、底栏回到未作答的样子。 */
-      paintCard();
-      paintBar();
-      paintProg();
-      paintCount();
+      applyDailyStats(r && r.dailyStats);
+      if (isCurrentCard(wb, q)) { refreshSrs(q); }
       toast('已撤回错判，请重新作答');
     }).catch(function (err) {
+      if (seq !== q._opSeq) {
+        toast('撤回失败：' + (err.message || '网络异常'), true);
+        return;
+      }
+      restoreAnswerState(q, wb, snap);
       q._reverting = false;
-      if (btn) { btn.disabled = false; }
+      if (isCurrentCard(wb, q)) {
+        paintCard();
+        paintBar();
+      }
       toast('撤回失败：' + (err.message || '网络异常'), true);
     });
   }
@@ -9824,6 +10302,40 @@ const blogQuizV2Script = `
 
   var sheetNode = null;
 
+  function buildSheetGrid(grid, wb) {
+    clear(grid);
+    for (var i = 0; i < wb.list.length; i++) {
+      var q = wb.list[i];
+      var b = el('button', 'qz-grid-b', String(i + 1));
+      b.type = 'button';
+      b.setAttribute('data-idx', String(i));
+      b.setAttribute('data-s', wb.state[q._iid] || 'todo');
+      if (i === wb.idx) { b.setAttribute('data-cur', '1'); }
+      if (wb.marked[q._iid]) { b.setAttribute('data-mark', '1'); }
+      grid.appendChild(b);
+    }
+  }
+
+  function updateSheet(wb) {
+    if (!sheetNode || !wb) { return; }
+    var badge = qs('.qz-sheetp-h .qz-badge', sheetNode);
+    if (badge) { badge.textContent = (wb.idx + 1) + ' / ' + wb.list.length; }
+    var grid = qs('.qz-grid', sheetNode);
+    if (!grid) { return; }
+    if (grid.children.length !== wb.list.length) {
+      buildSheetGrid(grid, wb);
+      return;
+    }
+    for (var i = 0; i < wb.list.length; i++) {
+      var q = wb.list[i];
+      var b = grid.children[i];
+      if (!q || !b) { continue; }
+      b.setAttribute('data-s', wb.state[q._iid] || 'todo');
+      if (i === wb.idx) { b.setAttribute('data-cur', '1'); } else { b.removeAttribute('data-cur'); }
+      if (wb.marked[q._iid]) { b.setAttribute('data-mark', '1'); } else { b.removeAttribute('data-mark'); }
+    }
+  }
+
   function openSheet() {
     var wb = S.wb;
     if (!wb || sheetNode) { return; }
@@ -9841,24 +10353,18 @@ const blogQuizV2Script = `
 
     var body = el('div', 'qz-sheetp-b');
     var grid = el('div', 'qz-grid');
-    for (var i = 0; i < wb.list.length; i++) {
-      (function (i2) {
-        var q = wb.list[i2];
-        var b = el('button', 'qz-grid-b', String(i2 + 1));
-        b.type = 'button';
-        var st = wb.state[q._iid] || 'todo';
-        b.setAttribute('data-s', st);
-        if (i2 === wb.idx) { b.setAttribute('data-cur', '1'); }
-        if (wb.marked[q._iid]) { b.setAttribute('data-mark', '1'); }
-        on(b, 'click', function () {
-          flushSticky();
-          closeSticky(true);
-          go(i2);
-          if (window.innerWidth <= 860) { toggleSheet(); }
-        });
-        grid.appendChild(b);
-      })(i);
-    }
+    buildSheetGrid(grid, wb);
+    on(grid, 'click', function (e) {
+      var t = e && e.target ? e.target : null;
+      var btn = closestEl(t, '.qz-grid-b');
+      if (!btn || !sheetNode || !S.wb) { return; }
+      var idx = num(btn.getAttribute('data-idx'), -1);
+      if (idx < 0 || idx >= S.wb.list.length) { return; }
+      flushSticky();
+      closeSticky(true);
+      go(idx);
+      if (window.innerWidth <= 860) { toggleSheet(); }
+    });
     body.appendChild(grid);
 
     var legend = el('div', 'qz-legend');
@@ -10084,6 +10590,12 @@ const blogQuizV2Script = `
 
   function reloadSessionQuestions(wb) {
     if (!wb) { return; }
+    sessionGen++;
+    wb.sessionGen = sessionGen;
+    wb._prefetching = false;
+    wb._prefetchTarget = -1;
+    wb._prefetchErr = null;
+    wb.loadingMore = false;
     wb.list = [];
     wb.idx = 0;
     wb.total = 0;
@@ -10844,7 +11356,7 @@ const blogQuizV2Script = `
     bar.appendChild(sp);
     host.appendChild(bar);
 
-    var resCard = el('div', 'qz-card qz-card-tight');
+    var resCard = el('div', 'qz-card qz-card-tight qz-list');
     host.appendChild(resCard);
 
     function collect() {
@@ -11128,7 +11640,7 @@ const blogQuizV2Script = `
     bar.appendChild(sp);
     host.appendChild(bar);
 
-    var listBox = el('div', 'qz-card qz-card-tight');
+    var listBox = el('div', 'qz-card qz-card-tight qz-list');
     host.appendChild(listBox);
 
     var facetMode = tab === 'wrong' ? 'wrong' : 'favorite';
@@ -11495,15 +12007,29 @@ const blogQuizV2Script = `
     S.detail.loading = true;
     S.detail.error = '';
     if (S.tab === 'plan-detail' && S.detail.planID === id) { paintView(); }
-    apiGet(API + '/plans/' + encodeURIComponent(id) + '/analytics?days=' + win).then(function (r) {
+    var analyticsPath = API + '/plans/' + encodeURIComponent(id) + '/analytics?days=' + win;
+    var forecastPath = API + '/plans/' + encodeURIComponent(id) + '/forecast';
+    var pAnalytics = apiGet(analyticsPath);
+    var pForecast = S.detail.forecast
+      ? Promise.resolve(null)
+      : apiGet(forecastPath).catch(function () { return null; });
+    Promise.all([pAnalytics, pForecast]).then(function (res) {
       if (S.tab !== 'plan-detail' || S.detail.planID !== id) { return; }
+      var r = res[0];
+      var fc = res[1];
       S.detail.loading = false;
       S.detail.data = r || {};
       if (r && r.plan) { S.detail.plan = r.plan; }
+      if (fc) {
+        S.detail.forecast = fc;
+        var items = arr(fc && fc.items);
+        var out = [];
+        for (var i = 0; i < items.length; i++) {
+          out.push({ dayOffset: i, label: forecastDayLabel(i), dueCount: num(items[i].dueCount, 0) });
+        }
+        S.detail.data.forecast7d = out;
+      }
       paintView();
-      /* 分析载荷里的 forecast7d 只是逐日到期量，没有三分支、观察期与反压建议：
-         那些只有 /forecast 端点才有，因此这里补一次；切趋势窗口时已有预测就不再重复拉。 */
-      if (!S.detail.forecast) { loadPlanForecast(id, 0); }
     }).catch(function (err) {
       if (S.tab !== 'plan-detail' || S.detail.planID !== id) { return; }
       S.detail.loading = false;

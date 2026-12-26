@@ -23,6 +23,7 @@ const blogQuizV2GuestScript = `
   var DEFAULT_PLAN_ID = 'guest_default_kaoyan';
   var QTY_PRESETS = [10, 20, 30, 50, 100];
   var EXTRA_PRESETS = [5, 10, 15, 20];
+  var SYNC_CHANNEL_NAME = 'ywd-quiz-guest-sync';
 
   var BLOCK_TITLE = '游客不可用高级功能';
   var BLOCK_MESSAGE = '游客不可用高级功能 — 如需 AI 错因解析、云端同步、划词批注与全题库，请联系站长获取身份令牌';
@@ -91,8 +92,17 @@ const blogQuizV2GuestScript = `
     openPromise: null,
     failed: false,
     errorMsg: '',
-    seeded: false
+    seeded: false,
+    seedPromise: null
   };
+
+  /* 内存工作区缓存与并发读去重：避免每次接口调用触发 7 表全量 getAll()。 */
+  var workspaceCache = null;
+  var workspaceIndexCache = null;
+  var workspaceInflight = null;
+  var workspaceCacheEpoch = 0;
+  var syncChannel = null;
+  var syncChannelInit = false;
 
   /* 内存元信息缓存：拉取题目列表或 eval 返回后暂存 bank/chapter/subject 名称，
      避免状态表缺省时丢失章节归属。 */
@@ -831,12 +841,18 @@ const blogQuizV2GuestScript = `
   }
 
   function metaSet(key, value) {
-    return idbPut('meta', { key: key, value: value });
+    return runWritePut('meta', { key: key, value: value }).then(function (res) {
+      bumpWorkspaceWriteVersion();
+      cacheSetMeta(key, value);
+      broadcastWorkspaceInvalidate();
+      return res;
+    });
   }
 
   function ensureSeeded() {
     if (idbState.seeded) { return Promise.resolve(); }
-    return idbTx(['meta'], 'readwrite', function (tx, setResult, fail) {
+    if (idbState.seedPromise) { return idbState.seedPromise; }
+    idbState.seedPromise = runWriteTx(['meta'], function (tx, setResult, fail) {
       var store = tx.objectStore('meta');
       var rPrefs = store.get('prefs');
       var rPlans = store.get('plans');
@@ -860,11 +876,19 @@ const blogQuizV2GuestScript = `
       rPlans.onerror = function () { fail(rPlans.error); };
     }).then(function () {
       idbState.seeded = true;
+      idbState.seedPromise = null;
+    }, function (err) {
+      idbState.seedPromise = null;
+      throw err;
     });
+    return idbState.seedPromise;
   }
 
   function readWorkspace() {
-    return ensureSeeded().then(function () {
+    if (workspaceCache) { return Promise.resolve(workspaceCache); }
+    if (workspaceInflight) { return workspaceInflight; }
+    var epoch = workspaceCacheEpoch;
+    var p = ensureSeeded().then(function () {
       return idbTx(['cards', 'states', 'daily_logs', 'cursors', 'meta', 'custom_banks', 'custom_questions'], 'readonly', function (tx, setResult, fail) {
         var data = {
           cards: [],
@@ -930,7 +954,21 @@ const blogQuizV2GuestScript = `
           step();
         });
       });
+    }).then(function (data) {
+      if (epoch === workspaceCacheEpoch && !workspaceCache) {
+        workspaceCache = data;
+      }
+      if (workspaceInflight === p) { workspaceInflight = null; }
+      if (workspaceCache && epoch !== workspaceCacheEpoch) {
+        return workspaceCache;
+      }
+      return data;
+    }, function (err) {
+      if (workspaceInflight === p) { workspaceInflight = null; }
+      throw err;
     });
+    workspaceInflight = p;
+    return p;
   }
 
   function indexByKey(list, keyName) {
@@ -943,6 +981,129 @@ const blogQuizV2GuestScript = `
       if (k) { map[k] = r; }
     }
     return map;
+  }
+
+  /* -- 2.5 工作区内存缓存、跨标签页同步与写入一致性 --------------- */
+
+  function invalidateWorkspaceCache() {
+    workspaceCacheEpoch++;
+    workspaceCache = null;
+    workspaceIndexCache = null;
+    workspaceInflight = null;
+  }
+
+  function bumpWorkspaceWriteVersion() {
+    workspaceCacheEpoch++;
+    workspaceInflight = null;
+  }
+
+  function getWorkspaceIndexes(ws) {
+    if (!ws || typeof ws !== 'object') { return null; }
+    if (workspaceCache && ws === workspaceCache && workspaceIndexCache) {
+      return workspaceIndexCache;
+    }
+    var idx = {
+      cardsMap: indexByKey(ws.cards, 'qid'),
+      statesMap: indexByKey(ws.states, 'qid'),
+      logsMap: indexByKey(ws.dailyLogs, 'dayYmd'),
+      cursorsMap: indexByKey(ws.cursors, 'key'),
+      customBanksMap: indexByKey(ws.customBanks, 'bankKey'),
+      customQMap: indexByKey(ws.customQuestions, 'qid')
+    };
+    if (workspaceCache && ws === workspaceCache) {
+      workspaceIndexCache = idx;
+    }
+    return idx;
+  }
+
+  function getSyncChannel() {
+    if (syncChannelInit) { return syncChannel; }
+    syncChannelInit = true;
+    try {
+      var BC = (typeof window !== 'undefined' && typeof window.BroadcastChannel === 'function')
+        ? window.BroadcastChannel
+        : (typeof BroadcastChannel === 'function' ? BroadcastChannel : null);
+      if (BC) {
+        syncChannel = new BC(SYNC_CHANNEL_NAME);
+        var onSyncMsg = function (ev) {
+          if (ev && ev.data && ev.data.type === 'invalidate') {
+            invalidateWorkspaceCache();
+          }
+        };
+        if (syncChannel && typeof syncChannel.addEventListener === 'function') {
+          syncChannel.addEventListener('message', onSyncMsg);
+        } else if (syncChannel) {
+          syncChannel.onmessage = onSyncMsg;
+        }
+      }
+    } catch (e0) {
+      syncChannel = null;
+    }
+    return syncChannel;
+  }
+
+  function broadcastWorkspaceInvalidate() {
+    try {
+      var ch = getSyncChannel();
+      if (ch && typeof ch.postMessage === 'function') {
+        ch.postMessage({ type: 'invalidate', ts: Date.now() });
+      }
+    } catch (e1) {}
+  }
+
+  function cacheUpsert(listName, keyName, row) {
+    if (!workspaceCache || !row) { return; }
+    var list = arr(workspaceCache[listName]);
+    var k = str(row[keyName], '');
+    if (!k) { return; }
+    var found = -1;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && str(list[i][keyName], '') === k) { found = i; break; }
+    }
+    var copy = cloneObj(row);
+    if (found >= 0) { list[found] = copy; }
+    else { list.push(copy); }
+    workspaceCache[listName] = list;
+    workspaceIndexCache = null;
+  }
+
+  function cacheDelete(listName, keyName, key) {
+    if (!workspaceCache) { return; }
+    var list = arr(workspaceCache[listName]);
+    var k = str(key, '');
+    var next = [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && str(list[i][keyName], '') === k) { continue; }
+      next.push(list[i]);
+    }
+    workspaceCache[listName] = next;
+    workspaceIndexCache = null;
+  }
+
+  function cacheSetMeta(key, value) {
+    if (!workspaceCache) { return; }
+    if (key === 'prefs') { workspaceCache.prefs = cloneObj(value); }
+    else if (key === 'plans') { workspaceCache.plans = cloneObj(arr(value)); }
+    else if (key === 'ackWarning') { workspaceCache.ackWarning = value === true; }
+    workspaceIndexCache = null;
+  }
+
+  function runWritePut(storeName, value) {
+    return idbPut(storeName, value).then(function (res) {
+      return res;
+    }, function (err) {
+      invalidateWorkspaceCache();
+      throw err;
+    });
+  }
+
+  function runWriteTx(storeNames, worker) {
+    return idbTx(storeNames, 'readwrite', worker).then(function (res) {
+      return res;
+    }, function (err) {
+      invalidateWorkspaceCache();
+      throw err;
+    });
   }
 
   /* -- 3. 导出 / 导入 / 清空 ---------------------------------------- */
@@ -991,7 +1152,7 @@ const blogQuizV2GuestScript = `
         wouldExceed: true
       }));
     }
-    return idbTx(['cards', 'states', 'daily_logs', 'meta', 'custom_banks', 'custom_questions'], 'readwrite', function (tx, setResult) {
+    return runWriteTx(['cards', 'states', 'daily_logs', 'meta', 'custom_banks', 'custom_questions'], function (tx, setResult) {
       var cs = tx.objectStore('cards');
       var ss = tx.objectStore('states');
       var ds = tx.objectStore('daily_logs');
@@ -1040,15 +1201,20 @@ const blogQuizV2GuestScript = `
         customBanks: bankCount,
         customQuestions: qCount
       });
+    }).then(function (res) {
+      invalidateWorkspaceCache();
+      broadcastWorkspaceInvalidate();
+      return res;
     });
   }
 
   function clearAll() {
     idbState.seeded = false;
+    idbState.seedPromise = null;
     questionMetaCache = {};
     previewCache = {};
     previewCacheOrder = [];
-    return idbTx(['cards', 'states', 'daily_logs', 'cursors', 'meta', 'custom_banks', 'custom_questions'], 'readwrite', function (tx, setResult) {
+    return runWriteTx(['cards', 'states', 'daily_logs', 'cursors', 'meta', 'custom_banks', 'custom_questions'], function (tx, setResult) {
       tx.objectStore('cards').clear();
       tx.objectStore('states').clear();
       tx.objectStore('daily_logs').clear();
@@ -1062,6 +1228,9 @@ const blogQuizV2GuestScript = `
       setResult({ ok: true });
     }).then(function (r) {
       idbState.seeded = true;
+      idbState.seedPromise = null;
+      invalidateWorkspaceCache();
+      broadcastWorkspaceInvalidate();
       return r;
     });
   }
@@ -1166,10 +1335,10 @@ const blogQuizV2GuestScript = `
     return false;
   }
 
-  function scopeTotalCount(scope, ws) {
+  function scopeTotalCount(scope, ws, customMapOverride) {
     var banks = arr(scope && scope.banks);
     var customList = arr(ws && ws.customBanks);
-    var customMap = indexByKey(customList, 'bankKey');
+    var customMap = customMapOverride || indexByKey(customList, 'bankKey');
     var i;
     if (!banks.length) {
       var baseSum = WHITELIST_BANKS.kaoyan.questionCount + WHITELIST_BANKS.practitioner.questionCount;
@@ -1189,16 +1358,19 @@ const blogQuizV2GuestScript = `
     return sum;
   }
 
-  function hydratePlan(rawPlan, ws, now) {
+  function hydratePlan(rawPlan, ws, now, ctx) {
     var p = cloneObj(rawPlan || defaultPlan());
     var prefs = ws.prefs || defaultPrefs();
     var todayYmd = getDayYmd(now * 1000, prefs.refreshHour);
-    var logsMap = indexByKey(ws.dailyLogs, 'dayYmd');
+    var useCtx = ctx || {};
+    var logsMap = useCtx.logsMap || indexByKey(ws.dailyLogs, 'dayYmd');
     var todayLog = normLog(logsMap[todayYmd], todayYmd);
-    var statesMap = indexByKey(ws.states, 'qid');
+    var statesMap = useCtx.statesMap || indexByKey(ws.states, 'qid');
+    var activeId = useCtx.activeId !== undefined ? useCtx.activeId : str(prefs.activePlanId, '');
+    var customBanksMap = useCtx.customBanksMap || indexByKey(ws.customBanks, 'bankKey');
     var cards = arr(ws.cards);
     var scope = p.scope || { banks: ['kaoyan'], subjects: [], chapters: [] };
-    var totalInScope = scopeTotalCount(scope, ws);
+    var totalInScope = scopeTotalCount(scope, ws, customBanksMap);
     var learned = 0;
     var dueTotal = 0;
     var dupCount = 0;
@@ -1237,7 +1409,7 @@ const blogQuizV2GuestScript = `
 
     p.dailyNew = dailyNew;
     p.dailyReview = dailyReview;
-    p.isActive = p.planId === prefs.activePlanId || !!p.isActive;
+    p.isActive = p.planId === activeId || !!p.isActive;
     p.totalInScope = effectiveTotal;
     p.learnedCount = learned;
     p.learnedInScope = learned;
@@ -1270,9 +1442,10 @@ const blogQuizV2GuestScript = `
     return p;
   }
 
-  function ensureActivePlans(ws, now) {
+  function ensureActivePlans(ws, now, ctx) {
     var list = arr(ws.plans);
-    var activeId = str(ws.prefs && ws.prefs.activePlanId, '');
+    var prefs = ws.prefs || defaultPrefs();
+    var activeId = str(prefs.activePlanId, '');
     var foundActive = false;
     var i;
     for (i = 0; i < list.length; i++) {
@@ -1283,13 +1456,19 @@ const blogQuizV2GuestScript = `
     }
     if (!foundActive && list.length) {
       activeId = str(list[0].planId, DEFAULT_PLAN_ID);
-      ws.prefs.activePlanId = activeId;
     }
+    var baseCtx = ctx || {};
+    var sharedCtx = {
+      statesMap: baseCtx.statesMap || indexByKey(ws.states, 'qid'),
+      logsMap: baseCtx.logsMap || indexByKey(ws.dailyLogs, 'dayYmd'),
+      customBanksMap: baseCtx.customBanksMap || indexByKey(ws.customBanks, 'bankKey'),
+      activeId: activeId
+    };
     var out = [];
     for (i = 0; i < list.length; i++) {
       var item = cloneObj(list[i]);
       item.isActive = item.planId === activeId;
-      out.push(hydratePlan(item, ws, now));
+      out.push(hydratePlan(item, ws, now, sharedCtx));
     }
     return out;
   }
@@ -1538,13 +1717,18 @@ const blogQuizV2GuestScript = `
       if (!rows.length) {
         return Promise.resolve({ questions: picked, hasMore: anyMore, updatedCursors: rows });
       }
-      return idbTx(['cursors'], 'readwrite', function (tx, setResult) {
+      return runWriteTx(['cursors'], function (tx, setResult) {
         var cs = tx.objectStore('cursors');
         for (var i = 0; i < rows.length; i++) {
           cs.put(rows[i]);
         }
         setResult(rows);
       }).then(function () {
+        bumpWorkspaceWriteVersion();
+        for (var ri = 0; ri < rows.length; ri++) {
+          cacheUpsert('cursors', 'key', rows[ri]);
+        }
+        broadcastWorkspaceInvalidate();
         return { questions: picked, hasMore: anyMore, updatedCursors: rows };
       });
     }
@@ -2232,10 +2416,8 @@ const blogQuizV2GuestScript = `
   }
 
   function countExistingCustomQuestions() {
-    return openDB().then(function () {
-      return idbGetAll('custom_questions').then(function (rows) {
-        return rows.length;
-      });
+    return readWorkspace().then(function (ws) {
+      return arr(ws.customQuestions).length;
     });
   }
 
@@ -2414,7 +2596,7 @@ const blogQuizV2GuestScript = `
         updatedAt: ts
       };
 
-      return idbTx(['custom_banks', 'custom_questions'], 'readwrite', function (tx, setResult, fail) {
+      return runWriteTx(['custom_banks', 'custom_questions'], function (tx, setResult, fail) {
         var cbs = tx.objectStore('custom_banks');
         var cqs = tx.objectStore('custom_questions');
         idbReadAllFromStore(cqs, function (err, existingRows) {
@@ -2442,6 +2624,13 @@ const blogQuizV2GuestScript = `
           });
         });
       }).then(function (res) {
+        bumpWorkspaceWriteVersion();
+        if (workspaceCache) {
+          workspaceCache.customBanks = arr(workspaceCache.customBanks).concat([cloneObj(bankRec)]);
+          workspaceCache.customQuestions = arr(workspaceCache.customQuestions).concat(cloneObj(finalQs));
+          workspaceIndexCache = null;
+        }
+        broadcastWorkspaceInvalidate();
         if (token && hasOwn(previewCache, token)) {
           delete previewCache[token];
         }
@@ -2455,7 +2644,8 @@ const blogQuizV2GuestScript = `
     var name = str(body && body.name, '').trim();
     if (!name) { return Promise.reject(makeErr('题库名称不能为空', 400)); }
     if (name.length > 80) { return Promise.reject(makeErr('题库名称最多 80 字', 400)); }
-    return idbTx(['custom_banks', 'states'], 'readwrite', function (tx, setResult, fail) {
+    var updatedBank = null;
+    return runWriteTx(['custom_banks', 'states'], function (tx, setResult, fail) {
       var cbs = tx.objectStore('custom_banks');
       var r = cbs.get(key);
       r.onsuccess = function () {
@@ -2467,6 +2657,7 @@ const blogQuizV2GuestScript = `
         bank.name = name;
         bank.updatedAt = nowSec();
         cbs.put(bank);
+        updatedBank = cloneObj(bank);
         idbReadAllFromStore(tx.objectStore('states'), function (err, states) {
           if (err) { fail(err); return; }
           var stats = { done: 0, correct: 0, wrong: 0 };
@@ -2481,12 +2672,17 @@ const blogQuizV2GuestScript = `
         });
       };
       r.onerror = function () { fail(r.error); };
+    }).then(function (res) {
+      bumpWorkspaceWriteVersion();
+      if (updatedBank) { cacheUpsert('customBanks', 'bankKey', updatedBank); }
+      broadcastWorkspaceInvalidate();
+      return res;
     });
   }
 
   function routeDeleteCustomBank(bankKey) {
     var key = str(bankKey, '').trim();
-    return idbTx(['custom_banks', 'custom_questions', 'cards', 'states', 'cursors', 'meta'], 'readwrite', function (tx, setResult, fail) {
+    return runWriteTx(['custom_banks', 'custom_questions', 'cards', 'states', 'cursors', 'meta'], function (tx, setResult, fail) {
       var cbs = tx.objectStore('custom_banks');
       var cqs = tx.objectStore('custom_questions');
       var cs = tx.objectStore('cards');
@@ -2590,6 +2786,10 @@ const blogQuizV2GuestScript = `
         idbReadAllFromStore(ms, function (e, rows) { if (e) { fail(e); return; } allMeta = rows; done(); });
       };
       rBank.onerror = function () { fail(rBank.error); };
+    }).then(function (res) {
+      invalidateWorkspaceCache();
+      broadcastWorkspaceInvalidate();
+      return res;
     });
   }
 
@@ -2902,13 +3102,19 @@ const blogQuizV2GuestScript = `
     return readWorkspace().then(function (ws) {
       var now = nowSec();
       var todayYmd = getDayYmd(now * 1000, ws.prefs.refreshHour);
-      var logsMap = indexByKey(ws.dailyLogs, 'dayYmd');
+      var idx = getWorkspaceIndexes(ws);
+      var logsMap = idx.logsMap;
       var todayLog = normLog(logsMap[todayYmd], todayYmd);
-      var plans = ensureActivePlans(ws, now);
+      var plans = ensureActivePlans(ws, now, idx);
       var activePlan = plans.length ? plans[0] : null;
       var i;
       for (i = 0; i < plans.length; i++) {
         if (plans[i].isActive) { activePlan = plans[i]; break; }
+      }
+      var prefsOut = ws.prefs;
+      if (activePlan && str(prefsOut.activePlanId, '') !== str(activePlan.planId, '')) {
+        prefsOut = cloneObj(prefsOut);
+        prefsOut.activePlanId = activePlan.planId;
       }
 
       var bankStats = {
@@ -2976,7 +3182,7 @@ const blogQuizV2GuestScript = `
         profileHint: '游客本地模式',
         banks: banks,
         customBankQuota: buildCustomQuota(ws.customQuestions.length),
-        prefs: ws.prefs,
+        prefs: prefsOut,
         plans: plans,
         wrongBookCount: wrongBookCount,
         favoriteCount: favoriteCount,
@@ -2994,12 +3200,14 @@ const blogQuizV2GuestScript = `
 
   function routePrefs(method, body) {
     if (method === 'GET') {
+      if (workspaceCache) { return Promise.resolve(cloneObj(workspaceCache.prefs)); }
       return ensureSeeded().then(function () {
         return metaGet('prefs', defaultPrefs()).then(normalizePrefs);
       });
     }
+    var writtenPrefs = null;
     return ensureSeeded().then(function () {
-      return idbTx(['meta'], 'readwrite', function (tx, setResult, fail) {
+      return runWriteTx(['meta'], function (tx, setResult, fail) {
         var ms = tx.objectStore('meta');
         var r = ms.get('prefs');
         r.onsuccess = function () {
@@ -3010,17 +3218,23 @@ const blogQuizV2GuestScript = `
             if (hasOwn(patch, k)) { merged[k] = patch[k]; }
           }
           var next = normalizePrefs(merged);
+          writtenPrefs = next;
           ms.put({ key: 'prefs', value: next });
           setResult({ ok: true, prefs: next });
         };
         r.onerror = function () { fail(r.error); };
       });
+    }).then(function (res) {
+      bumpWorkspaceWriteVersion();
+      if (writtenPrefs) { cacheSetMeta('prefs', writtenPrefs); }
+      broadcastWorkspaceInvalidate();
+      return res;
     });
   }
 
   function routeListPlans() {
     return readWorkspace().then(function (ws) {
-      return { items: ensureActivePlans(ws, nowSec()) };
+      return { items: ensureActivePlans(ws, nowSec(), getWorkspaceIndexes(ws)) };
     });
   }
 
@@ -3043,7 +3257,7 @@ const blogQuizV2GuestScript = `
     var setActive = payload.setActive !== false;
 
     return readWorkspace().then(function (ws) {
-      var list = arr(ws.plans);
+      var list = cloneObj(arr(ws.plans));
       var existingIdx = -1;
       for (var i = 0; i < list.length; i++) {
         if (list[i] && list[i].planId === pid) { existingIdx = i; break; }
@@ -3072,22 +3286,36 @@ const blogQuizV2GuestScript = `
         nextPrefs.activePlanId = pid;
       }
 
-      return idbTx(['meta'], 'readwrite', function (tx, setResult) {
+      return runWriteTx(['meta'], function (tx, setResult) {
         var ms = tx.objectStore('meta');
         ms.put({ key: 'plans', value: list });
         ms.put({ key: 'prefs', value: nextPrefs });
         setResult(base);
       }).then(function () {
-        ws.plans = list;
-        ws.prefs = nextPrefs;
+        bumpWorkspaceWriteVersion();
+        cacheSetMeta('plans', list);
+        cacheSetMeta('prefs', nextPrefs);
+        broadcastWorkspaceInvalidate();
         base.isActive = base.planId === nextPrefs.activePlanId;
-        return hydratePlan(base, ws, ts);
+        var viewWs = {
+          cards: ws.cards,
+          states: ws.states,
+          dailyLogs: ws.dailyLogs,
+          customBanks: ws.customBanks,
+          customQuestions: ws.customQuestions,
+          plans: list,
+          prefs: nextPrefs
+        };
+        return hydratePlan(base, viewWs, ts);
       });
     });
   }
 
   function routeDeletePlan(planId, query) {
     var resetSRS = str(query && query.reset_srs, '') === '1';
+    var deletedQids = [];
+    var nextPlansRef = null;
+    var nextPrefsRef = null;
     return readWorkspace().then(function (ws) {
       var list = [];
       var removed = null;
@@ -3100,7 +3328,9 @@ const blogQuizV2GuestScript = `
       if (nextPrefs.activePlanId === planId) {
         nextPrefs.activePlanId = list.length ? str(list[0].planId, '') : '';
       }
-      return idbTx(['meta', 'cards'], 'readwrite', function (tx, setResult) {
+      nextPlansRef = list;
+      nextPrefsRef = nextPrefs;
+      return runWriteTx(['meta', 'cards'], function (tx, setResult) {
         var ms = tx.objectStore('meta');
         ms.put({ key: 'plans', value: list });
         ms.put({ key: 'prefs', value: nextPrefs });
@@ -3109,11 +3339,30 @@ const blogQuizV2GuestScript = `
           for (var j = 0; j < ws.cards.length; j++) {
             var c = ws.cards[j];
             if (c && recordMatchesScope(c, removed.scope)) {
+              deletedQids.push(c.qid);
               cs.delete(c.qid);
             }
           }
         }
         setResult({ ok: true });
+      }).then(function (res) {
+        bumpWorkspaceWriteVersion();
+        cacheSetMeta('plans', nextPlansRef);
+        cacheSetMeta('prefs', nextPrefsRef);
+        if (deletedQids.length && workspaceCache) {
+          var delSet = {};
+          for (var k = 0; k < deletedQids.length; k++) { delSet[str(deletedQids[k], '')] = true; }
+          var kept = [];
+          var cards = arr(workspaceCache.cards);
+          for (var ci = 0; ci < cards.length; ci++) {
+            if (cards[ci] && delSet[str(cards[ci].qid, '')]) { continue; }
+            kept.push(cards[ci]);
+          }
+          workspaceCache.cards = kept;
+          workspaceIndexCache = null;
+        }
+        broadcastWorkspaceInvalidate();
+        return res;
       });
     });
   }
@@ -3132,10 +3381,21 @@ const blogQuizV2GuestScript = `
       }
       var nextPrefs = cloneObj(ws.prefs);
       nextPrefs.activePlanId = planId;
-      return idbPut('meta', { key: 'prefs', value: nextPrefs }).then(function () {
-        ws.prefs = nextPrefs;
+      return runWritePut('meta', { key: 'prefs', value: nextPrefs }).then(function () {
+        bumpWorkspaceWriteVersion();
+        cacheSetMeta('prefs', nextPrefs);
+        broadcastWorkspaceInvalidate();
         target.isActive = true;
-        return hydratePlan(target, ws, nowSec());
+        var viewWs = {
+          cards: ws.cards,
+          states: ws.states,
+          dailyLogs: ws.dailyLogs,
+          customBanks: ws.customBanks,
+          customQuestions: ws.customQuestions,
+          plans: ws.plans,
+          prefs: nextPrefs
+        };
+        return hydratePlan(target, viewWs, nowSec());
       });
     });
   }
@@ -3145,7 +3405,7 @@ const blogQuizV2GuestScript = `
     var checked = sanitizeScope(payload.scope);
     if (checked.invalidBank) { return handleBlocked('bank'); }
     return readWorkspace().then(function (ws) {
-      var total = scopeTotalCount(checked.scope, ws);
+      var total = scopeTotalCount(checked.scope, ws, getWorkspaceIndexes(ws).customBanksMap);
       var learned = 0;
       for (var i = 0; i < ws.cards.length; i++) {
         if (recordMatchesScope(ws.cards[i], checked.scope)) { learned++; }
@@ -3162,14 +3422,14 @@ const blogQuizV2GuestScript = `
     });
   }
 
-  function findPlan(ws, planId) {
-    var plans = ensureActivePlans(ws, nowSec());
+  function findPlan(ws, planId, ctx) {
+    var plans = ensureActivePlans(ws, nowSec(), ctx);
     var i;
     for (i = 0; i < plans.length; i++) {
       if (plans[i].planId === planId) { return plans[i]; }
     }
     if (plans.length) { return plans[0]; }
-    return hydratePlan(defaultPlan(), ws, nowSec());
+    return hydratePlan(defaultPlan(), ws, nowSec(), ctx);
   }
 
   function fetchMixedCardsBatch(qids, customQMap) {
@@ -3203,11 +3463,12 @@ const blogQuizV2GuestScript = `
 
     return readWorkspace().then(function (ws) {
       var now = nowSec();
-      var plan = findPlan(ws, planId);
-      var cardsMap = indexByKey(ws.cards, 'qid');
-      var statesMap = indexByKey(ws.states, 'qid');
-      var cursorsMap = indexByKey(ws.cursors, 'key');
-      var customQMap = indexByKey(ws.customQuestions, 'qid');
+      var idx = getWorkspaceIndexes(ws);
+      var plan = findPlan(ws, planId, idx);
+      var cardsMap = idx.cardsMap;
+      var statesMap = idx.statesMap;
+      var cursorsMap = idx.cursorsMap;
+      var customQMap = idx.customQMap;
 
       var wantReview = (kind === 'review' || kind === 'all') ? Math.min(MAX_BATCH, plan.todayRemReview || plan.dailyReview) : 0;
       var wantNew = (kind === 'new' || kind === 'all') ? Math.min(MAX_BATCH, plan.todayRemNew || plan.dailyNew) : 0;
@@ -3266,12 +3527,13 @@ const blogQuizV2GuestScript = `
   function routePlanExtraGroup(planId, query) {
     return readWorkspace().then(function (ws) {
       var now = nowSec();
-      var plan = findPlan(ws, planId);
+      var idx = getWorkspaceIndexes(ws);
+      var plan = findPlan(ws, planId, idx);
       var size = normalizeExtraSize(query && query.size ? query.size : ws.prefs.extraGroupSize);
-      var cardsMap = indexByKey(ws.cards, 'qid');
-      var statesMap = indexByKey(ws.states, 'qid');
-      var cursorsMap = indexByKey(ws.cursors, 'key');
-      var customQMap = indexByKey(ws.customQuestions, 'qid');
+      var cardsMap = idx.cardsMap;
+      var statesMap = idx.statesMap;
+      var cursorsMap = idx.cursorsMap;
+      var customQMap = idx.customQMap;
       var excludeSet = {};
       var exclArr = splitCsv(query && query.exclude);
       for (var ei = 0; ei < exclArr.length; ei++) {
@@ -3362,42 +3624,36 @@ const blogQuizV2GuestScript = `
     return attachMeta(card, qid, extra, prevCard, null);
   }
 
-  /* 作答流程：先 readonly 读取（含本地 custom_questions 命中检查）->
+  function readAnswerSnapshot(qid) {
+    if (workspaceCache) {
+      var idx = getWorkspaceIndexes(workspaceCache);
+      return Promise.resolve({
+        card: cloneObj(idx.cardsMap[qid] || null),
+        state: cloneObj(idx.statesMap[qid] || null),
+        prefs: cloneObj(workspaceCache.prefs),
+        customQ: cloneObj(idx.customQMap[qid] || null)
+      });
+    }
+    return readWorkspace().then(function (ws) {
+      var wIdx = getWorkspaceIndexes(ws);
+      return {
+        card: cloneObj(wIdx.cardsMap[qid] || null),
+        state: cloneObj(wIdx.statesMap[qid] || null),
+        prefs: cloneObj(ws.prefs),
+        customQ: cloneObj(wIdx.customQMap[qid] || null)
+      };
+    });
+  }
+
+  /* 作答流程：先从缓存/单次读取拿前态（含本地 custom_questions 命中检查）->
      自定义题走纯本地判分与轻量 FSRS-5，官方题释放事务后调用 /guest/eval ->
-     再开独立 readwrite 事务重读累加写回。 */
+     再开独立 readwrite 事务重读累加写回，成功后同步更新缓存并广播失效。 */
   function routeAnswer(body, hooks) {
     var payload = body && typeof body === 'object' ? body : {};
     var qid = str(payload.qid, '').trim();
     if (!qid) { return Promise.reject(makeErr('缺少题目编号', 400)); }
 
-    return ensureSeeded().then(function () {
-      return idbTx(['cards', 'states', 'meta', 'custom_questions'], 'readonly', function (tx, setResult, fail) {
-        var rCard = tx.objectStore('cards').get(qid);
-        var rState = tx.objectStore('states').get(qid);
-        var rPrefs = tx.objectStore('meta').get('prefs');
-        var rCustom = tx.objectStore('custom_questions').get(qid);
-        var left = 4;
-        var out = { card: null, state: null, prefs: defaultPrefs(), customQ: null };
-        function done() {
-          left--;
-          if (left === 0) {
-            out.prefs = normalizePrefs(out.prefs);
-            setResult(out);
-          }
-        }
-        rCard.onsuccess = function () { out.card = rCard.result || null; done(); };
-        rCard.onerror = function () { fail(rCard.error); };
-        rState.onsuccess = function () { out.state = rState.result || null; done(); };
-        rState.onerror = function () { fail(rState.error); };
-        rCustom.onsuccess = function () { out.customQ = rCustom.result || null; done(); };
-        rCustom.onerror = function () { fail(rCustom.error); };
-        rPrefs.onsuccess = function () {
-          out.prefs = (rPrefs.result && hasOwn(rPrefs.result, 'value')) ? rPrefs.result.value : defaultPrefs();
-          done();
-        };
-        rPrefs.onerror = function () { fail(rPrefs.error); };
-      });
-    }).then(function (snap) {
+    return readAnswerSnapshot(qid).then(function (snap) {
       var evalBody = {
         qid: qid,
         choice: str(payload.choice, ''),
@@ -3428,9 +3684,14 @@ const blogQuizV2GuestScript = `
           subjectName: str(res && res.subjectName, ''),
           chapterName: str(res && res.chapterName, '')
         };
+        var writtenCard = null;
+        var writtenState = null;
+        var writtenLog = null;
+        var wroteLog = false;
+        var didWrite = false;
 
         /* 独立 readwrite 事务：重读当前卡片/状态/日日志，避免双开标签页覆盖。 */
-        return idbTx(['cards', 'states', 'daily_logs', 'meta'], 'readwrite', function (tx, setResult, fail) {
+        return runWriteTx(['cards', 'states', 'daily_logs', 'meta'], function (tx, setResult, fail) {
           var cs = tx.objectStore('cards');
           var ss = tx.objectStore('states');
           var ds = tx.objectStore('daily_logs');
@@ -3468,6 +3729,7 @@ const blogQuizV2GuestScript = `
               return;
             }
 
+            didWrite = true;
             var lastSnapshot = {
               qid: qid,
               dayYmd: targetDay,
@@ -3497,6 +3759,8 @@ const blogQuizV2GuestScript = `
               attachMeta(nextState, qid, nextCard, curState, null);
               ss.put(nextState);
             }
+            writtenCard = nextCard || null;
+            writtenState = nextState || null;
 
             if (!capReached) {
               var seenToday = hasString(logObj.newQids, qid) || hasString(logObj.reviewQids, qid);
@@ -3514,6 +3778,8 @@ const blogQuizV2GuestScript = `
                 }
               }
               ds.put(logObj);
+              writtenLog = logObj;
+              wroteLog = true;
             }
 
             setResult({
@@ -3537,6 +3803,15 @@ const blogQuizV2GuestScript = `
           rCurState.onerror = function () { fail(rCurState.error); };
           rCurLog.onsuccess = function () { curLog = rCurLog.result || null; commit(); };
           rCurLog.onerror = function () { fail(rCurLog.error); };
+        }).then(function (out) {
+          if (didWrite) {
+            bumpWorkspaceWriteVersion();
+            if (writtenCard) { cacheUpsert('cards', 'qid', writtenCard); }
+            if (writtenState) { cacheUpsert('states', 'qid', writtenState); }
+            if (wroteLog && writtenLog) { cacheUpsert('dailyLogs', 'dayYmd', writtenLog); }
+            broadcastWorkspaceInvalidate();
+          }
+          return out;
         });
       });
     });
@@ -3548,8 +3823,11 @@ const blogQuizV2GuestScript = `
     var reqQid = str(payload.qid, '').trim();
     var reason = str(payload.reason, 'misclick');
     var planId = str(payload.planId, '');
+    var didRevert = false;
+    var revertedSnap = null;
+    var restoredLogRef = null;
 
-    return idbTx(['cards', 'states', 'daily_logs', 'meta'], 'readwrite', function (tx, setResult, fail) {
+    return runWriteTx(['cards', 'states', 'daily_logs', 'meta'], function (tx, setResult, fail) {
       var cs = tx.objectStore('cards');
       var ss = tx.objectStore('states');
       var ds = tx.objectStore('daily_logs');
@@ -3605,6 +3883,9 @@ const blogQuizV2GuestScript = `
           ds.put(restoredLog);
         }
         ms.delete('lastSnapshot');
+        didRevert = true;
+        revertedSnap = snap;
+        restoredLogRef = restoredLog;
 
         setResult({
           ok: true,
@@ -3617,6 +3898,17 @@ const blogQuizV2GuestScript = `
         });
       };
       rSnap.onerror = function () { fail(rSnap.error); };
+    }).then(function (res) {
+      if (didRevert && revertedSnap) {
+        bumpWorkspaceWriteVersion();
+        if (revertedSnap.prevCard) { cacheUpsert('cards', 'qid', revertedSnap.prevCard); }
+        else { cacheDelete('cards', 'qid', revertedSnap.qid); }
+        if (revertedSnap.prevState) { cacheUpsert('states', 'qid', revertedSnap.prevState); }
+        else { cacheDelete('states', 'qid', revertedSnap.qid); }
+        if (revertedSnap.dayYmd && restoredLogRef) { cacheUpsert('dailyLogs', 'dayYmd', restoredLogRef); }
+        broadcastWorkspaceInvalidate();
+      }
+      return res;
     });
   }
 
@@ -3628,7 +3920,11 @@ const blogQuizV2GuestScript = `
     if (!qid) { return Promise.reject(makeErr('缺少题目编号', 400)); }
 
     if (action === 'unmaster') {
-      return idbTx(['cards', 'states'], 'readwrite', function (tx, setResult, fail) {
+      var wroteState = null;
+      var wroteCard = null;
+      var removedCard = false;
+      var changed = false;
+      return runWriteTx(['cards', 'states'], function (tx, setResult, fail) {
         var cs = tx.objectStore('cards');
         var ss = tx.objectStore('states');
         var rC = cs.get(qid);
@@ -3639,14 +3935,16 @@ const blogQuizV2GuestScript = `
         function apply() {
           left--;
           if (left > 0) { return; }
+          changed = true;
           var stateObj = curS ? cloneObj(curS) : emptyState(qid);
           stateObj.graduatedReason = '';
           stateObj.updatedAt = nowSec();
           attachMeta(stateObj, qid, null, curC, null);
           ss.put(stateObj);
+          wroteState = stateObj;
 
           if (!curC || (num(curC.reps, 0) <= 1 && num(stateObj.directMasterCount, 0) > 0)) {
-            if (curC) { cs.delete(qid); }
+            if (curC) { cs.delete(qid); removedCard = true; }
             setResult({
               qid: qid,
               state: 0,
@@ -3668,12 +3966,22 @@ const blogQuizV2GuestScript = `
           nextC.unmasteredToPending = false;
           attachMeta(nextC, qid, stateObj, null, null);
           cs.put(nextC);
+          wroteCard = nextC;
           setResult(nextC);
         }
         rC.onsuccess = function () { curC = rC.result || null; apply(); };
         rC.onerror = function () { fail(rC.error); };
         rS.onsuccess = function () { curS = rS.result || null; apply(); };
         rS.onerror = function () { fail(rS.error); };
+      }).then(function (res) {
+        if (changed) {
+          bumpWorkspaceWriteVersion();
+          if (wroteState) { cacheUpsert('states', 'qid', wroteState); }
+          if (wroteCard) { cacheUpsert('cards', 'qid', wroteCard); }
+          else if (removedCard) { cacheDelete('cards', 'qid', qid); }
+          broadcastWorkspaceInvalidate();
+        }
+        return res;
       });
     }
 
@@ -3728,7 +4036,10 @@ const blogQuizV2GuestScript = `
           subjectName: str(res && res.subjectName, ''),
           chapterName: str(res && res.chapterName, '')
         };
-        return idbTx(['cards', 'states'], 'readwrite', function (tx, setResult, fail) {
+        var srsWrittenCard = null;
+        var srsWrittenState = null;
+        var srsDidWrite = false;
+        return runWriteTx(['cards', 'states'], function (tx, setResult, fail) {
           var cs = tx.objectStore('cards');
           var ss = tx.objectStore('states');
           var rC = cs.get(qid);
@@ -3739,6 +4050,7 @@ const blogQuizV2GuestScript = `
           function commit() {
             left--;
             if (left > 0) { return; }
+            srsDidWrite = true;
             var nextState = mergeEvalState(res && res.nextState, curS, qid, extraMeta);
             var nextCard = mergeEvalCard(
               res && res.nextCard,
@@ -3759,12 +4071,22 @@ const blogQuizV2GuestScript = `
             }
             cs.put(nextCard);
             ss.put(nextState);
+            srsWrittenCard = nextCard;
+            srsWrittenState = nextState;
             setResult(nextCard);
           }
           rC.onsuccess = function () { curC = rC.result || null; commit(); };
           rC.onerror = function () { fail(rC.error); };
           rS.onsuccess = function () { curS = rS.result || null; commit(); };
           rS.onerror = function () { fail(rS.error); };
+        }).then(function (out) {
+          if (srsDidWrite) {
+            bumpWorkspaceWriteVersion();
+            if (srsWrittenCard) { cacheUpsert('cards', 'qid', srsWrittenCard); }
+            if (srsWrittenState) { cacheUpsert('states', 'qid', srsWrittenState); }
+            broadcastWorkspaceInvalidate();
+          }
+          return out;
         });
       });
     });
@@ -3803,8 +4125,9 @@ const blogQuizV2GuestScript = `
     var payload = body && typeof body === 'object' ? body : {};
     var qid = str(payload.qid, '').trim();
     if (!qid) { return Promise.reject(makeErr('缺少题目编号', 400)); }
+    var writtenState = null;
 
-    return idbTx(['states', 'cards'], 'readwrite', function (tx, setResult, fail) {
+    return runWriteTx(['states', 'cards'], function (tx, setResult, fail) {
       var ss = tx.objectStore('states');
       var cs = tx.objectStore('cards');
       var rS = ss.get(qid);
@@ -3838,12 +4161,18 @@ const blogQuizV2GuestScript = `
         st.updatedAt = nowSec();
         attachMeta(st, qid, null, curC, null);
         ss.put(st);
+        writtenState = st;
         setResult(st);
       }
       rS.onsuccess = function () { curS = rS.result || null; commit(); };
       rS.onerror = function () { fail(rS.error); };
       rC.onsuccess = function () { curC = rC.result || null; commit(); };
       rC.onerror = function () { fail(rC.error); };
+    }).then(function (res) {
+      bumpWorkspaceWriteVersion();
+      if (writtenState) { cacheUpsert('states', 'qid', writtenState); }
+      broadcastWorkspaceInvalidate();
+      return res;
     });
   }
 
@@ -3868,8 +4197,9 @@ const blogQuizV2GuestScript = `
 
     if (isLocalBucket) {
       return readWorkspace().then(function (ws) {
-        var cardsMap = indexByKey(ws.cards, 'qid');
-        var customQMap = indexByKey(ws.customQuestions, 'qid');
+        var idx = getWorkspaceIndexes(ws);
+        var cardsMap = idx.cardsMap;
+        var customQMap = idx.customQMap;
         var matched = [];
         for (var i = 0; i < ws.states.length; i++) {
           var st = ws.states[i];
@@ -3938,8 +4268,9 @@ const blogQuizV2GuestScript = `
     var targetBank = bank || 'kaoyan';
     if (isCustomBankKey(targetBank)) {
       return readWorkspace().then(function (ws) {
-        var statesMap = indexByKey(ws.states, 'qid');
-        var cardsMap = indexByKey(ws.cards, 'qid');
+        var idx = getWorkspaceIndexes(ws);
+        var statesMap = idx.statesMap;
+        var cardsMap = idx.cardsMap;
         var list = [];
         for (var i = 0; i < ws.customQuestions.length; i++) {
           var cq = ws.customQuestions[i];
@@ -3994,8 +4325,9 @@ const blogQuizV2GuestScript = `
     return Promise.all([readWorkspace(), guestBackend('GET', '/queue?' + qStr)]).then(function (pair) {
       var ws = pair[0];
       var r = pair[1];
-      var statesMap = indexByKey(ws.states, 'qid');
-      var cardsMap = indexByKey(ws.cards, 'qid');
+      var idx = getWorkspaceIndexes(ws);
+      var statesMap = idx.statesMap;
+      var cardsMap = idx.cardsMap;
       var rawQs = arr(r && r.questions);
       var out = [];
       for (var i = 0; i < rawQs.length; i++) {
@@ -4056,10 +4388,10 @@ const blogQuizV2GuestScript = `
   }
 
   function buildLocalBankTree(ws, bankKey) {
-    var bankMap = indexByKey(ws.customBanks, 'bankKey');
-    var bankRec = bankMap[bankKey] || null;
+    var idx = getWorkspaceIndexes(ws);
+    var bankRec = idx.customBanksMap[bankKey] || null;
     if (!bankRec) { return Promise.reject(makeErr('自定义题库不存在', 404)); }
-    var statesMap = indexByKey(ws.states, 'qid');
+    var statesMap = idx.statesMap;
     var subOrder = [];
     var subNodes = {};
     var bankTotal = 0;
@@ -4242,7 +4574,7 @@ const blogQuizV2GuestScript = `
 
     if (bank && isCustomBankKey(bank)) {
       return readWorkspace().then(function (ws) {
-        var bankMap = indexByKey(ws.customBanks, 'bankKey');
+        var bankMap = getWorkspaceIndexes(ws).customBanksMap;
         if (!bankMap[bank]) { return Promise.reject(makeErr('自定义题库不存在', 404)); }
         var subMap = {};
         var chMap = {};
@@ -4303,10 +4635,11 @@ const blogQuizV2GuestScript = `
       var now = nowSec();
       var rh = ws.prefs.refreshHour;
       var todayYmd = getDayYmd(now * 1000, rh);
-      var plan = findPlan(ws, planId);
+      var idx = getWorkspaceIndexes(ws);
+      var plan = findPlan(ws, planId, idx);
       var scope = plan.scope || { banks: ['kaoyan'], subjects: [], chapters: [] };
-      var cardsMap = indexByKey(ws.cards, 'qid');
-      var logsMap = indexByKey(ws.dailyLogs, 'dayYmd');
+      var cardsMap = idx.cardsMap;
+      var logsMap = idx.logsMap;
       var rawDays = str(query && query.days, '');
       var reqDays = rawDays === '' ? 14 : num(rawDays, 14);
       var windowDays = reqDays === 30 ? 30 : (reqDays === 0 ? 14 : 14);
@@ -4510,7 +4843,8 @@ const blogQuizV2GuestScript = `
       var now = nowSec();
       var rh = ws.prefs.refreshHour;
       var todayYmd = getDayYmd(now * 1000, rh);
-      var plan = findPlan(ws, planId);
+      var idx = getWorkspaceIndexes(ws);
+      var plan = findPlan(ws, planId, idx);
       var scope = plan.scope || { banks: ['kaoyan'], subjects: [], chapters: [] };
       var rawDays = num(query && query.days, 0);
       var days = rawDays > 0 ? Math.max(1, Math.min(90, Math.round(rawDays))) : 7;
@@ -5055,6 +5389,7 @@ const blogQuizV2GuestScript = `
     if (guestReady) { return guestReady; }
     injectStyles();
     mountTopBar();
+    getSyncChannel();
     guestReady = openDB().then(function () {
       return ensureSeeded();
     }).then(function () {

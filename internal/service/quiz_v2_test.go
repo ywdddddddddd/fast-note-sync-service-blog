@@ -1120,7 +1120,7 @@ func TestQuizV2PlanQueueInterleavesReviews(t *testing.T) {
 	// clock by writing the cards directly.
 	//
 	// 把两张卡片强制设为现在到期：手动「重来」只是十分钟后回炉，因此直接把卡片写过去。
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -1217,7 +1217,7 @@ func TestQuizV2PlanQueueByKind(t *testing.T) {
 			t.Fatalf("answer %s: %v", qid, err)
 		}
 	}
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -1972,7 +1972,7 @@ func TestQuizV2PlanAnalytics(t *testing.T) {
 	_, dayStartUnix, _ := qv2StudyDayBounds(now, 2)
 	todayStart := time.Unix(dayStartUnix, 0)
 
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -2038,6 +2038,7 @@ func TestQuizV2PlanAnalytics(t *testing.T) {
 	seedLog(-1, 3, 1, 4, 0) // total 4, acc 100%
 	seedLog(-2, 1, 1, 1, 1) // total 2, acc 50%
 	seedLog(-5, 2, 0, 2, 0) // total 2, acc 100%
+	svc.bumpProfileVersion("p1")
 
 	// Seed today's AI advice cache.
 	todayYmd := todayStart.Format(qv2DayLayout)
@@ -3327,7 +3328,7 @@ func TestQuizV2EnsureUserSchemaZeroDataLoss(t *testing.T) {
 	}
 
 	// The two new tables and every new column must exist after the migration.
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -3516,7 +3517,7 @@ func TestQuizV2FSRSStudyDayLowFirstAndDeferral(t *testing.T) {
 	if err != nil {
 		t.Fatalf("upsert plan: %v", err)
 	}
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -3541,6 +3542,7 @@ func TestQuizV2FSRSStudyDayLowFirstAndDeferral(t *testing.T) {
 	seed("q2", 2, 1, 50)   // acc 0.50
 	seed("q3", 4, 3, 20)   // acc 0.25 -> lowest!
 	seed("q4", 5, 0, 200)  // acc 1.00
+	svc.bumpProfileVersion("p1")
 
 	queue, err := svc.GetPlanQueueByKind(ctx, "p1", plan.PlanID, "review")
 	if err != nil {
@@ -3596,6 +3598,7 @@ func TestQuizV2FSRSStudyDayLowFirstAndDeferral(t *testing.T) {
 			t.Fatalf("reseed %s: %v", qid, err)
 		}
 	}
+	svc.bumpProfileVersion("p1")
 	all, err := svc.GetPlanQueueByKind(ctx, "p1", unlimited.PlanID, "review")
 	if err != nil {
 		t.Fatalf("unlimited review queue: %v", err)
@@ -3720,7 +3723,7 @@ func TestQuizV2BehaviorFieldsFlashbackAndStreakGraduation(t *testing.T) {
 	// 5. Graduation is judged after scheduling: a card the scheduler just gave a week or more
 	// of stability, answered cleanly on a third separate day, retires. A streak alone is not
 	// enough — the algorithm has to agree the card is solid.
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -4363,7 +4366,7 @@ func TestQuizV2FSRS5SameDayCeiling(t *testing.T) {
 	env := qv2NewTestEnv(t)
 	svc := env.service(t)
 	ctx := context.Background()
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -4473,7 +4476,7 @@ func TestQuizV2NeedsRatingWritesNothing(t *testing.T) {
 	if st, err := svc.qv2LoadState(ctx, "p1", "q4"); err != nil || st != nil {
 		t.Fatalf("no state row may be written: %+v err=%v", st, err)
 	}
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -4529,7 +4532,7 @@ func TestQuizV2FlashbackCapAndCrossDayReset(t *testing.T) {
 	}
 
 	// Trap 2: a card whose counters belong to an earlier day starts today at zero.
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -4807,7 +4810,7 @@ func TestQuizV2ExamWrongEntersTomorrow(t *testing.T) {
 	}
 
 	// A card that already exists only has its due date pulled forward; its memory is untouched.
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -4888,7 +4891,7 @@ func TestQuizV2PrefsMigrationV0(t *testing.T) {
 	svc := env.service(t)
 	ctx := context.Background()
 
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -5390,7 +5393,7 @@ func TestQuizV2M9MicroBatchSWRRAndGroupOverflow(t *testing.T) {
 	//
 	// 每张卡片给同样的 stability 与复习时间，使 Low-First 顺序只由 due_at 决定，两个计划的差别就只在
 	// 于它们如何聚合。
-	userDB, err := svc.user()
+	userDB, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -5744,7 +5747,7 @@ func TestQuizV2M9CustomSubjectOrderNodeIDs(t *testing.T) {
 // qv2SeedDailyStats 写入一条 quiz_profile_daily_stats 行。
 func qv2SeedDailyStats(t *testing.T, svc *QuizV2Service, profileID, dayYmd string, attempts, correct int, validMs int64) {
 	t.Helper()
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -5782,7 +5785,7 @@ type qv2SeedLogRow struct {
 // qv2SeedReviewLog 写入一条带唯一 id 的复习日志。
 func qv2SeedReviewLog(t *testing.T, svc *QuizV2Service, profileID string, row qv2SeedLogRow) {
 	t.Helper()
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -5810,7 +5813,7 @@ func qv2SeedReviewLog(t *testing.T, svc *QuizV2Service, profileID string, row qv
 // qv2SeedPlanDailyLog 写入一条计划日志行。
 func qv2SeedPlanDailyLog(t *testing.T, svc *QuizV2Service, profileID, planID, dayYmd string, newDone, reviewDone int) {
 	t.Helper()
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -6693,7 +6696,7 @@ func TestQuizV2AlgoSemverTrace(t *testing.T) {
 		t.Fatalf("semver mapping = %q / %q", qv2AlgoSemver(1), qv2AlgoSemver(2))
 	}
 
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -6763,8 +6766,9 @@ func TestQuizV2RelatedNotesConfigAndBootstrap(t *testing.T) {
 	if relOff.QID != "q1" || relOff.Enabled || relOff.Items == nil || len(relOff.Items) != 0 {
 		t.Fatalf("related notes (disabled) = %+v", relOff)
 	}
+	// 默认关闭时仍做轻量主键存在性校验：缺失 qid 返回 ErrQuizQuestionNotFound。
 	if _, err := svc.GetQuestionRelatedNotes(ctx, "p1", "missing-qid"); !errors.Is(err, ErrQuizQuestionNotFound) {
-		t.Fatalf("missing qid err = %v, want ErrQuizQuestionNotFound", err)
+		t.Fatalf("missing qid (disabled) err = %v, want ErrQuizQuestionNotFound", err)
 	}
 
 	// 3. 显式开启时 Bootstrap 返回 RelatedNotesEnabled=true，预留接口返回 Enabled=true 与空切片。
@@ -6807,7 +6811,7 @@ func TestQuizV2PrefsAutoNextDelayAndAutoExpand(t *testing.T) {
 		t.Fatalf("default prefs unexpected: %+v", defPrefs)
 	}
 
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -7167,7 +7171,7 @@ func TestQuizV2RenameCustomBank(t *testing.T) {
 // qv2DailyStats 直接从用户库读一个学习日的聚合，使测试无需绕道图表端点就能断言撤回退回了什么。
 func qv2DailyStats(t *testing.T, svc *QuizV2Service, profileID, dayYmd string) (attempts, correct int, validMs int64) {
 	t.Helper()
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -7835,7 +7839,7 @@ func TestQuizV2IdempotentReplay(t *testing.T) {
 	if second.Correct != first.Correct || second.UserState.AttemptCount != first.UserState.AttemptCount {
 		t.Fatalf("replay must return the original verdict and state: first=%+v second=%+v", first, second)
 	}
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -7889,7 +7893,7 @@ func TestQuizV2RetractAnswerRestoresSnapshot(t *testing.T) {
 	if out.RestoredSRS != nil {
 		t.Fatalf("a card created by the retracted answer must be deleted: %+v", out.RestoredSRS)
 	}
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -8137,7 +8141,7 @@ func TestQuizV2BackpressureExcludesDeadlineAndUnlimited(t *testing.T) {
 		t.Fatalf("upsert fixed: %v", err)
 	}
 	now := time.Now().Unix()
-	db, derr := svc.user()
+	db, derr := svc.writeDB()
 	if derr != nil {
 		t.Fatalf("user db: %v", derr)
 	}
@@ -8311,7 +8315,7 @@ func qv2SeedBigSubject(t *testing.T, env *qv2TestEnv, subject, chapter string, n
 // 因此不会被当成逾期复习。
 func qv2MarkCardsLearned(t *testing.T, svc *QuizV2Service, qids []string) {
 	t.Helper()
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -8324,6 +8328,7 @@ func qv2MarkCardsLearned(t *testing.T, svc *QuizV2Service, qids []string) {
 			t.Fatalf("mark learned %s: %v", qid, err)
 		}
 	}
+	svc.bumpProfileVersion("p1")
 }
 
 // qv2QueueQIDs flattens a queue response into the qid order the workbench will hand out.
@@ -8600,7 +8605,7 @@ func TestQuizV2DrawModeCustomBankStartPoint(t *testing.T) {
 		t.Fatalf("custom bank key = %q", bankKey)
 	}
 
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -8806,7 +8811,7 @@ func TestQuizV2LegacyProdSchemaMigration(t *testing.T) {
 		t.Fatalf("legacy plan must survive with default quota mode: %+v", boot.Plans)
 	}
 
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -8946,7 +8951,7 @@ func TestQuizV2QueueHardCap(t *testing.T) {
 	t.Run("unlimited_review_daily_review_zero", func(t *testing.T) {
 		svc := newEnv(t)
 		ctx := context.Background()
-		db, err := svc.user()
+		db, err := svc.writeDB()
 		if err != nil {
 			t.Fatalf("user db: %v", err)
 		}
@@ -9139,7 +9144,7 @@ func TestQuizV2ProgressStatsAccuracy(t *testing.T) {
 		if err != nil {
 			t.Fatalf("upsert plan: %v", err)
 		}
-		db, err := svc.user()
+		db, err := svc.writeDB()
 		if err != nil {
 			t.Fatalf("user db: %v", err)
 		}
@@ -9165,6 +9170,7 @@ func TestQuizV2ProgressStatsAccuracy(t *testing.T) {
 				t.Fatalf("insert state %s: %v", r.qid, err)
 			}
 		}
+		svc.bumpProfileVersion("p1")
 
 		checkTree := func(tree *dto.QuizTreeDTO) {
 			t.Helper()
@@ -9266,7 +9272,7 @@ func TestQuizV2ProgressStatsAccuracy(t *testing.T) {
 			t.Fatalf("commit custom bank: %v", err)
 		}
 		bankKey := commit.Bank.BankKey
-		db, err := svc.user()
+		db, err := svc.writeDB()
 		if err != nil {
 			t.Fatalf("user db: %v", err)
 		}
@@ -9785,7 +9791,7 @@ func TestQuizV2TreeTypeBreakdownSystemAndCustom(t *testing.T) {
 		t.Fatalf("commit custom bank: %v", err)
 	}
 	bankKey := commit.Bank.BankKey
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -9836,7 +9842,7 @@ func TestQuizV2QuestionFacetsUserSubsets(t *testing.T) {
 	env := qv2NewTestEnv(t)
 	svc := env.service(t)
 	ctx := context.Background()
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -10073,7 +10079,7 @@ func TestQuizV2AnnotationExplainLimitsAndConcurrency(t *testing.T) {
 		t.Fatalf("patch color error = %v, want ErrQuizAnnotationInvalidColor", err)
 	}
 
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -10254,7 +10260,7 @@ func TestQuizV2DupThreeStateAndSymmetry(t *testing.T) {
 	}
 
 	// Symmetric exclusion in plan progress: seed q1 (dup) and q4 (normal) as learned + due.
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -10273,6 +10279,7 @@ func TestQuizV2DupThreeStateAndSymmetry(t *testing.T) {
 			t.Fatalf("insert card %s: %v", qid, err)
 		}
 	}
+	svc.bumpProfileVersion("p1")
 	plans, err := svc.ListPlans(ctx, "p1")
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("list plans: err=%v len=%d", err, len(plans))
@@ -10367,7 +10374,7 @@ func TestQuizV2SimDedupA34AndWhitelist(t *testing.T) {
 	if err := svc.SavePrefs(ctx, "p1", prefs); err != nil {
 		t.Fatalf("save prefs: %v", err)
 	}
-	udb, err := svc.user()
+	udb, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -10629,7 +10636,7 @@ func TestQuizV2BackfillDailyLogsStreamingAndWindow(t *testing.T) {
 		_ = raw.Close()
 
 		svc := env.service(t)
-		db, err := svc.user()
+		db, err := svc.writeDB()
 		if err != nil {
 			t.Fatalf("user db: %v", err)
 		}
@@ -10746,7 +10753,7 @@ func TestQuizV2BackfillDailyLogsStreamingAndWindow(t *testing.T) {
 		_ = raw.Close()
 
 		svc := env.service(t)
-		db, err := svc.user()
+		db, err := svc.writeDB()
 		if err != nil {
 			t.Fatalf("user db: %v", err)
 		}
@@ -10801,7 +10808,7 @@ func TestQuizV2BackfillDailyLogsStreamingAndWindow(t *testing.T) {
 		dayAt := func(offset int) string {
 			return time.Unix(dayStartUnix+int64(offset)*fsrsDaySeconds, 0).Format(qv2DayLayout)
 		}
-		db, err := svc.user()
+		db, err := svc.writeDB()
 		if err != nil {
 			t.Fatalf("user db: %v", err)
 		}
@@ -10822,6 +10829,7 @@ func TestQuizV2BackfillDailyLogsStreamingAndWindow(t *testing.T) {
 			(profile_id, qid, status, attempt_count, updated_at) VALUES ('p1', 'q1', 1, 1, ?)`, stateAt); err != nil {
 			t.Fatalf("seed state: %v", err)
 		}
+		svc.bumpProfileVersion("p1")
 		got14, err := svc.GetPlanAnalyticsWindow(ctx, "p1", plan.PlanID, 14)
 		if err != nil {
 			t.Fatalf("analytics 14: %v", err)
@@ -11023,7 +11031,7 @@ func TestQuizV2QueueExcludeHasMoreAndExtraGroup(t *testing.T) {
 		qv2SeedBigSubject(t, env, "S_E", "C_E", 14)
 		svc := env.service(t)
 		ctx := context.Background()
-		db, err := svc.user()
+		db, err := svc.writeDB()
 		if err != nil {
 			t.Fatalf("user db: %v", err)
 		}
@@ -11078,7 +11086,7 @@ func TestQuizV2RampRestartDynamicAndBackpressureFix(t *testing.T) {
 		if err != nil {
 			t.Fatalf("upsert plan: %v", err)
 		}
-		db, err := svc.user()
+		db, err := svc.writeDB()
 		if err != nil {
 			t.Fatalf("user db: %v", err)
 		}
@@ -11111,6 +11119,7 @@ func TestQuizV2RampRestartDynamicAndBackpressureFix(t *testing.T) {
 			VALUES ('p1', 'big-0015', 2, 10, 5, 1, 0, ?, ?, 4, 2)`, now+86400, now); err != nil {
 			t.Fatalf("seed future card: %v", err)
 		}
+		svc.bumpProfileVersion("p1")
 
 		resp, err := svc.RampPlanRestart(ctx, "p1", plan.PlanID, dto.QuizPlanRampRestartReq{Days: 3, DailyReviewCap: 3})
 		if err != nil {
@@ -11208,7 +11217,7 @@ func TestQuizV2RampRestartDynamicAndBackpressureFix(t *testing.T) {
 		if err != nil {
 			t.Fatalf("upsert plan: %v", err)
 		}
-		db, err := svc.user()
+		db, err := svc.writeDB()
 		if err != nil {
 			t.Fatalf("user db: %v", err)
 		}
@@ -11232,6 +11241,7 @@ func TestQuizV2RampRestartDynamicAndBackpressureFix(t *testing.T) {
 			yesterdayYmd, plan.PlanID); err != nil {
 			t.Fatalf("set expired ramp: %v", err)
 		}
+		svc.bumpProfileVersion("p1")
 		rev, err := svc.GetPlanQueueByKind(ctx, "p1", plan.PlanID, qv2QueueKindReview)
 		if err != nil {
 			t.Fatalf("review queue: %v", err)
@@ -11255,7 +11265,7 @@ func TestQuizV2RampRestartDynamicAndBackpressureFix(t *testing.T) {
 		if err != nil {
 			t.Fatalf("upsert plan: %v", err)
 		}
-		db, err := svc.user()
+		db, err := svc.writeDB()
 		if err != nil {
 			t.Fatalf("user db: %v", err)
 		}
@@ -11397,7 +11407,7 @@ func TestQuizV2AIExplainPromptVersionAndUpsert(t *testing.T) {
 	env := qv2NewTestEnv(t)
 	svc := env.service(t, "alpha")
 	ctx := context.Background()
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -11483,7 +11493,7 @@ func TestQuizV2AIDiagnosisPromptVersionAndUpsert(t *testing.T) {
 	env := qv2NewTestEnv(t)
 	svc := env.service(t, "alpha")
 	ctx := context.Background()
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -11651,7 +11661,7 @@ func TestQuizV2DiagnosisStuckPointAndBranches(t *testing.T) {
 		t.Fatalf("stuck request prompt missing stuck block or scene:\n%s", promptText)
 	}
 
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -11696,7 +11706,7 @@ func TestQuizV2AIExplainCustomBankPrivateAndBranches(t *testing.T) {
 	if err != nil {
 		t.Fatalf("import custom bank: %v", err)
 	}
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}

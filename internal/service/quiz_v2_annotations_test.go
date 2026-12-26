@@ -135,7 +135,7 @@ func TestQuizV2AnnotationsBindingOverlapPatchDeleteAndPrompt(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("submit answer: %v", err)
 	}
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -199,7 +199,7 @@ func TestQuizV2DiagnosisEvidenceNoExclusionAndRetractedFiltered(t *testing.T) {
 	qv2SeedReviewLog(t, svc, "p1", qv2SeedLogRow{
 		QID: "q5", At: now - 100, Grade: GradeAgain, UserChoice: "C", ElapsedMs: 9000, AttemptID: "att-ret",
 	})
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -387,7 +387,7 @@ func TestQuizV2ThinkStrippingAcrossChunksAndStreams(t *testing.T) {
 				forbidden, delta.String(), resp.Content)
 		}
 	}
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}
@@ -534,7 +534,7 @@ func TestQuizV2DiagnosisAttemptFiltersNonAnswerAndFlashback(t *testing.T) {
 	qv2SeedReviewLog(t, svc, "p1", qv2SeedLogRow{
 		QID: "q5", At: now - 100, Grade: GradeAgain, UserChoice: "C", ElapsedMs: 5000, AttemptID: "att-flash", IsFlashback: true,
 	})
-	db, err := svc.user()
+	db, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}

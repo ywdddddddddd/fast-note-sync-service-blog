@@ -575,6 +575,7 @@ html.dark .qz-textarea{color-scheme:dark}
    这样整行都是可点热区，手机上不必对准一个小方块。 */
 .qz-tree{border:1px solid var(--border);border-radius:.75rem;overflow:hidden;
   max-height:19rem;overflow-y:auto;background:var(--background)}
+.qz-tree,.qz-acc,.qz-sheetp-b,.qz-list{content-visibility:auto;contain-intrinsic-size:auto 48px}
 .qz-tree-group{border-bottom:1px solid var(--border)}
 .qz-tree-group:last-child{border-bottom:0}
 .qz-tree-row{display:flex;align-items:center;gap:.45rem;padding:.35rem .6rem;min-height:40px;
@@ -957,11 +958,13 @@ html.dark .qz-textarea{color-scheme:dark}
   padding-left:.35rem;border-left:1px solid var(--border);
 }
 .qz-fold{
-  display:grid;grid-template-rows:0fr;opacity:0;
-  transition:grid-template-rows .26s var(--qz-ease),opacity .22s ease;
+  display:none;opacity:0;
 }
-.qz-fold>div{min-height:0;overflow:hidden}
-.qz-fold.is-open{grid-template-rows:1fr;opacity:1}
+.qz-fold.is-open{
+  display:block;opacity:1;
+  animation:qzFoldIn .18s var(--qz-ease) both;
+}
+@keyframes qzFoldIn{from{opacity:0}to{opacity:1}}
 
 .qz-draft{margin:.2rem 0 0}
 .qz-draft-h{display:flex;align-items:center;gap:.4rem;font-size:var(--qz-fs-1);
@@ -2048,9 +2051,9 @@ html.dark .qz-bp-bar{border-color:color-mix(in srgb,var(--qz-warn) 46%,var(--bor
   .qz-rel-list{grid-template-columns:minmax(0,1fr)}
   .qz-res-row{flex-wrap:wrap}
   .qz-res-a{width:100%;justify-content:flex-end}
-  .qz-imm-top{height:52px;padding:0 .35rem}
+  .qz-imm-top{height:52px;padding:0 .35rem;background:var(--background);backdrop-filter:none;-webkit-backdrop-filter:none}
   .qz-imm-scroll{padding:.9rem .8rem calc(7.5rem + env(safe-area-inset-bottom,0px))}
-  .qz-imm-bar{padding:.5rem .6rem calc(.5rem + env(safe-area-inset-bottom,0px))}
+  .qz-imm-bar{padding:.5rem .6rem calc(.5rem + env(safe-area-inset-bottom,0px));background:var(--background);backdrop-filter:none;-webkit-backdrop-filter:none}
   .qz-decide-b{min-height:52px}
   .qz-rand-focus{padding:1.45rem 1.1rem}
   .qz-rand-go{width:100%}
@@ -2103,7 +2106,7 @@ html.dark .qz-bp-bar{border-color:color-mix(in srgb,var(--qz-warn) 46%,var(--bor
   .qz-btn:hover,.qz-opt:hover,.qz-bank:hover,.qz-rel-card:hover,.qz-exam-opt:hover,
   .qz-decide-b:hover,.qz-cta-b:hover,.qz-weak-row:hover{translate:none}
   .qz-dot{animation:none;opacity:.6}
-  .qz-qwrap,.qz-qwrap.is-leaving,.qz-tree-body,.qz-view-in,.qz-imm-bar-in{animation:none}
+  .qz-qwrap,.qz-qwrap.is-leaving,.qz-tree-body,.qz-view-in,.qz-imm-bar-in,.qz-fold.is-open{animation:none}
 }
 
 /* ── q19：范围树、低题量预警、无限制/截止日、起始点、七日课表、纠错、批注 ── */

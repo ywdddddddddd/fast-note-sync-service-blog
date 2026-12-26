@@ -673,7 +673,7 @@ func TestQuizV2GuestImportGuardrails(t *testing.T) {
 	}
 
 	// 验证非白名单未入库 & 统计/日志表零新增行
-	udb, err := svc.user()
+	udb, err := svc.writeDB()
 	if err != nil {
 		t.Fatalf("user db: %v", err)
 	}

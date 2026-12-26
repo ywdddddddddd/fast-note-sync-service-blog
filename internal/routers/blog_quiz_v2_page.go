@@ -2,11 +2,17 @@ package routers
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"html/template"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/haierkeys/fast-note-sync-service/internal/app"
@@ -51,6 +57,124 @@ type quizPageView struct {
 	IsGuest bool
 }
 
+// quizAssetHash builds a short content-addressed version token for one workbench asset.
+//
+// quizAssetHash 为一份工作台静态资源生成短内容哈希版本令牌。
+func quizAssetHash(prefix string, body []byte) string {
+	sum := sha256.Sum256(body)
+	return prefix + "-" + hex.EncodeToString(sum[:4])
+}
+
+var (
+	quizJSBytesOnce    = sync.OnceValue(func() []byte { return []byte(blogQuizV2Script) })
+	quizGuestBytesOnce = sync.OnceValue(func() []byte { return []byte(blogQuizV2GuestScript) })
+	quizCSSBytesOnce   = sync.OnceValue(func() []byte { return []byte(minifyCSS(blogQuizV2CSS)) })
+
+	quizJSGzipOnce    sync.Once
+	quizJSGzipBody    []byte
+	quizGuestGzipOnce sync.Once
+	quizGuestGzipBody []byte
+	quizCSSGzipOnce   sync.Once
+	quizCSSGzipBody   []byte
+
+	blogQuizV2AssetVer string
+	quizGuestAssetVer  string
+	quizCSSVer         string
+)
+
+func init() {
+	blogQuizV2AssetVer = quizAssetHash("q26", quizJSBytesOnce())
+	quizGuestAssetVer = quizAssetHash("q26", quizGuestBytesOnce())
+	quizCSSVer = quizAssetHash("q26", quizCSSBytesOnce())
+}
+
+func quizJSBytes() []byte    { return quizJSBytesOnce() }
+func quizGuestBytes() []byte { return quizGuestBytesOnce() }
+func quizCSSBytes() []byte   { return quizCSSBytesOnce() }
+
+func quizJSGzip() []byte    { return blogGzipOf(&quizJSGzipOnce, &quizJSGzipBody, quizJSBytes()) }
+func quizGuestGzip() []byte { return blogGzipOf(&quizGuestGzipOnce, &quizGuestGzipBody, quizGuestBytes()) }
+func quizCSSGzip() []byte   { return blogGzipOf(&quizCSSGzipOnce, &quizCSSGzipBody, quizCSSBytes()) }
+
+func quizETagMatches(header, etag string) bool {
+	for _, part := range strings.Split(header, ",") {
+		p := strings.TrimSpace(part)
+		if p == "*" || p == etag {
+			return true
+		}
+		if strings.HasPrefix(p, "W/") && strings.TrimPrefix(p, "W/") == etag {
+			return true
+		}
+	}
+	return false
+}
+
+// serveQuizAsset writes one immutable workbench asset with precompressed gzip, ETag/304 and
+// zero-copy HEAD handling.
+//
+// serveQuizAsset 下发一份 immutable 工作台静态资源：预压缩 gzip、ETag/304 与零拷贝 HEAD。
+func serveQuizAsset(c *gin.Context, contentType, cacheControl, ver string, body, compressed []byte) {
+	c.Header("Content-Type", contentType)
+	c.Header("Cache-Control", cacheControl)
+	c.Header("Vary", "Accept-Encoding")
+	useGzip := len(compressed) > 0 && strings.Contains(c.GetHeader("Accept-Encoding"), "gzip")
+	etag := `"` + ver + `"`
+	if useGzip {
+		etag = `"` + ver + `-gz"`
+	}
+	c.Header("ETag", etag)
+	if inm := c.GetHeader("If-None-Match"); inm != "" && quizETagMatches(inm, etag) {
+		c.Status(http.StatusNotModified)
+		return
+	}
+	payload := body
+	if useGzip {
+		c.Header("Content-Encoding", "gzip")
+		payload = compressed
+	}
+	c.Header("Content-Length", strconv.Itoa(len(payload)))
+	if c.Request.Method == http.MethodHead {
+		c.Status(http.StatusOK)
+		return
+	}
+	c.Status(http.StatusOK)
+	_, _ = c.Writer.Write(payload)
+}
+
+// blogNavCacheEntry is one short-lived in-process GetBlogNav result.
+//
+// blogNavCacheEntry 是一条短 TTL 进程内 GetBlogNav 缓存。
+type blogNavCacheEntry struct {
+	nav *dto.BlogNavDTO
+	at  time.Time
+}
+
+const blogNavCacheTTL = 30 * time.Second
+
+var (
+	blogNavCacheMu sync.Mutex
+	blogNavCache   = map[int64]blogNavCacheEntry{}
+)
+
+func cachedBlogNav(ctx context.Context, appContainer *app.App, uid int64) *dto.BlogNavDTO {
+	now := time.Now()
+	blogNavCacheMu.Lock()
+	if e, ok := blogNavCache[uid]; ok && now.Sub(e.at) < blogNavCacheTTL {
+		nav := e.nav
+		blogNavCacheMu.Unlock()
+		return nav
+	}
+	blogNavCacheMu.Unlock()
+	n, err := appContainer.ShareService.GetBlogNav(ctx, uid)
+	if err != nil || n == nil {
+		return nil
+	}
+	blogNavCacheMu.Lock()
+	blogNavCache[uid] = blogNavCacheEntry{nav: n, at: now}
+	blogNavCacheMu.Unlock()
+	return n
+}
+
 // registerBlogQuizV2PageRoutes wires the two pages and the workbench script.
 //
 // Every path here is a literal segment, so all three must be registered before "/blog/:slug" —
@@ -92,9 +216,8 @@ func registerBlogQuizV2PageRoutes(r gin.IRoutes, appContainer *app.App) {
 		if _, ok := blogEnabled(c, appContainer); !ok {
 			return
 		}
-		c.Header("Content-Type", "application/javascript; charset=utf-8")
-		c.Header("Cache-Control", "public, max-age=31536000, immutable")
-		c.String(http.StatusOK, blogQuizV2Script)
+		serveQuizAsset(c, "application/javascript; charset=utf-8",
+			"public, max-age=31536000, immutable", blogQuizV2AssetVer, quizJSBytes(), quizJSGzip())
 	}
 	r.GET("/blog/quiz.js", script)
 	r.HEAD("/blog/quiz.js", script)
@@ -104,12 +227,24 @@ func registerBlogQuizV2PageRoutes(r gin.IRoutes, appContainer *app.App) {
 		if _, ok := blogEnabled(c, appContainer); !ok {
 			return
 		}
-		c.Header("Content-Type", "application/javascript; charset=utf-8")
-		c.Header("Cache-Control", "public, max-age=31536000, immutable")
-		c.String(http.StatusOK, blogQuizV2GuestScript)
+		serveQuizAsset(c, "application/javascript; charset=utf-8",
+			"public, max-age=31536000, immutable", quizGuestAssetVer, quizGuestBytes(), quizGuestGzip())
 	}
 	r.GET("/blog/quiz-guest.js", guestScript)
 	r.HEAD("/blog/quiz-guest.js", guestScript)
+
+	// 工作台本体样式：外链 immutable CSS，避免把 141KB 样式内联进每个页面响应。
+	//
+	// Workbench stylesheet: external immutable CSS instead of inlining 141 KB into every page.
+	css := func(c *gin.Context) {
+		if _, ok := blogEnabled(c, appContainer); !ok {
+			return
+		}
+		serveQuizAsset(c, "text/css; charset=utf-8",
+			"public, max-age=31536000, immutable", quizCSSVer, quizCSSBytes(), quizCSSGzip())
+	}
+	r.GET("/blog/quiz.css", css)
+	r.HEAD("/blog/quiz.css", css)
 
 	// Static tip QR image shared by the blog Q&A panel ("问道 AI") and the quiz AI coach card.
 	// Public by design — it carries no reader state and must remain visible on unlocked blog pages.
@@ -187,7 +322,7 @@ func serveBlogQuizPageMode(c *gin.Context, appContainer *app.App, initialTab, ne
 	var sections []*dto.BlogSectionDTO
 	var nav []dto.BlogNavNode
 	if appContainer.ShareService != nil {
-		if n, err := appContainer.ShareService.GetBlogNav(c.Request.Context(), blogUID(cfg.UID)); err == nil && n != nil {
+		if n := cachedBlogNav(c.Request.Context(), appContainer, blogUID(cfg.UID)); n != nil {
 			pages, sections, nav = n.Pages, n.Sections, n.Tree
 		}
 	}
@@ -206,7 +341,7 @@ func serveBlogQuizPageMode(c *gin.Context, appContainer *app.App, initialTab, ne
 			// 工作台是门禁之后的逐读者状态；没有东西给爬虫收录，也没有东西可以许诺给搜索结果。
 			Indexable:   false,
 			Description: "口腔医考刷题工作台：计划复习、章节刷题、模拟考场、专项搜题、错题本与收藏夹。",
-			CSS:         template.CSS(blogCSSServed() + blogQuizV2CSS),
+			CSS:         template.CSS(blogCSSServed()),
 			Pages:       pages,
 			HasShelf:    shelfHasBooks(),
 			Sections:    sections,
@@ -220,6 +355,13 @@ func serveBlogQuizPageMode(c *gin.Context, appContainer *app.App, initialTab, ne
 		return
 	}
 
+	// Inject the external quiz stylesheet before </head> so it blocks first paint (zero FOUC)
+	// without touching the shared bloghead partial.
+	//
+	// 把外链刷题样式插在 </head> 之前，首屏阻塞加载、零 FOUC，同时不改共用 bloghead 片段。
+	htmlBytes := bytes.Replace(buf.Bytes(), []byte("</head>"),
+		[]byte(`<link rel="stylesheet" href="/blog/quiz.css?v=`+quizCSSVer+`">`+"\n</head>"), 1)
+
 	c.Header("Content-Type", "text/html; charset=utf-8")
 	// Never public: the response is only reachable with a cookie, so a shared cache holding it
 	// would hand one reader's unlocked page to the next visitor.
@@ -228,7 +370,7 @@ func serveBlogQuizPageMode(c *gin.Context, appContainer *app.App, initialTab, ne
 	// 就会把某位读者已解锁的页面交给下一位访客。
 	studyPrivateHeaders(c)
 	c.Status(http.StatusOK)
-	_, _ = c.Writer.Write(buf.Bytes())
+	_, _ = c.Writer.Write(htmlBytes)
 }
 
 // blogQuizV2Page is the workbench shell.
@@ -264,7 +406,7 @@ const blogQuizV2Page = `{{template "bloghead" .}}
 
 {{template "blogfooter" .}}
 </div>
-{{if .IsGuest}}<script defer src="/blog/quiz-guest.js?v={{quizAssetVer}}"></script>
+{{if .IsGuest}}<script defer src="/blog/quiz-guest.js?v={{quizGuestAssetVer}}"></script>
 {{end}}<script defer src="/blog/quiz.js?v={{quizAssetVer}}"></script>
 </body>
 </html>`
@@ -280,7 +422,9 @@ const blogQuizV2Page = `{{template "bloghead" .}}
 // 它是独立的一张表而不是 blogAssetFuncs 上的一个键，因为那个令牌属于另一个文件的常量：
 // 把依赖收在这里，意味着没有工作台的构建只在一个地方失败，而其它每个页面照常渲染。
 var quizAssetFuncs = template.FuncMap{
-	"quizAssetVer": func() string { return blogQuizV2AssetVer },
+	"quizAssetVer":      func() string { return blogQuizV2AssetVer },
+	"quizGuestAssetVer": func() string { return quizGuestAssetVer },
+	"quizCSSVer":        func() string { return quizCSSVer },
 }
 
 var blogQuizV2PageTmpl = template.Must(

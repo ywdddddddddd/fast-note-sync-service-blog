@@ -2,6 +2,7 @@ package routers
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -3885,5 +3886,117 @@ func TestBlogQuizV2CustomBankAIExplainProfileScopeOverHTTP(t *testing.T) {
 	}
 	if atomic.LoadInt32(&upstream) != 2 {
 		t.Fatalf("foreign profile must not call upstream: calls = %d, want 2", upstream)
+	}
+}
+
+// TestQuizV2StaticAssetsPrecompressedAndExternalCSS pins the static-asset contract:
+// quiz.css / quiz.js / quiz-guest.js are content-hashed, gzip-precompressed, ETag/304 capable,
+// zero-copy on HEAD, and the workbench HTML links quiz.css from <head> instead of inlining 141 KB.
+//
+// TestQuizV2StaticAssetsPrecompressedAndExternalCSS 钉住静态资源契约：内容哈希、预压缩 gzip、
+// ETag/304、HEAD 零拷贝，以及工作台 HTML 外链 quiz.css 而不再内联 141KB 样式。
+func TestQuizV2StaticAssetsPrecompressedAndExternalCSS(t *testing.T) {
+	quizGateLimiter.reset()
+	r, _ := newQuizTestEngine(t, nil)
+
+	assets := []struct {
+		path  string
+		ctype string
+		ver   string
+		raw   []byte
+	}{
+		{"/blog/quiz.css", "text/css", quizCSSVer, []byte(minifyCSS(blogQuizV2CSS))},
+		{"/blog/quiz.js", "javascript", blogQuizV2AssetVer, []byte(blogQuizV2Script)},
+		{"/blog/quiz-guest.js", "javascript", quizGuestAssetVer, []byte(blogQuizV2GuestScript)},
+	}
+	for _, a := range assets {
+		req := httptest.NewRequest(http.MethodGet, a.path, nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", a.path, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, a.ctype) {
+			t.Errorf("GET %s Content-Type = %q, want %q", a.path, ct, a.ctype)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
+			t.Errorf("GET %s Cache-Control = %q", a.path, cc)
+		}
+		if vary := strings.ToLower(rec.Header().Get("Vary")); !strings.Contains(vary, "accept-encoding") {
+			t.Errorf("GET %s Vary = %q, want Accept-Encoding", a.path, rec.Header().Get("Vary"))
+		}
+		if ce := rec.Header().Get("Content-Encoding"); ce != "gzip" {
+			t.Errorf("GET %s Content-Encoding = %q, want gzip", a.path, ce)
+		}
+		etag := rec.Header().Get("ETag")
+		if etag == "" || !strings.Contains(etag, a.ver) {
+			t.Errorf("GET %s ETag = %q, want it to carry %s", a.path, etag, a.ver)
+		}
+		zr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+		if err != nil {
+			t.Fatalf("GET %s gzip reader: %v", a.path, err)
+		}
+		plain, err := io.ReadAll(zr)
+		_ = zr.Close()
+		if err != nil {
+			t.Fatalf("GET %s gunzip: %v", a.path, err)
+		}
+		if !bytes.Equal(plain, a.raw) {
+			t.Errorf("GET %s gunzipped body differs from source (%d vs %d bytes)", a.path, len(plain), len(a.raw))
+		}
+		if len(rec.Body.Bytes()) >= len(a.raw) {
+			t.Errorf("GET %s gzip body %d is not smaller than raw %d", a.path, rec.Body.Len(), len(a.raw))
+		}
+		t.Logf("%s raw=%d gzip=%d", a.path, len(a.raw), rec.Body.Len())
+
+		req304 := httptest.NewRequest(http.MethodGet, a.path, nil)
+		req304.Header.Set("Accept-Encoding", "gzip")
+		req304.Header.Set("If-None-Match", etag)
+		rec304 := httptest.NewRecorder()
+		r.ServeHTTP(rec304, req304)
+		if rec304.Code != http.StatusNotModified {
+			t.Errorf("GET %s If-None-Match = %d, want 304", a.path, rec304.Code)
+		}
+		if rec304.Body.Len() != 0 {
+			t.Errorf("GET %s 304 body = %d bytes, want 0", a.path, rec304.Body.Len())
+		}
+
+		reqHead := httptest.NewRequest(http.MethodHead, a.path, nil)
+		reqHead.Header.Set("Accept-Encoding", "gzip")
+		recHead := httptest.NewRecorder()
+		r.ServeHTTP(recHead, reqHead)
+		if recHead.Code != http.StatusOK {
+			t.Errorf("HEAD %s = %d, want 200", a.path, recHead.Code)
+		}
+		if recHead.Body.Len() != 0 {
+			t.Errorf("HEAD %s body = %d bytes, want zero-copy 0", a.path, recHead.Body.Len())
+		}
+		if cl := recHead.Header().Get("Content-Length"); cl != strconv.Itoa(rec.Body.Len()) {
+			t.Errorf("HEAD %s Content-Length = %q, want %d", a.path, cl, rec.Body.Len())
+		}
+		if headETag := recHead.Header().Get("ETag"); headETag != etag {
+			t.Errorf("HEAD %s ETag = %q, want %q", a.path, headETag, etag)
+		}
+	}
+
+	page := quizDo(r, http.MethodGet, "/blog/quiz", "", nil)
+	if page.Code != http.StatusOK {
+		t.Fatalf("GET /blog/quiz = %d, want 200", page.Code)
+	}
+	body := page.Body.String()
+	link := `<link rel="stylesheet" href="/blog/quiz.css?v=` + quizCSSVer + `">`
+	linkIdx := strings.Index(body, link)
+	headEnd := strings.Index(body, "</head>")
+	if linkIdx < 0 || headEnd < 0 || linkIdx > headEnd {
+		t.Fatalf("workbench page must link quiz.css before </head> (link=%d headEnd=%d)", linkIdx, headEnd)
+	}
+	for _, inlineMarker := range []string{".qz-imm-top{", ".qz-tree{", ".qz-sheetp{"} {
+		if strings.Contains(body, inlineMarker) {
+			t.Errorf("workbench page still inlines quiz CSS marker %q", inlineMarker)
+		}
+	}
+	if !strings.Contains(body, `<script defer src="/blog/quiz.js?v=`+blogQuizV2AssetVer+`"></script>`) {
+		t.Errorf("workbench page does not carry the content-hashed quiz.js URL")
 	}
 }

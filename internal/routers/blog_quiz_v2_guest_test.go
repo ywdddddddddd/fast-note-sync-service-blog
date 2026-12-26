@@ -225,6 +225,10 @@ function createFakeIDB(modeOpts) {
   const stores = new Map();
   let dbVersion = opts.initialVersion || 0;
   let activeTxCount = 0;
+  const getAllCounts = {};
+  let getAllTotal = 0;
+  let failWrites = false;
+  const txLog = [];
 
   if (opts.seedStores) {
     for (const [name, def] of Object.entries(opts.seedStores)) {
@@ -274,6 +278,8 @@ function createFakeIDB(modeOpts) {
         },
         transaction(names, mode) {
           activeTxCount++;
+          const nameList = Array.isArray(names) ? names.slice() : [names];
+          txLog.push({ names: nameList, mode });
           let pending = 0;
           let completed = false;
           const tx = {
@@ -302,6 +308,13 @@ function createFakeIDB(modeOpts) {
                     r.error = e;
                     tx.error = e;
                     if (r.onerror) r.onerror({ target: r });
+                    pending--;
+                    if (!completed) {
+                      completed = true;
+                      activeTxCount--;
+                      if (tx.onabort) tx.onabort({ target: tx });
+                    }
+                    return;
                   }
                   pending--;
                   if (pending === 0 && !completed) {
@@ -322,10 +335,17 @@ function createFakeIDB(modeOpts) {
                   return schedule(() => (s.rows.has(key) ? clone(s.rows.get(key)) : undefined));
                 },
                 getAll() {
-                  return schedule(() => Array.from(s.rows.values()).map(clone));
+                  return schedule(() => {
+                    getAllCounts[storeName] = (getAllCounts[storeName] || 0) + 1;
+                    getAllTotal++;
+                    return Array.from(s.rows.values()).map(clone);
+                  });
                 },
                 put(val) {
                   return schedule(() => {
+                    if (failWrites) {
+                      throw new Error('QuotaExceededError: simulated write failure');
+                    }
                     const k = val[s.keyPath];
                     s.rows.set(k, clone(val));
                     return k;
@@ -386,7 +406,16 @@ function createFakeIDB(modeOpts) {
     getStoreRows(name) {
       const s = stores.get(name);
       return s ? Array.from(s.rows.values()).map(clone) : [];
-    }
+    },
+    getAllCounts() { return Object.assign({}, getAllCounts); },
+    getAllTotal() { return getAllTotal; },
+    resetGetAllCounts() {
+      for (const k of Object.keys(getAllCounts)) delete getAllCounts[k];
+      getAllTotal = 0;
+    },
+    setFailWrites(v) { failWrites = !!v; },
+    getTxLog() { return txLog.map((x) => ({ names: x.names.slice(), mode: x.mode })); },
+    resetTxLog() { txLog.length = 0; }
   };
 }
 
@@ -1093,10 +1122,195 @@ async function runIdbBlockedSuite() {
   assert.ok(collectText(errCard).indexOf('当前浏览器限制了本地存储，请使用系统浏览器（Safari / Chrome）打开') >= 0);
 }
 
+function createFakeBroadcastChannel() {
+  const channels = [];
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.listeners = [];
+      this.onmessage = null;
+      this.posted = [];
+      channels.push(this);
+    }
+    addEventListener(type, fn) {
+      if (type === 'message') this.listeners.push(fn);
+    }
+    postMessage(data) {
+      this.posted.push(clone(data));
+      for (const ch of channels) {
+        if (ch === this || ch.name !== this.name) continue;
+        const ev = { data: clone(data) };
+        if (ch.onmessage) ch.onmessage(ev);
+        for (const fn of ch.listeners) fn(ev);
+      }
+    }
+    close() {}
+  }
+  return { FakeBroadcastChannel, channels };
+}
+
+async function runCacheAndSyncSuite() {
+  const doc = resetDom();
+  const idb = createFakeIDB();
+  const bc = createFakeBroadcastChannel();
+  const fetchCalls = [];
+  const bankQuestions = {
+    q1: { qid: 'q1', bankKey: 'kaoyan', subjectId: 's1', subjectName: '口腔组织', chapterId: 'c1', chapterName: '牙体', stem: 'Q1 stem', answer: 'A', options: [{ key: 'A', text: 'optA' }] },
+    q2: { qid: 'q2', bankKey: 'kaoyan', subjectId: 's1', subjectName: '口腔组织', chapterId: 'c1', chapterName: '牙体', stem: 'Q2 stem', answer: 'B', options: [{ key: 'B', text: 'optB' }] }
+  };
+  function mockFetch(url, opt) {
+    const method = (opt && opt.method) || 'GET';
+    const body = opt && opt.body ? JSON.parse(opt.body) : null;
+    fetchCalls.push({ method, url, body });
+    if (url.startsWith('/api/blog/quiz/guest/tree')) {
+      return makeJsonRes({
+        bank: 'kaoyan', name: '考研考点分类题', total: 2550,
+        nodes: [{ nodeId: 's1', title: '口腔组织', questionCount: 100, children: [{ nodeId: 'c1', title: '牙体', questionCount: 50 }] }]
+      });
+    }
+    if (url.startsWith('/api/blog/quiz/guest/facets')) {
+      return makeJsonRes({ subjects: [{ id: 's1', title: '口腔组织', count: 100 }], chapters: [], types: [], years: ['2024'] });
+    }
+    if (url.startsWith('/api/blog/quiz/guest/queue')) {
+      return makeJsonRes({ bank: 'kaoyan', questions: [bankQuestions.q1, bankQuestions.q2], nextCursor: 'cur_end', hasMore: false });
+    }
+    if (url === '/api/blog/quiz/guest/cards-fetch') {
+      const qs = (body.qids || []).map((id) => bankQuestions[id]).filter(Boolean);
+      return makeJsonRes({ questions: qs });
+    }
+    if (url === '/api/blog/quiz/guest/eval') {
+      const q = bankQuestions[body.qid] || {};
+      const prev = body.state || {};
+      const correct = body.action === 'master' ? true : (body.choice === q.answer);
+      const nextCard = {
+        qid: body.qid, state: correct ? 2 : 1, stability: 4.2, difficulty: 5,
+        reps: ((body.card && body.card.reps) || 0) + 1,
+        lapses: ((body.card && body.card.lapses) || 0) + (correct ? 0 : 1),
+        dueAt: Math.floor(Date.now() / 1000) + 86400,
+        lastReviewAt: Math.floor(Date.now() / 1000)
+      };
+      const nextState = Object.assign({}, prev, {
+        qid: body.qid, status: correct ? 1 : 3, lastChoice: body.choice || '',
+        lastCorrect: correct, attemptCount: (prev.attemptCount || 0) + 1,
+        wrongCount: (prev.wrongCount || 0) + (correct ? 0 : 1), isWrongBook: !correct
+      });
+      return makeJsonRes({
+        qid: body.qid, bank: q.bankKey || 'kaoyan', chapter: q.chapterId || 'c1', subject: q.subjectId || 's1',
+        subjectName: q.subjectName || '口腔组织', chapterName: q.chapterName || '牙体',
+        correct, correctAnswer: q.answer || 'A', dayYmd: '2026-12-22',
+        isNewLearned: !body.card && !body.isFlashback, quickSlashed: false,
+        nextCard, nextState, flashbackRejected: false, needsRating: false,
+        flashbackCapReached: false, nextIntervalDays: 1, nextIntervalLabel: '明天复习'
+      });
+    }
+    throw new Error('unexpected fetch: ' + method + ' ' + url);
+  }
+
+  const sandbox = {
+    window: null, document: doc, indexedDB: idb.indexedDB, BroadcastChannel: bc.FakeBroadcastChannel,
+    fetch: mockFetch, console, setTimeout, clearTimeout, Date, Math, JSON, Promise, Error,
+    Number, String, Array, Object, RegExp, encodeURIComponent, decodeURIComponent, isFinite
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(guestSrc, sandbox, { filename: 'blogQuizV2GuestScript' });
+
+  // 1. ensureSeeded 并发去重 + readWorkspace inflight 去重。
+  const pReady = sandbox.window.__qzGuest.ready();
+  const pPrefs = sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/prefs');
+  const pBoot1 = sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/bootstrap');
+  const pPlans = sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/plans');
+  const pBoot2 = sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/bootstrap');
+  await Promise.all([pReady, pPrefs, pBoot1, pPlans, pBoot2]);
+  const seedTxs = idb.getTxLog().filter((x) => x.mode === 'readwrite' && x.names.length === 1 && x.names[0] === 'meta');
+  assert.strictEqual(seedTxs.length, 1, 'concurrent ensureSeeded calls must share one seed tx, got ' + seedTxs.length);
+  const fullReadTxs = idb.getTxLog().filter((x) => x.mode === 'readonly' && x.names.length === 7);
+  assert.strictEqual(fullReadTxs.length, 1, 'concurrent readWorkspace calls must share one inflight 7-store tx, got ' + fullReadTxs.length);
+  assert.strictEqual(idb.getAllTotal(), 7, 'one full readWorkspace should trigger exactly 7 getAll, got ' + idb.getAllTotal());
+
+  // 2. 多次读命中缓存，不重复全表 getAll。
+  idb.resetGetAllCounts();
+  const bootHit = await sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/bootstrap');
+  assert.strictEqual(bootHit.available, true);
+  await sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/plans');
+  await sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/plans/' + DEFAULT_ID + '/analytics?days=14');
+  await sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/plans/' + DEFAULT_ID + '/forecast?days=7');
+  await sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/questions?mode=favorite');
+  await sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/custom-banks');
+  await sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/tree?bank=kaoyan');
+  await sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/questions/facets?bank=kaoyan');
+  assert.strictEqual(idb.getAllTotal(), 0, 'repeated workspace reads must hit cache with 0 getAll, got ' + idb.getAllTotal());
+
+  // 3. 本地写入同步更新缓存并广播 invalidate。
+  const ownChannel = bc.channels.find((ch) => ch.name === 'ywd-quiz-guest-sync');
+  assert.ok(ownChannel, 'guest script should open BroadcastChannel on init');
+  ownChannel.posted.length = 0;
+  const metaResp = await sandbox.window.__qzGuestFetch('POST', '/api/blog/quiz/meta', { qid: 'q1', isFavorite: true });
+  assert.strictEqual(metaResp.isFavorite, true);
+  assert.ok(ownChannel.posted.some((m) => m && m.type === 'invalidate'), 'local write must broadcast invalidate');
+  idb.resetGetAllCounts();
+  const bootAfterMeta = await sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/bootstrap');
+  assert.strictEqual(bootAfterMeta.favoriteCount, 1, 'cache should reflect incremented favoriteCount');
+  assert.strictEqual(idb.getAllTotal(), 0, 'cache update after write must avoid full reload');
+
+  // 4. 作答热路径：先命中缓存，写回后同步更新缓存并广播。
+  ownChannel.posted.length = 0;
+  const ans = await sandbox.window.__qzGuestFetch('POST', '/api/blog/quiz/answer', {
+    qid: 'q1', choice: 'A', mode: 'plan', planId: DEFAULT_ID, elapsedMs: 1500
+  });
+  assert.strictEqual(ans.correct, true);
+  assert.ok(ownChannel.posted.some((m) => m && m.type === 'invalidate'), 'answer write must broadcast invalidate');
+  idb.resetGetAllCounts();
+  const bootAfterAns = await sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/bootstrap');
+  assert.strictEqual(bootAfterAns.totalDone, 1, 'cache should reflect answered question');
+  const analyticsAfterAns = await sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/plans/' + DEFAULT_ID + '/analytics?days=14');
+  assert.strictEqual(analyticsAfterAns.summary.totalDone, 1);
+  assert.strictEqual(idb.getAllTotal(), 0, 'answer cache update must avoid full reload');
+
+  // 5. BroadcastChannel 接收其他标签页消息后失效缓存。
+  const otherChannel = new bc.FakeBroadcastChannel('ywd-quiz-guest-sync');
+  idb.resetGetAllCounts();
+  otherChannel.postMessage({ type: 'invalidate', ts: Date.now() });
+  await sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/bootstrap');
+  assert.strictEqual(idb.getAllTotal(), 7, 'BroadcastChannel invalidate must force one full 7-store reload, got ' + idb.getAllTotal());
+
+  // 6. 写入失败立即清空缓存，防止内存与磁盘分叉。
+  idb.resetGetAllCounts();
+  await sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/bootstrap');
+  assert.strictEqual(idb.getAllTotal(), 0, 'cache should be warm again');
+  idb.setFailWrites(true);
+  let writeErr = null;
+  try {
+    await sandbox.window.__qzGuestFetch('POST', '/api/blog/quiz/meta', { qid: 'q1', isFavorite: false });
+  } catch (e) { writeErr = e; }
+  idb.setFailWrites(false);
+  assert.ok(writeErr, 'write failure must reject');
+  idb.resetGetAllCounts();
+  await sandbox.window.__qzGuestFetch('GET', '/api/blog/quiz/bootstrap');
+  assert.strictEqual(idb.getAllTotal(), 7, 'failed write must clear cache and force full reload, got ' + idb.getAllTotal());
+
+  // 7. ensureSeeded 失败时清空 seedPromise 以便重试（新沙箱）。
+  const doc2 = resetDom();
+  const idb2 = createFakeIDB();
+  idb2.setFailWrites(true);
+  const sandbox2 = {
+    window: null, document: doc2, indexedDB: idb2.indexedDB, BroadcastChannel: bc.FakeBroadcastChannel,
+    fetch: mockFetch, console, setTimeout, clearTimeout, Date, Math, JSON, Promise, Error,
+    Number, String, Array, Object, RegExp, encodeURIComponent, decodeURIComponent, isFinite
+  };
+  sandbox2.window = sandbox2;
+  vm.runInNewContext(guestSrc, sandbox2, { filename: 'blogQuizV2GuestScript' });
+  const failedReady = await sandbox2.window.__qzGuest.ready();
+  assert.strictEqual(failedReady, false, 'ready should fail when seeding write fails');
+  idb2.setFailWrites(false);
+  const retryPrefs = await sandbox2.window.__qzGuestFetch('GET', '/api/blog/quiz/prefs');
+  assert.ok(retryPrefs && typeof retryPrefs === 'object', 'ensureSeeded must allow retry after failure');
+}
+
 Promise.resolve()
   .then(runNormalSuite)
   .then(runCustomBankSuite)
   .then(runIdbBlockedSuite)
+  .then(runCacheAndSyncSuite)
   .then(() => { console.log('PASS'); })
   .catch((err) => { console.error(err); process.exit(1); });
 `

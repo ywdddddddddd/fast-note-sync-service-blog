@@ -351,7 +351,7 @@ func (s *QuizV2Service) CustomBankQuota(ctx context.Context, profileID string) (
 	if profileID == "" {
 		return out, nil
 	}
-	db, err := s.user()
+	db, err := s.readDB()
 	if err != nil {
 		return out, err
 	}
@@ -663,7 +663,7 @@ func (s *QuizV2Service) qv2CommitParsedBank(ctx context.Context, profileID strin
 	if parsed == nil || len(parsed.Questions) == 0 {
 		return nil, errors.New("没有解析出任何有效题目")
 	}
-	db, err := s.user()
+	db, err := s.writeDB()
 	if err != nil {
 		return nil, err
 	}
@@ -758,6 +758,8 @@ func (s *QuizV2Service) qv2CommitParsedBank(ctx context.Context, profileID strin
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	s.invalidateCustomBankCache(profileID)
+	s.bumpProfileVersion(profileID)
 
 	quota, err := s.CustomBankQuota(ctx, profileID)
 	if err != nil {
@@ -1005,7 +1007,7 @@ func (s *QuizV2Service) ListCustomBanks(ctx context.Context, profileID string) (
 //
 // qv2CustomBankRows 读取本档案的题库摘要，不含进度计数。
 func (s *QuizV2Service) qv2CustomBankRows(ctx context.Context, profileID string) ([]dto.QuizBankSummaryDTO, error) {
-	db, err := s.user()
+	db, err := s.readDB()
 	if err != nil {
 		return nil, err
 	}
@@ -1051,7 +1053,7 @@ func (s *QuizV2Service) DeleteCustomBank(ctx context.Context, profileID, bankKey
 	if !qv2IsCustomBankKey(bankKey) {
 		return nil, errors.New("只能删除自己导入的自定义题库")
 	}
-	db, err := s.user()
+	db, err := s.writeDB()
 	if err != nil {
 		return nil, err
 	}
@@ -1090,6 +1092,8 @@ func (s *QuizV2Service) DeleteCustomBank(ctx context.Context, profileID, bankKey
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	s.invalidateCustomBankCache(profileID)
+	s.bumpProfileVersion(profileID)
 	quota, err := s.CustomBankQuota(ctx, profileID)
 	if err != nil {
 		return nil, err
@@ -1128,7 +1132,7 @@ func (s *QuizV2Service) RenameCustomBank(ctx context.Context, profileID, bankKey
 	if utf8.RuneCountInString(name) > qv2CustomBankNameMaxRunes {
 		return nil, fmt.Errorf("题库名称最多 %d 个字", qv2CustomBankNameMaxRunes)
 	}
-	db, err := s.user()
+	db, err := s.writeDB()
 	if err != nil {
 		return nil, err
 	}
@@ -1166,6 +1170,8 @@ func (s *QuizV2Service) RenameCustomBank(ctx context.Context, profileID, bankKey
 		return nil, err
 	}
 	out.IsCustom = true
+	s.invalidateCustomBankCache(profileID)
+	s.bumpProfileVersion(profileID)
 	return &dto.QuizCustomBankRenameResp{Bank: out}, nil
 }
 
@@ -1307,7 +1313,7 @@ func (s *QuizV2Service) qv2CustomBankSummaries(ctx context.Context, profileID st
 // qv2CustomTree 构建一个已导入题库的章节目录树，并把本档案的进度折进每个节点，与 GetTree 对系统
 // 题库所做的完全一致。
 func (s *QuizV2Service) qv2CustomTree(ctx context.Context, profileID, bankKey string) (*dto.QuizTreeDTO, error) {
-	db, err := s.user()
+	db, err := s.readDB()
 	if err != nil {
 		return nil, err
 	}
@@ -1544,23 +1550,86 @@ type qv2Banks struct {
 	user      *sql.DB
 	profileID string
 	hasCustom bool
+	bankGen   uint64
 }
 
 // qv2BanksFor resolves both sources and the merged directory index for one read.
 //
 // qv2BanksFor 为一次读取解析两个来源与合并后的目录索引。
 func (s *QuizV2Service) qv2BanksFor(ctx context.Context, profileID string) (*qv2Banks, *qv2NodeIndex, error) {
-	bankDB, sysIdx, err := s.bankAndIndex()
+	bankDB, sysIdx, gen, err := s.bankAndIndexGen()
 	if err != nil {
 		return nil, nil, err
 	}
-	userDB, err := s.user()
+	userDB, err := s.readDB()
 	if err != nil {
 		return nil, nil, err
 	}
-	customIdx := qv2LoadCustomNodeIndex(ctx, userDB, strings.TrimSpace(profileID))
-	out, idx := qv2BanksForSources(ctx, bankDB, userDB, profileID, sysIdx, customIdx)
-	return out, idx, nil
+	profileID = strings.TrimSpace(profileID)
+	customIdx, hasCustom := s.qv2CustomBankInfo(ctx, userDB, profileID)
+	out := &qv2Banks{
+		sys:       bankDB,
+		user:      userDB,
+		profileID: profileID,
+		hasCustom: hasCustom,
+		bankGen:   gen,
+	}
+	return out, qv2MergeNodeIndexes(sysIdx, customIdx), nil
+}
+
+func (s *QuizV2Service) invalidateCustomBankCache(profileID string) {
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" {
+		return
+	}
+	s.customBankMu.Lock()
+	delete(s.customBankCache, profileID)
+	s.customBankMu.Unlock()
+}
+
+// qv2CustomBankInfo resolves and caches one profile's custom node index and hasCustom flag.
+//
+// qv2CustomBankInfo 解析并缓存单个档案的自定义节点索引与 hasCustom 标记。
+func (s *QuizV2Service) qv2CustomBankInfo(ctx context.Context, userDB *sql.DB, profileID string) (*qv2NodeIndex, bool) {
+	profileID = strings.TrimSpace(profileID)
+	if profileID != "" {
+		s.customBankMu.Lock()
+		if entry, ok := s.customBankCache[profileID]; ok && time.Now().Before(entry.expiresAt) {
+			idx, has := entry.customIdx, entry.hasCustom
+			s.customBankMu.Unlock()
+			return idx, has
+		}
+		s.customBankMu.Unlock()
+	}
+	customIdx := qv2LoadCustomNodeIndex(ctx, userDB, profileID)
+	hasCustom := customIdx != nil && len(customIdx.nodes) > 0
+	if !hasCustom && userDB != nil && profileID != "" {
+		var n int
+		if err := userDB.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM quiz_custom_banks WHERE profile_id = ?`,
+			profileID).Scan(&n); err == nil && n > 0 {
+			hasCustom = true
+		}
+	}
+	if profileID != "" && userDB != nil {
+		s.customBankMu.Lock()
+		if s.customBankCache == nil {
+			s.customBankCache = make(map[string]qv2CustomBankCacheEntry, 16)
+		}
+		if len(s.customBankCache) >= qv2CustomBankCacheMax {
+			for k := range s.customBankCache {
+				delete(s.customBankCache, k)
+				break
+			}
+		}
+		s.customBankCache[profileID] = qv2CustomBankCacheEntry{
+			customIdx: customIdx,
+			hasCustom: hasCustom,
+			expiresAt: time.Now().Add(qv2CustomBankCacheTTL),
+		}
+		s.customBankMu.Unlock()
+	}
+	return customIdx, hasCustom
 }
 
 // qv2BanksForSources 由已加载的双库与目录索引构造来源集合，并判定是否存在自定义题库。
