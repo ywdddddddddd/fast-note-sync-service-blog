@@ -551,9 +551,11 @@ func newBlogMarkdown() goldmark.Markdown {
 		// 解析器显式构造，且在任何解析器选项之前，因为块级解析器清单正是这套配置唯一改动的东西：
 		// 见 newBlogMarkdownParser。选项按给出的顺序生效，因此它必须排在 WithParserOptions 之前。
 		goldmark.WithParser(newBlogMarkdownParser()),
-		// Extension set. GFM brings Table / Strikethrough / Linkify / TaskList; the rest
-		// are the Obsidian-facing additions:
+		// Extension set. Table / Linkify / TaskList come from goldmark's GFM set, but GFM
+		// itself is not used because its Strikethrough treats a single "~" as a delimiter
+		// (see strikethrough_extension.go); the rest are the Obsidian-facing additions:
 		//
+		//   DoubleStrikethrough  ~~strikethrough~~ with exactly two "~", so "1~2mm" stays text.
 		//   CJK          soft line breaks between CJK characters do not become a space.
 		//                Without it, a paragraph written one sentence per line renders with
 		//                a stray space at every line end — the single most visible defect on
@@ -563,9 +565,11 @@ func newBlogMarkdown() goldmark.Markdown {
 		//   Mark         ==highlight== (the node renderer lives in mark_extension.go,
 		//                because goldmark v1.8.6 has no highlight extension).
 		//
-		// 扩展集合。GFM 带来 Table / Strikethrough / Linkify / TaskList；其余是面向
-		// Obsidian 的补充：
+		// 扩展集合。Table / Linkify / TaskList 来自 goldmark 的 GFM 集合，但不直接启用 GFM，
+		// 因为它的 Strikethrough 把单个 "~" 也当定界符（见 strikethrough_extension.go）；
+		// 其余是面向 Obsidian 的补充：
 		//
+		//   DoubleStrikethrough  ~~删除线~~ 只认恰好两个 "~"，因此「1~2mm」保持普通文本。
 		//   CJK          中日韩字符之间的软换行不会变成空格。缺了它，逐句换行书写的段落
 		//                会在每一行末尾多出一个空格 —— 这是中文笔记上最显眼的排版缺陷。
 		//   Footnote     [^1] 脚注引用与定义。
@@ -573,7 +577,10 @@ func newBlogMarkdown() goldmark.Markdown {
 		//   Mark         ==高亮==（节点渲染器在 mark_extension.go，
 		//                因为 goldmark v1.8.6 没有高亮扩展）。
 		goldmark.WithExtensions(
-			extension.GFM,
+			extension.Table,
+			extension.Linkify,
+			extension.TaskList,
+			DoubleStrikethrough,
 			extension.CJK,
 			extension.Footnote,
 			extension.Typographer,
