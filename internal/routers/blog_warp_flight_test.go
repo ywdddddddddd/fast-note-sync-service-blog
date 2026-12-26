@@ -96,6 +96,20 @@ func TestWarpFlightAssetShape(t *testing.T) {
 		"warp-flight-stage",
 		"warp-flight-skip",
 		"Escape",
+		// 性能优化：HalfFloat 能力检测与兜底、并行贴图加载、着色器预编译、结束释放 FBO。
+		//
+		// Performance optimizations: HalfFloat capability fallback, parallel texture loading,
+		// shader precompile, and FBO release on finish.
+		"pickTargetType",
+		"EXT_color_buffer_float",
+		"EXT_color_buffer_half_float",
+		"OES_texture_half_float_linear",
+		"OPT.texUrls",
+		"OPT.texPromises",
+		"OPT.threePromise",
+		"RENDERER.compile(WORLD, CAM)",
+		"release: function ()",
+		"COMPOSER.resize(1, 1, false)",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("bundle missing %q", want)
@@ -138,6 +152,12 @@ func TestWarpFlightAssetShape(t *testing.T) {
 		"STARS2",
 		"SCENE_FAILED",
 		"var D2",
+		// 已移除的 dissolve 死代码：previous 通道、transition 采样与 dissolve 方法。
+		//
+		// Dead dissolve code removed: previous channel, transition sampling, and dissolve method.
+		"dissolve(",
+		"texture2D(previous",
+		"if(transition>.0)",
 	} {
 		if strings.Contains(s, forbidden) {
 			t.Errorf("bundle still contains removed marker %q", forbidden)
@@ -342,31 +362,106 @@ func TestWarpFlightFollowsTheme(t *testing.T) {
 // 改导演不该让它失效，从不点卡片的读者也不该抓到它。这条测试钉住它确实是抽出场景时的 r170 构建，
 // 并且没有被塞回导演包里。
 func TestWarpFlightRuntimeAsset(t *testing.T) {
-	if n := len(blogThreeOceanJS); n < 600_000 || n > 900_000 {
-		t.Fatalf("three runtime is %d bytes; want 600000..900000 (three.js r170 core)", n)
+	// 经 esbuild + three@0.170.0 精确具名导出 tree-shaking 后约 532 KB（原 705 KB）。
+	// 低于 300 KB 说明运行时被裁坏，高于 600 KB 说明未 tree-shake。
+	//
+	// After esbuild + three@0.170.0 named-export tree-shaking it is about 532 KB (was 705 KB).
+	// Below 300 KB means the runtime was cut too far; above 600 KB means tree-shaking regressed.
+	if n := len(blogThreeOceanJS); n < 300_000 || n > 600_000 {
+		t.Fatalf("three runtime is %d bytes; want 300000..600000 (tree-shaken three.js r170)", n)
 	}
 	s := string(blogThreeOceanJS)
-	if !strings.HasPrefix(s, "window.__OCEAN_THREE=(function(){") {
-		t.Error("runtime must expose window.__OCEAN_THREE")
+	if !strings.HasPrefix(s, "(()=>{") || !strings.Contains(s, "window.__OCEAN_THREE=") {
+		t.Error("runtime must be an IIFE that exposes window.__OCEAN_THREE")
 	}
-	if !strings.Contains(s, `var Hm="170"`) {
+	if !strings.Contains(s, `__rev:"170"`) {
 		t.Error("runtime is not the r170 build the scene was extracted from")
-	}
-	// 场景代码需要的每一个 three.js 名字都要在返回表里，否则 buildScene 会拿到 undefined。
-	//
-	// Every three.js name the scene code needs must be in the returned table, or buildScene would
-	// assign undefined.
-	for _, name := range []string{
-		"is:is", "Qo:Qo", "ko:ko", "Ir:Ir", "Ye:Ye", "Ar:Ar", "Ur:Ur", "Dr:Dr", "Pr:Pr",
-		"Fl:Fl", "Xt:Xt", "z:z", "zi:zi", "dn:dn", "we:we", "de:de", "_n:_n", "wn:wn", "Ls:Ls",
-	} {
-		if !strings.Contains(s, name) {
-			t.Errorf("runtime return table missing %q", name)
-		}
 	}
 	if strings.Contains(string(blogWarpFlightJS), "var Hm=\"170\"") {
 		t.Error("three.js is still inlined in the director bundle")
 	}
+
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not on PATH; skipping runtime symbol coverage check")
+	}
+	dir := t.TempDir()
+	threePath := filepath.Join(dir, "three_ocean.min.js")
+	warpPath := filepath.Join(dir, "warp_flight.js")
+	if err := os.WriteFile(threePath, blogThreeOceanJS, 0o600); err != nil {
+		t.Fatalf("write three runtime: %v", err)
+	}
+	if err := os.WriteFile(warpPath, blogWarpFlightJS, 0o600); err != nil {
+		t.Fatalf("write warp bundle: %v", err)
+	}
+	harness := `
+const fs = require("fs");
+const vm = require("vm");
+const threeSrc = fs.readFileSync(process.argv[2], "utf8");
+const warpSrc = fs.readFileSync(process.argv[3], "utf8");
+const sandbox = { window: {}, self: {}, document: { createElementNS: () => ({}) }, console, Math, Float32Array, Uint16Array, Uint32Array, Int32Array, Uint8Array, ArrayBuffer, DataView, Map, Set, Promise, setTimeout, clearTimeout, performance: { now: () => 0 } };
+sandbox.window = sandbox; sandbox.self = sandbox;
+vm.runInNewContext(threeSrc, sandbox, { filename: "three_ocean.min.js" });
+const O = sandbox.window.__OCEAN_THREE;
+if (!O || typeof O !== "object") throw new Error("window.__OCEAN_THREE missing");
+if (O.__rev !== "170") throw new Error("__rev=" + O.__rev + ", want 170");
+
+const declared = new Set();
+for (const m of warpSrc.matchAll(/var\s+([A-Za-z0-9_$]+)\s*=\s*T\.([A-Za-z0-9_$]+)\s*;/g)) {
+  if (m[1] !== m[2]) throw new Error("alias mismatch: " + m[0]);
+  declared.add(m[1]);
+}
+const localT = new Set(["uuid", "value"]);
+const referenced = new Set();
+for (const m of warpSrc.matchAll(/\bT\.([A-Za-z0-9_$]+)/g)) {
+  if (!localT.has(m[1])) referenced.add(m[1]);
+}
+for (const a of referenced) {
+  if (!declared.has(a)) throw new Error("undeclared T." + a);
+  if (!(a in O)) throw new Error("missing export T." + a);
+}
+for (const a of declared) {
+  if (!(a in O)) throw new Error("declared alias T." + a + " missing from runtime");
+}
+
+const expectedTypes = {
+  $t: "function", An: "function", Ar: "function", Be: "function", Cr: "function",
+  Dr: "function", Ee: "function", Fl: "number", Fr: "function", Hn: "number",
+  Ir: "function", Ke: "function", Ki: "function", Le: "function", Ln: "function",
+  Ls: "function", Nr: "function", Pr: "function", Qo: "function", Ur: "function",
+  Us: "function", Ve: "number", Xt: "function", Ye: "function", _f: "number",
+  _n: "function", an: "function", cn: "number", de: "function", dn: "function",
+  es: "number", fe: "function", ii: "number", is: "object", ko: "function",
+  kr: "function", mi: "function", ni: "number", oi: "object", pi: "function",
+  si: "function", sn: "string", un: "function", we: "function", wn: "function",
+  wt: "function", ye: "function", yn: "function", yr: "number", z: "function",
+  ze: "function", zi: "function", zn: "function", zr: "function", zs: "function"
+};
+for (const [a, want] of Object.entries(expectedTypes)) {
+  if (typeof O[a] !== want) throw new Error("T." + a + " type=" + typeof O[a] + ", want " + want);
+}
+const constants = { Fl: 2, Hn: 1009, Ve: 2, _f: 35048, cn: 1, es: 1016, ii: 1014, ni: 1000, sn: "srgb", yr: 2 };
+for (const [a, want] of Object.entries(constants)) {
+  if (O[a] !== want) throw new Error("T." + a + "=" + O[a] + ", want " + want);
+}
+const isKeys = ["AdditiveBlending","BoxGeometry","BufferGeometry","CanvasTexture","CatmullRomCurve3","CircleGeometry","Color","CylinderGeometry","DoubleSide","Euler","Float32BufferAttribute","FrontSide","Group","Matrix4","Mesh","MeshBasicMaterial","MeshStandardMaterial","Path","PlaneGeometry","Quaternion","SRGBColorSpace","Shape","ShapeGeometry","TorusGeometry","TubeGeometry","Vector3"];
+for (const k of isKeys) {
+  if (!(k in O.is)) throw new Error("is namespace missing " + k);
+}
+console.log("SYMBOL COVERAGE OK: " + referenced.size + " referenced / " + declared.size + " declared");
+`
+	harnessPath := filepath.Join(dir, "check_symbols.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write symbol harness: %v", err)
+	}
+	out, err := exec.Command(node, harnessPath, threePath, warpPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("runtime symbol coverage failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "SYMBOL COVERAGE OK") {
+		t.Fatalf("runtime symbol coverage did not finish cleanly:\n%s", out)
+	}
+	t.Logf("runtime symbol coverage:\n%s", out)
 }
 
 // TestWarpFlightTextures covers the three extracted textures.
@@ -431,6 +526,9 @@ func TestWarpFlightGzip(t *testing.T) {
 		if len(c.gz) >= len(c.raw) {
 			t.Errorf("%s: gzip %d >= raw %d", c.name, len(c.gz), len(c.raw))
 		}
+		if c.name == "three-ocean.min.js" && len(c.gz) > 160_000 {
+			t.Errorf("%s: gzip %d exceeds 160 KB tree-shaken budget", c.name, len(c.gz))
+		}
 		zr, err := gzip.NewReader(bytes.NewReader(c.gz))
 		if err != nil {
 			t.Fatalf("%s: gzip.NewReader: %v", c.name, err)
@@ -458,8 +556,10 @@ func TestWarpFlightGzip(t *testing.T) {
 // freshness 之所以安全，只因为 URL 带着进程启动时刻。gzip 分支同样检查——声明支持 gzip 的客户端
 // 必须拿到压缩体与对应的 Content-Encoding，否则浏览器会把二进制当代码渲染。
 func TestWarpFlightServeHeaders(t *testing.T) {
+	const wantCC = "public, max-age=31536000, immutable"
+
 	c, w := flightTestContext("/blog/assets/warp-flight.js")
-	blogServeJSScript(c, blogWarpFlightJS, blogWarpFlightGzip())
+	blogServeJSScript(c, blogWarpFlightJS, blogWarpFlightGzip(), blogWarpFlightVer)
 	c.Writer.WriteHeaderNow()
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", w.Code)
@@ -467,37 +567,81 @@ func TestWarpFlightServeHeaders(t *testing.T) {
 	if got := w.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/javascript") {
 		t.Errorf("content-type = %q", got)
 	}
-	if got := w.Header().Get("Cache-Control"); got != "public, max-age=604800, immutable" {
-		t.Errorf("cache-control = %q", got)
+	if got := w.Header().Get("Cache-Control"); got != wantCC {
+		t.Errorf("cache-control = %q, want %q", got, wantCC)
 	}
 	if got := w.Header().Get("Vary"); got != "Accept-Encoding" {
 		t.Errorf("vary = %q", got)
+	}
+	if got := w.Header().Get("ETag"); got != `"`+blogWarpFlightVer+`"` {
+		t.Errorf("etag = %q, want %q", got, `"`+blogWarpFlightVer+`"`)
 	}
 	if !bytes.Equal(w.Body.Bytes(), blogWarpFlightJS) {
 		t.Error("无 gzip 时应原样下发")
 	}
 
+	// If-None-Match 命中应返回 304 且无正文。
+	c, w = flightTestContext("/blog/assets/warp-flight.js")
+	c.Request.Header.Set("If-None-Match", `"`+blogWarpFlightVer+`"`)
+	blogServeJSScript(c, blogWarpFlightJS, blogWarpFlightGzip(), blogWarpFlightVer)
+	c.Writer.WriteHeaderNow()
+	if w.Code != http.StatusNotModified {
+		t.Fatalf("304 status = %d, want 304", w.Code)
+	}
+	if w.Body.Len() != 0 {
+		t.Errorf("304 body len = %d, want 0", w.Body.Len())
+	}
+
+	// HEAD 应返回 200、无正文，并带 Content-Length 与 ETag。
+	c, w = flightTestContext("/blog/assets/warp-flight.js")
+	c.Request.Method = http.MethodHead
+	blogServeJSScript(c, blogWarpFlightJS, blogWarpFlightGzip(), blogWarpFlightVer)
+	c.Writer.WriteHeaderNow()
+	if w.Code != http.StatusOK {
+		t.Fatalf("HEAD status = %d, want 200", w.Code)
+	}
+	if w.Body.Len() != 0 {
+		t.Errorf("HEAD body len = %d, want 0", w.Body.Len())
+	}
+	if got := w.Header().Get("Content-Length"); got == "" {
+		t.Error("HEAD missing Content-Length")
+	}
+
 	c, w = flightTestContext("/blog/assets/three-ocean.min.js")
 	c.Request.Header.Set("Accept-Encoding", "gzip, deflate")
-	blogServeJSScript(c, blogThreeOceanJS, blogThreeOceanGzip())
+	blogServeJSScript(c, blogThreeOceanJS, blogThreeOceanGzip(), blogThreeOceanVer)
 	c.Writer.WriteHeaderNow()
 	if got := w.Header().Get("Content-Encoding"); got != "gzip" {
 		t.Fatalf("content-encoding = %q, want gzip", got)
+	}
+	if got := w.Header().Get("ETag"); got != `"`+blogThreeOceanVer+`-gzip"` {
+		t.Errorf("gzip etag = %q, want %q", got, `"`+blogThreeOceanVer+`-gzip"`)
 	}
 	if !bytes.Equal(w.Body.Bytes(), blogThreeOceanGzip()) {
 		t.Error("gzip 分支应下发压缩体")
 	}
 
+	// gzip 变体的 If-None-Match 也应返回 304。
+	c, w = flightTestContext("/blog/assets/three-ocean.min.js")
+	c.Request.Header.Set("Accept-Encoding", "gzip")
+	c.Request.Header.Set("If-None-Match", `W/"`+blogThreeOceanVer+`-gzip"`)
+	blogServeJSScript(c, blogThreeOceanJS, blogThreeOceanGzip(), blogThreeOceanVer)
+	c.Writer.WriteHeaderNow()
+	if w.Code != http.StatusNotModified {
+		t.Fatalf("gzip 304 status = %d, want 304", w.Code)
+	}
+
 	for _, asset := range []struct {
 		path string
 		body []byte
+		ver  string
 	}{
-		{blogOceanCloudsURL, blogOceanClouds},
-		{blogOceanSeaURL, blogOceanSea},
-		{blogOceanRaysURL, blogOceanRays},
+		{blogOceanCloudsURL, blogOceanClouds, blogOceanCloudsVer},
+		{blogOceanSeaURL, blogOceanSea, blogOceanSeaVer},
+		{blogOceanRaysURL, blogOceanRays, blogOceanRaysVer},
 	} {
 		c, w = flightTestContext(asset.path)
-		blogServeWebP(c, asset.body)
+		blogServeWebP(c, asset.body, asset.ver)
 		c.Writer.WriteHeaderNow()
 		if w.Code != http.StatusOK {
 			t.Errorf("%s: status = %d", asset.path, w.Code)
@@ -505,14 +649,33 @@ func TestWarpFlightServeHeaders(t *testing.T) {
 		if got := w.Header().Get("Content-Type"); got != "image/webp" {
 			t.Errorf("%s: content-type = %q", asset.path, got)
 		}
-		if got := w.Header().Get("Cache-Control"); got != "public, max-age=604800, immutable" {
-			t.Errorf("%s: cache-control = %q", asset.path, got)
+		if got := w.Header().Get("Cache-Control"); got != wantCC {
+			t.Errorf("%s: cache-control = %q, want %q", asset.path, got, wantCC)
+		}
+		if got := w.Header().Get("ETag"); got != `"`+asset.ver+`"` {
+			t.Errorf("%s: etag = %q, want %q", asset.path, got, `"`+asset.ver+`"`)
 		}
 		if w.Header().Get("Content-Encoding") != "" {
 			t.Errorf("%s: WebP 不该再压一次", asset.path)
 		}
 		if !bytes.Equal(w.Body.Bytes(), asset.body) {
 			t.Errorf("%s: body 不匹配", asset.path)
+		}
+
+		c, w = flightTestContext(asset.path)
+		c.Request.Header.Set("If-None-Match", `"`+asset.ver+`"`)
+		blogServeWebP(c, asset.body, asset.ver)
+		c.Writer.WriteHeaderNow()
+		if w.Code != http.StatusNotModified || w.Body.Len() != 0 {
+			t.Errorf("%s: 304 status=%d body=%d", asset.path, w.Code, w.Body.Len())
+		}
+
+		c, w = flightTestContext(asset.path)
+		c.Request.Method = http.MethodHead
+		blogServeWebP(c, asset.body, asset.ver)
+		c.Writer.WriteHeaderNow()
+		if w.Code != http.StatusOK || w.Body.Len() != 0 {
+			t.Errorf("%s: HEAD status=%d body=%d", asset.path, w.Code, w.Body.Len())
 		}
 	}
 }
@@ -830,7 +993,37 @@ func TestBlogFlightRoutesServeAssetsAndDropAvatarProxy(t *testing.T) {
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
 		if rec.Code != http.StatusOK {
-			t.Errorf("%s: status = %d, want 200", path, rec.Code)
+			t.Errorf("%s: GET status = %d, want 200", path, rec.Code)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+			t.Errorf("%s: cache-control = %q", path, got)
+		}
+		etag := rec.Header().Get("ETag")
+		if etag == "" {
+			t.Errorf("%s: missing ETag", path)
+			continue
+		}
+
+		// HEAD 支持：200、无正文、带 ETag。
+		head := httptest.NewRecorder()
+		r.ServeHTTP(head, httptest.NewRequest(http.MethodHead, path, nil))
+		if head.Code != http.StatusOK {
+			t.Errorf("%s: HEAD status = %d, want 200", path, head.Code)
+		}
+		if head.Body.Len() != 0 {
+			t.Errorf("%s: HEAD body len = %d, want 0", path, head.Body.Len())
+		}
+		if head.Header().Get("ETag") == "" {
+			t.Errorf("%s: HEAD missing ETag", path)
+		}
+
+		// If-None-Match 命中：304。
+		nmReq := httptest.NewRequest(http.MethodGet, path, nil)
+		nmReq.Header.Set("If-None-Match", etag)
+		nm := httptest.NewRecorder()
+		r.ServeHTTP(nm, nmReq)
+		if nm.Code != http.StatusNotModified {
+			t.Errorf("%s: If-None-Match status = %d, want 304", path, nm.Code)
 		}
 	}
 
@@ -843,5 +1036,41 @@ func TestBlogFlightRoutesServeAssetsAndDropAvatarProxy(t *testing.T) {
 		if rec.Code != http.StatusNotFound {
 			t.Errorf("%s: status = %d, want 404 (avatar proxy must stay removed)", target, rec.Code)
 		}
+	}
+}
+
+// TestBlogFlightAssetContentHashes pins the startup SHA-256 short hashes used as immutable URL
+// versions and ETags for all five animation assets.
+//
+// TestBlogFlightAssetContentHashes 钉住五份动画资产的启动时 SHA-256 短哈希版本号与 ETag。
+func TestBlogFlightAssetContentHashes(t *testing.T) {
+	cases := []struct {
+		name string
+		body []byte
+		ver  string
+	}{
+		{"warp-flight.js", blogWarpFlightJS, blogWarpFlightVer},
+		{"three-ocean.min.js", blogThreeOceanJS, blogThreeOceanVer},
+		{"ocean_clouds.webp", blogOceanClouds, blogOceanCloudsVer},
+		{"ocean_sea.webp", blogOceanSea, blogOceanSeaVer},
+		{"ocean_rays.webp", blogOceanRays, blogOceanRaysVer},
+	}
+	for _, c := range cases {
+		if len(c.ver) != 10 {
+			t.Errorf("%s: version %q length = %d, want 10", c.name, c.ver, len(c.ver))
+		}
+		for i := 0; i < len(c.ver); i++ {
+			ch := c.ver[i]
+			if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+				t.Errorf("%s: version %q is not lowercase hex", c.name, c.ver)
+				break
+			}
+		}
+		if got := blogAssetHash(c.body); got != c.ver {
+			t.Errorf("%s: version = %q, want %q", c.name, c.ver, got)
+		}
+	}
+	if blogAssetETag(blogWarpFlightVer) == blogAssetGzipETag(blogWarpFlightVer) {
+		t.Error("identity and gzip ETags must differ")
 	}
 }

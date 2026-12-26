@@ -323,14 +323,26 @@ func TestFriendsPageApplyFormAndFlight(t *testing.T) {
 		`onReady: function`,
 		`is-3d-ready`,
 		`pageshow`,
-		`/blog/assets/warp-flight.js?v=`,
-		`/blog/assets/three-ocean.min.js?v=`,
-		`/blog/assets/ocean/clouds.webp?v=`,
-		`/blog/assets/ocean/sea.webp?v=`,
-		`/blog/assets/ocean/rays.webp?v=`,
+		`/blog/assets/warp-flight.js?v=` + blogWarpFlightVer,
+		`/blog/assets/three-ocean.min.js?v=` + blogThreeOceanVer,
+		`/blog/assets/ocean/clouds.webp?v=` + blogOceanCloudsVer,
+		`/blog/assets/ocean/sea.webp?v=` + blogOceanSeaVer,
+		`/blog/assets/ocean/rays.webp?v=` + blogOceanRaysVer,
 		`prefers-reduced-motion`,
 		`theme: currentTheme()`,
 		`assetVer: ASSET_VER`,
+		`threeSrc: THREE_SRC`,
+		`threePromise: threeReady`,
+		`texUrls: TEX_SRCS`,
+		`texPromises: texP`,
+		`startTexLoad()`,
+		`ensureThree()`,
+		`pointerenter`,
+		`pointerleave`,
+		`touchstart`,
+		`150`,
+		`navigator.connection && navigator.connection.saveData`,
+		`noPreload`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("friends page missing %q", want)
@@ -344,6 +356,8 @@ func TestFriendsPageApplyFormAndFlight(t *testing.T) {
 		`id="warp-flight-title"`,
 		`title.textContent`,
 		`avatar: avatar`,
+		// 旧的空闲无条件预拉已改为克制意图预热（悬停 150ms / touchstart）。
+		`requestIdleCallback(preload`,
 	} {
 		if strings.Contains(out, forbidden) {
 			t.Errorf("friends page must not render the old flight caption/avatar field %q", forbidden)

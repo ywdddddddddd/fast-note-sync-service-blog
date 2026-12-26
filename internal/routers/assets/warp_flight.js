@@ -159,10 +159,20 @@ function ensureScene(ver) {
   if (SCENE_P) return SCENE_P;
   /* 运行时已经在页面上（例如被别的脚本先加载过）就直接用，不要再执行一遍：
      three.js 会检测到第二个实例并打印警告，而且两份运行时会让 instanceof 失效。 */
-  SCENE_P = (window.__OCEAN_THREE
-    ? Promise.resolve()
-    : loadScript(THREE_SRC + '?v=' + encodeURIComponent(ver || '0'))
-  ).then(function () {
+  var threeUrl = (OPT && OPT.threeSrc) || (THREE_SRC + '?v=' + encodeURIComponent(ver || '0'));
+  var ready;
+  if (window.__OCEAN_THREE) {
+    ready = Promise.resolve();
+  } else if (OPT && OPT.threePromise && typeof OPT.threePromise.then === 'function') {
+    ready = OPT.threePromise.then(function () {
+      return window.__OCEAN_THREE ? undefined : loadScript(threeUrl);
+    }, function () {
+      return window.__OCEAN_THREE ? undefined : loadScript(threeUrl);
+    });
+  } else {
+    ready = loadScript(threeUrl);
+  }
+  SCENE_P = ready.then(function () {
     var T = window.__OCEAN_THREE;
     if (!T) throw new Error('three runtime missing');
     return buildScene(T);
@@ -211,6 +221,9 @@ function finish() {
   RUNNING = 0;
   if (RAF) { try { cancelAnimationFrame(RAF); } catch (e) {} RAF = 0; }
   if (LOAD_TIMER) { try { clearTimeout(LOAD_TIMER); } catch (e) {} LOAD_TIMER = 0; }
+  if (SCENE && !SCENE.lost && typeof SCENE.release === 'function') {
+    try { SCENE.release(); } catch (e) {}
+  }
   var cb = OPT && OPT.onDone, url = OPT && OPT.url;
   OPT = null;
   if (cb) { try { cb(); } catch (e) {} }
@@ -322,7 +335,33 @@ function start(o) {
 window.__WFLIGHT = { start: start, skip: skip };
 
 function buildScene(T){
-var $t=T.$t;var An=T.An;var Ar=T.Ar;var Be=T.Be;var Cr=T.Cr;var Dr=T.Dr;var Ee=T.Ee;var Fl=T.Fl;var Fr=T.Fr;var Hn=T.Hn;var Ir=T.Ir;var Ke=T.Ke;var Ki=T.Ki;var Le=T.Le;var Ln=T.Ln;var Ls=T.Ls;var Nr=T.Nr;var Pr=T.Pr;var Qo=T.Qo;var Ur=T.Ur;var Us=T.Us;var Ve=T.Ve;var Xt=T.Xt;var Ye=T.Ye;var _f=T._f;var _n=T._n;var an=T.an;var ao=T.ao;var c1=T.c1;var c2=T.c2;var cl=T.cl;var cn=T.cn;var co=T.co;var de=T.de;var dn=T.dn;var dx=T.dx;var e3=T.e3;var es=T.es;var fe=T.fe;var ii=T.ii;var is=T.is;var ko=T.ko;var kr=T.kr;var mi=T.mi;var ni=T.ni;var oi=T.oi;var pi=T.pi;var px=T.px;var rd=T.rd;var rg=T.rg;var rr=T.rr;var si=T.si;var sn=T.sn;var un=T.un;var we=T.we;var wn=T.wn;var wt=T.wt;var xy=T.xy;var ye=T.ye;var yf=T.yf;var yn=T.yn;var yr=T.yr;var z=T.z;var ze=T.ze;var zi=T.zi;var zn=T.zn;var zr=T.zr;var zs=T.zs;
+var $t=T.$t;var An=T.An;var Ar=T.Ar;var Be=T.Be;var Cr=T.Cr;var Dr=T.Dr;var Ee=T.Ee;var Fl=T.Fl;var Fr=T.Fr;var Hn=T.Hn;var Ir=T.Ir;var Ke=T.Ke;var Ki=T.Ki;var Le=T.Le;var Ln=T.Ln;var Ls=T.Ls;var Nr=T.Nr;var Pr=T.Pr;var Qo=T.Qo;var Ur=T.Ur;var Us=T.Us;var Ve=T.Ve;var Xt=T.Xt;var Ye=T.Ye;var _f=T._f;var _n=T._n;var an=T.an;var cn=T.cn;var de=T.de;var dn=T.dn;var es=T.es;var fe=T.fe;var ii=T.ii;var is=T.is;var ko=T.ko;var kr=T.kr;var mi=T.mi;var ni=T.ni;var oi=T.oi;var pi=T.pi;var si=T.si;var sn=T.sn;var un=T.un;var we=T.we;var wn=T.wn;var wt=T.wt;var ye=T.ye;var yn=T.yn;var yr=T.yr;var z=T.z;var ze=T.ze;var zi=T.zi;var zn=T.zn;var zr=T.zr;var zs=T.zs;
+  var assetVer = OPT && OPT.assetVer;
+  var assetQs = (assetVer !== undefined && assetVer !== null && String(assetVer) !== '' && String(assetVer) !== 'undefined')
+    ? ('?v=' + encodeURIComponent(String(assetVer)))
+    : '';
+  Um = TEX_CLOUDS + assetQs;
+  Pm = TEX_SEA + assetQs;
+  Dm = TEX_RAYS + assetQs;
+  if (OPT && OPT.texUrls && OPT.texUrls.length === 3) {
+    Um = OPT.texUrls[0]; Pm = OPT.texUrls[1]; Dm = OPT.texUrls[2];
+  }
+  var TEX_LOADER = new Qo();
+  var TEX_P = (OPT && OPT.texPromises && OPT.texPromises.length === 3)
+    ? Promise.all(OPT.texPromises).then(function (arr) {
+        return arr.map(function (x) {
+          var t = (x && x.isTexture) ? x : new zi(x);
+          t.wrapS = t.wrapT = ni;
+          t.needsUpdate = true;
+          return t;
+        });
+      })
+    : Promise.all([Um, Pm, Dm].map(function (u) {
+        return TEX_LOADER.loadAsync(u).then(function (t) {
+          t.wrapS = t.wrapT = ni;
+          return t;
+        });
+      }));
 var Gr=Math.PI,Ui=2*Gr,Oe=Math.sin,Je=Math.cos,Ef=(...s)=>new z(...s),i3=Ef(0,1,0),Gs=s=>new Xt(s),Im=217,oa=()=>(Im=Math.imul(Im,1664525)+1013904223>>>0)/4294967296,ve=(s,t)=>s+oa()*(t-s),Hs=s=>s[Math.floor(oa()*s.length)],s3=new zn,Em=new An(1,1,1,10),Cm=new An(1,1,1,32),Nf=new pi(1,9,6),Cf=new Us(1,0),Wr=new An(1,.99,1,5),Af=new dn({roughness:.78}),r3=new dn({roughness:.32,metalness:.23}),If=new mi,Lm=new dn({flatShading:!0}),Nm=new Ke({color:16777215}),Jr=new Le;function Yl(s,t=!0){let e=new Map;function n(c,l,h,u,f,d,m,x,g=0,p=0,_=0,T=Af){let v=c.uuid+T.uuid;e.has(v)||e.set(v,{geo:c,mat:T,items:[]}),Jr.position.set(l,h,u),Jr.scale.set(f,d,m),g.isQuaternion?Jr.quaternion.copy(g):Jr.rotation.set(g,p,_),Jr.updateMatrix(),e.get(v).items.push([Jr.matrix.clone(),Gs(x)])}let i=(...c)=>n(s3,...c),r=(c,l,h,u,f,d,m=Em,x=Af)=>n(m,c,l,h,u,f,u,d,0,0,0,x);function o(c,l,h,u,f=Af,d=Em){let m=Ef(...c),x=Ef(...l),g=x.clone().sub(m),p=m.lerp(x,.5);n(d,p.x,p.y,p.z,h,g.length(),h,u,new Be().setFromUnitVectors(i3,g.normalize()),0,0,f)}function a(){for(let{geo:c,mat:l,items:h}of e.values()){let u=new Ki(c,l,h.length);h.forEach(([f,d],m)=>{u.setMatrixAt(m,f),u.setColorAt(m,d)}),u.receiveShadow=!0,u.castShadow=t,s.add(u)}}return{add:n,box:i,cyl:r,rod:o,bake:a}}function o3(s){let t=new dn({color:15127463,roughness:1});t.onBeforeCompile=c=>{c.vertexShader=`varying vec3 bedLoc;
 `+c.vertexShader.replace("#include <begin_vertex>",`#include <begin_vertex>
 bedLoc=position;`),c.fragmentShader=`varying vec3 bedLoc;
@@ -583,8 +622,7 @@ void main(){
  gl_FragColor=vec4(mix(obj,water,wet),1.);
 }`,g3=`
 varying vec2 vUv;
-uniform sampler2D beauty, bloom,previous;
-uniform float transition;
+uniform sampler2D beauty, bloom;
 uniform float dusk,night;
 vec3 curve(vec3 x){
  vec3 d=max(x-.655,0.);
@@ -594,7 +632,6 @@ void main(){
  vec3 c=texture2D(beauty,vUv).rgb;
  vec3 halo=texture2D(bloom,vUv).rgb;
  c+=halo*(.18+.32*night+.098*dusk);
- if(transition>.0)c=mix(c,texture2D(previous,vUv).rgb,transition);
  c=max(c,vec3(0.));
  c=pow(c,vec3(1.085,1.048,1.018))*1.063;
  c=curve(c);
@@ -604,7 +641,7 @@ void main(){
  gl_FragColor=vec4(c,1.);
  #include <colorspace_fragment>
  gl_FragColor.rgb+=.0039*(fract(52.982*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))))-.5);
-}`,x3="varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}";async function Bm(s,t,e){let n=new Qo,[i,r,o]=await Promise.all([Um,Pm,Dm].map(async At=>{let Ht=await n.loadAsync(At);return Ht.wrapS=Ht.wrapT=ni,Ht})),a=At=>({value:At}),c=s.extensions.has("EXT_color_buffer_float")?es:Hn,l=(At=!1)=>new wn(1,1,{type:c,depthBuffer:At}),h=l(!0),u=l(!0),f=l(),d=l(),m=l();h.depthTexture=new Ls(1,1,ii),h.samples=4;let x={clockT:a(0),dusk:a(0),night:a(0),lowSun:a(0)},g=new we(new pi(800,48,24),new an({side:cn,depthWrite:!1,depthTest:!1,uniforms:{...x,clouds:a(i)},vertexShader:"varying vec3 wRay;void main(){wRay=position;vec4 p=projectionMatrix*vec4(mat3(viewMatrix)*position,1.);gl_Position=p.xyww;}",fragmentShader:p3}));g.frustumCulled=!1,g.renderOrder=-9999,t.add(g);function p(At,Ht){let ct=new we(new un(2,2),new an({uniforms:At,vertexShader:x3,fragmentShader:Ht,depthTest:!1,depthWrite:!1}));return ct.frustumCulled=!1,ct}let _={...x,beauty:a(h.texture),reflected:a(u.texture),depthMap:a(h.depthTexture),sea:a(r),rays:a(o),origin:a(e.position),cam:a(e.matrixWorld),nearP:a(e.near),farP:a(e.far),span:a(new wt),screen:a(new wt),trainZ:a(0),speed:a(0)},T=p(_,m3),v=(At,Ht,ct=!1)=>p({image:a(At),px:a(Ht)},`
+}`,x3="varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}";function pickTargetType(s){let cap=s&&s.capabilities,ext=s&&s.extensions,isWebGL2=!!(cap&&cap.isWebGL2),has=function(n){return !!(ext&&typeof ext.has==="function"&&ext.has(n))},colorBuffer=has("EXT_color_buffer_float")||has("EXT_color_buffer_half_float"),linearFilter=isWebGL2||has("OES_texture_half_float_linear");return colorBuffer&&linearFilter?es:Hn}async function Bm(s,t,e,texP){let[i,r,o]=texP?await texP:await Promise.all([Um,Pm,Dm].map(async At=>{let n=new Qo,Ht=await n.loadAsync(At);return Ht.wrapS=Ht.wrapT=ni,Ht})),a=At=>({value:At}),c=pickTargetType(s),l=(At=!1)=>new wn(1,1,{type:c,depthBuffer:At}),h=l(!0),u=l(!0),f=l(),d=l(),m=l();h.depthTexture=new Ls(1,1,ii),h.samples=4;let x={clockT:a(0),dusk:a(0),night:a(0),lowSun:a(0)},g=new we(new pi(800,48,24),new an({side:cn,depthWrite:!1,depthTest:!1,uniforms:{...x,clouds:a(i)},vertexShader:"varying vec3 wRay;void main(){wRay=position;vec4 p=projectionMatrix*vec4(mat3(viewMatrix)*position,1.);gl_Position=p.xyww;}",fragmentShader:p3}));g.frustumCulled=!1,g.renderOrder=-9999,t.add(g);function p(At,Ht){let ct=new we(new un(2,2),new an({uniforms:At,vertexShader:x3,fragmentShader:Ht,depthTest:!1,depthWrite:!1}));return ct.frustumCulled=!1,ct}let _={...x,beauty:a(h.texture),reflected:a(u.texture),depthMap:a(h.depthTexture),sea:a(r),rays:a(o),origin:a(e.position),cam:a(e.matrixWorld),nearP:a(e.near),farP:a(e.far),span:a(new wt),screen:a(new wt),trainZ:a(0),speed:a(0)},T=p(_,m3),v=(At,Ht,ct=!1)=>p({image:a(At),px:a(Ht)},`
  varying vec2 vUv;
  uniform sampler2D image;
  uniform vec2 px;
@@ -617,21 +654,11 @@ void main(){
     col+=c*w;sum+=w;
    }
    gl_FragColor=vec4(col/sum,1.);
- }`),F=new wt,E=new wt,b=v(f.texture,F,!0),A=v(d.texture,E),y=l(),S=p({image:a(f.texture)},"varying vec2 vUv;uniform sampler2D image;void main(){gl_FragColor=texture2D(image,vUv);}"),P=a(0),j=p({...x,beauty:a(f.texture),bloom:a(m.texture),previous:a(y.texture),transition:P},g3),Q=-1e4,G=720,B=e.clone(),ot=new z,It=new Ln,rt=new Ee,Pt=new Ee;function xt(){B.position.copy(e.position),B.position.y*=-1,e.getWorldDirection(ot).add(e.position),ot.y*=-1,B.lookAt(ot),B.updateMatrixWorld(),B.projectionMatrix.copy(e.projectionMatrix),It.normal.set(0,1,0),It.constant=.025,It.applyMatrix4(B.matrixWorldInverse),rt.set(It.normal.x,It.normal.y,It.normal.z,It.constant);let At=B.projectionMatrix.elements;Pt.set(Math.sign(rt.x)/At[0],Math.sign(rt.y)/At[5],-1,(1+At[10])/At[14]),rt.multiplyScalar(2/rt.dot(Pt)),At[2]=rt.x,At[6]=rt.y,At[10]=rt.z+1,At[14]=rt.w,s.shadowMap.autoUpdate=!1,s.setRenderTarget(u),s.render(t,B),s.shadowMap.autoUpdate=!0}function Wt(At,Ht){s.setRenderTarget(Ht),s.render(At,e)}return{dissolve(At=720){y.setSize(f.width,f.height),Wt(S,y),Q=performance.now(),G=At},resize(At,Ht,ct){h.samples=ct?4:0,Q=-1e4,h.setSize(At,Ht),f.setSize(At,Ht),u.setSize(Math.ceil(At*.54),Math.ceil(Ht*.54));let Mt=Math.max(1,Math.ceil(At/5)),kt=Math.max(1,Math.ceil(Ht/5));F.set(1/Mt,0),E.set(0,1/kt),d.setSize(Mt,kt),m.setSize(Mt,kt),_.screen.value.set(At,Ht)},render(At,Ht,ct,Mt,kt){x.clockT.value=At,x.dusk.value=Ht,x.night.value=ct,x.lowSun.value=Ht+ct,_.speed.value=kt,_.trainZ.value=Mt,_.span.value.set(1/e.projectionMatrix.elements[0],1/e.projectionMatrix.elements[5]),P.value=1-oi.smoothstep(performance.now()-Q,0,G),Wt(t,h),xt(),Wt(T,f),Wt(b,d),Wt(A,m),Wt(j,null)}}}var He=s=>document.getElementById(s),ca=He("world"),Vm=(...s)=>new z(...s),jn=s=>new Xt(s),Lf=oi.lerp,Pi=(s,t=0,e=1)=>Math.min(e,Math.max(t,s)),Zr=s=>(s=Pi(s),s*s*(3-2*s)),qm;var _3=()=>new Promise(s=>requestAnimationFrame(s));function y3(s){let t=new Float32Array(2700),e=new de,n=new Nr(e,new an({transparent:!0,depthWrite:!1,uniforms:{intensity:{value:1}},vertexShader:`uniform float intensity;varying float a;
+ }`),F=new wt,E=new wt,b=v(f.texture,F,!0),A=v(d.texture,E),j=p({...x,beauty:a(f.texture),bloom:a(m.texture)},g3),B=e.clone(),ot=new z,It=new Ln,rt=new Ee,Pt=new Ee;function xt(){B.position.copy(e.position),B.position.y*=-1,e.getWorldDirection(ot).add(e.position),ot.y*=-1,B.lookAt(ot),B.updateMatrixWorld(),B.projectionMatrix.copy(e.projectionMatrix),It.normal.set(0,1,0),It.constant=.025,It.applyMatrix4(B.matrixWorldInverse),rt.set(It.normal.x,It.normal.y,It.normal.z,It.constant);let At=B.projectionMatrix.elements;Pt.set(Math.sign(rt.x)/At[0],Math.sign(rt.y)/At[5],-1,(1+At[10])/At[14]),rt.multiplyScalar(2/rt.dot(Pt)),At[2]=rt.x,At[6]=rt.y,At[10]=rt.z+1,At[14]=rt.w,s.shadowMap.autoUpdate=!1,s.setRenderTarget(u),s.render(t,B),s.shadowMap.autoUpdate=!0}function Wt(At,Ht){s.setRenderTarget(Ht),s.render(At,e)}return{resize(At,Ht,ct){h.samples=ct?4:0,h.setSize(At,Ht),f.setSize(At,Ht),u.setSize(Math.ceil(At*.54),Math.ceil(Ht*.54));let Mt=Math.max(1,Math.ceil(At/5)),kt=Math.max(1,Math.ceil(Ht/5));F.set(1/Mt,0),E.set(0,1/kt),d.setSize(Mt,kt),m.setSize(Mt,kt),_.screen.value.set(At,Ht)},render(At,Ht,ct,Mt,kt){x.clockT.value=At,x.dusk.value=Ht,x.night.value=ct,x.lowSun.value=Ht+ct,_.speed.value=kt,_.trainZ.value=Mt,_.span.value.set(1/e.projectionMatrix.elements[0],1/e.projectionMatrix.elements[5]),Wt(t,h),xt(),Wt(T,f),Wt(b,d),Wt(A,m),Wt(j,null)}}}var He=s=>document.getElementById(s),ca=He("world"),Vm=(...s)=>new z(...s),jn=s=>new Xt(s),Lf=oi.lerp,Pi=(s,t=0,e=1)=>Math.min(e,Math.max(t,s)),Zr=s=>(s=Pi(s),s*s*(3-2*s)),qm;var _3=()=>new Promise(s=>requestAnimationFrame(s));function y3(s){let t=new Float32Array(2700),e=new de,n=new Nr(e,new an({transparent:!0,depthWrite:!1,uniforms:{intensity:{value:1}},vertexShader:`uniform float intensity;varying float a;
   void main(){vec4 p=modelViewMatrix*vec4(position,1.);gl_Position=projectionMatrix*p;gl_PointSize=clamp(30./-p.z,1.,10.);a=intensity;}`,fragmentShader:"varying float a;void main(){float d=length(gl_PointCoord-.5);gl_FragColor=vec4(.86,1.28,1.32,a*(1.-smoothstep(.12,.49,d)));}"}));e.setAttribute("position",new ze(t,3)),n.frustumCulled=!1,s.add(n);let i=[1.59,3.21,9.73,11.35,14.49,16.11,22.63,24.25];return(r,o,a,c)=>{if(n.visible=a>.07,!n.visible)return;let l=Pi(a*.14);n.material.uniforms.intensity.value=l*(.93-.58*c);for(let h=0;h<900;h++){let u=(r*2.1+h*.618)%1,f=h&8?1:-1;t[h*3]=f*(.8+(.84+.51*Math.sin(h*37.9))*u*l),t[h*3+1]=.02+u*(1-u)*l*(1.42+.63*Math.cos(h*67.99)),t[h*3+2]=o-i[h%8]-a*u*.41+.21*Math.sin(h*73.9)}e.attributes.position.needsUpdate=!0}}
 /* ═══════════════════════════════════════════════════════════════════
    场景装配（ocean-terminus 原班人马，只换了天气与导演）
    ═══════════════════════════════════════════════════════════════════ */
-
-  /* 三张贴图：与运行时分开缓存，改图不必让读者重下 700 KB 的 three.js；
-     仅当 OPT.assetVer 非空且非 'undefined' 时追加 ?v=，与模板预加载 URL 对齐。 */
-  var assetVer = OPT && OPT.assetVer;
-  var assetQs = (assetVer !== undefined && assetVer !== null && String(assetVer) !== '' && String(assetVer) !== 'undefined')
-    ? ('?v=' + encodeURIComponent(String(assetVer)))
-    : '';
-  Um = TEX_CLOUDS + assetQs;
-  Pm = TEX_SEA + assetQs;
-  Dm = TEX_RAYS + assetQs;
 
   var CANVAS = document.createElement('canvas');
   CANVAS.style.cssText = CANVAS_CSS;
@@ -815,6 +842,11 @@ void main(){
     },
     resizeTo: resizeTo,
     resize: resizeTo,
+    release: function () {
+      if (COMPOSER && typeof COMPOSER.resize === 'function') {
+        try { COMPOSER.resize(1, 1, false); } catch (e) {}
+      }
+    },
     render: apiRender
   };
 
@@ -833,11 +865,21 @@ void main(){
   applyPalette(NIGHT);
   resizeTo(STAGE);
 
-  return Bm(RENDERER, WORLD, CAM).then(function (composer) {
+  return Bm(RENDERER, WORLD, CAM, TEX_P).then(function (composer) {
     COMPOSER = composer;
     COMPOSER.resize(LASTW, LASTH, LASTW * LASTH <= 2100000);
     READY = 1;
-    return API;
+    return new Promise(function (resolve) {
+      var warm = function () {
+        try {
+          if (typeof RENDERER.compile === 'function') RENDERER.compile(WORLD, CAM);
+          apiRender(0, 0);
+        } catch (e) {}
+        resolve(API);
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(warm);
+      else setTimeout(warm, 0);
+    });
   });
 }
 

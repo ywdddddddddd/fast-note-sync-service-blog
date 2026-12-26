@@ -3,8 +3,11 @@ package routers
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -21,22 +24,24 @@ import (
 // cinematic that ends on the station name board of the site being visited. The runtime is split
 // from the scene so neither has to be re-downloaded when the other changes:
 //
-//	/blog/assets/warp-flight.js        the director plus the scene code, about 135 KB
-//	/blog/assets/three-ocean.min.js    the three.js runtime, about 705 KB / 175 KB gzipped
+//	/blog/assets/warp-flight.js        the director plus the scene code, about 130 KB
+//	/blog/assets/three-ocean.min.js    the tree-shaken three.js runtime, about 532 KB / 136 KB gzipped
 //	/blog/assets/ocean/*.webp          sky clouds, sea ripples, caustic rays
 //
-// All five are long-cacheable and only requested after a card is clicked — a reader who never
-// clicks a friend never downloads any of them.
+// All five are content-hashed, long-cacheable (one year, immutable), and only requested after a
+// card is clicked or hovered with intent — a reader who never interacts with a friend never
+// downloads any of them.
 //
 // 动画是一个自包含的 IIFE，驱动一套从 ocean-terminus 抽出的 three.js r170 场景：海边终点站、
 // 压着海面进站的列车，以及一段 3.8 秒、最后定格在目标站点名站牌上的运镜。
 // 运行时与场景分开，改哪一半都不必让读者重下另一半：
 //
-//	/blog/assets/warp-flight.js        导演 + 场景代码，约 135 KB
-//	/blog/assets/three-ocean.min.js    three.js 运行时，约 705 KB / gzip 后 175 KB
+//	/blog/assets/warp-flight.js        导演 + 场景代码，约 130 KB
+//	/blog/assets/three-ocean.min.js    tree-shaking 后的 three.js 运行时，约 532 KB / gzip 后 136 KB
 //	/blog/assets/ocean/*.webp          天空云层、海面波纹、焦散光线
 //
-// 五份都可长缓存，且只在卡片被点击后才请求——从不点友链的读者一份都不会下载。
+// 五份都按内容哈希长缓存（一年、immutable），且只在卡片被点击或明确意图悬停后才请求——
+// 从不点友链的读者一份都不会下载。
 //
 //go:embed assets/warp_flight.js
 var blogWarpFlightJS []byte
@@ -104,6 +109,26 @@ func blogThreeOceanGzip() []byte {
 	return blogGzipOf(&blogThreeGzipOnce, &blogThreeGzipBody, blogThreeOceanJS)
 }
 
+// blogAssetHash returns the first 10 hex characters of the SHA-256 digest of body.
+// blogAssetHash 返回正文字节 SHA-256 摘要的前 10 位十六进制字符，作为内容哈希版本号。
+func blogAssetHash(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])[:10]
+}
+
+// Content-hash version tokens computed once at process start. They change only when the embedded
+// bytes change, so a year-long immutable cache is safe without tying URLs to process restarts.
+//
+// 启动时按嵌入字节计算的内容哈希版本号。只有字节真正变化时版本号才会变，
+// 因此一年 immutable 缓存是安全的，也不再绑定进程启动时刻。
+var (
+	blogWarpFlightVer  = blogAssetHash(blogWarpFlightJS)
+	blogThreeOceanVer  = blogAssetHash(blogThreeOceanJS)
+	blogOceanCloudsVer = blogAssetHash(blogOceanClouds)
+	blogOceanSeaVer    = blogAssetHash(blogOceanSea)
+	blogOceanRaysVer   = blogAssetHash(blogOceanRays)
+)
+
 const (
 	blogWarpFlightURL  = "/blog/assets/warp-flight.js"
 	blogThreeOceanURL  = "/blog/assets/three-ocean.min.js"
@@ -112,27 +137,69 @@ const (
 	blogOceanRaysURL   = "/blog/assets/ocean/rays.webp"
 )
 
+func blogAssetETag(ver string) string {
+	return `"` + ver + `"`
+}
+
+func blogAssetGzipETag(ver string) string {
+	return `"` + ver + `-gzip"`
+}
+
+// blogIfNoneMatch reports whether an If-None-Match header matches etag using weak comparison.
+// blogIfNoneMatch 按弱比较规则判断 If-None-Match 是否命中当前 ETag。
+func blogIfNoneMatch(header, etag string) bool {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return false
+	}
+	if header == "*" {
+		return true
+	}
+	for _, part := range strings.Split(header, ",") {
+		part = strings.TrimSpace(part)
+		part = strings.TrimPrefix(part, "W/")
+		if part == etag || part == "*" {
+			return true
+		}
+	}
+	return false
+}
+
 // blogServeJSScript writes one of the animation bundles.
 //
-// The page appends ?v=<process start> to these URLs, so a deployment can be cached as immutable
-// without ever serving yesterday's bundle after a restart.
+// The URL carries a content hash, so the response is immutable for one year. ETag/If-None-Match
+// and HEAD are supported, and gzip is served only when the client advertises it.
 //
 // blogServeJSScript 下发其中一个动画包。
 //
-// 页面会在这些 URL 后追加 ?v=<进程启动时刻>，因此部署后可以按 immutable 缓存，
-// 重启后也绝不会继续提供昨天的包。
-func blogServeJSScript(c *gin.Context, body, compressed []byte) {
+// URL 携带内容哈希，因此可按一年 immutable 缓存；支持 ETag/If-None-Match 与 HEAD，
+// 且仅在客户端声明支持 gzip 时下发预压缩体。
+func blogServeJSScript(c *gin.Context, body, compressed []byte, ver string) {
+	useGzip := strings.Contains(c.GetHeader("Accept-Encoding"), "gzip") && len(compressed) > 0
+	etag := blogAssetETag(ver)
+	if useGzip {
+		etag = blogAssetGzipETag(ver)
+	}
 	c.Header("Content-Type", "application/javascript; charset=utf-8")
-	c.Header("Cache-Control", "public, max-age=604800, immutable")
+	c.Header("Cache-Control", blogAssetCacheControl)
 	c.Header("Vary", "Accept-Encoding")
-	if strings.Contains(c.GetHeader("Accept-Encoding"), "gzip") && len(compressed) > 0 {
+	c.Header("ETag", etag)
+	if blogIfNoneMatch(c.GetHeader("If-None-Match"), etag) {
+		c.Status(http.StatusNotModified)
+		return
+	}
+	payload := body
+	if useGzip {
 		c.Header("Content-Encoding", "gzip")
+		payload = compressed
+	}
+	if c.Request.Method == http.MethodHead {
+		c.Header("Content-Length", strconv.Itoa(len(payload)))
 		c.Status(http.StatusOK)
-		_, _ = c.Writer.Write(compressed)
 		return
 	}
 	c.Status(http.StatusOK)
-	_, _ = c.Writer.Write(body)
+	_, _ = c.Writer.Write(payload)
 }
 
 // blogServeWebP writes one of the scene textures.
@@ -143,9 +210,20 @@ func blogServeJSScript(c *gin.Context, body, compressed []byte) {
 // blogServeWebP 下发其中一张场景贴图。
 //
 // 不走 gzip：WebP 本身已是熵编码，再压一次只会每个请求白花 CPU、还把体积略微变大。
-func blogServeWebP(c *gin.Context, body []byte) {
+func blogServeWebP(c *gin.Context, body []byte, ver string) {
+	etag := blogAssetETag(ver)
 	c.Header("Content-Type", "image/webp")
-	c.Header("Cache-Control", "public, max-age=604800, immutable")
+	c.Header("Cache-Control", blogAssetCacheControl)
+	c.Header("ETag", etag)
+	if blogIfNoneMatch(c.GetHeader("If-None-Match"), etag) {
+		c.Status(http.StatusNotModified)
+		return
+	}
+	if c.Request.Method == http.MethodHead {
+		c.Header("Content-Length", strconv.Itoa(len(body)))
+		c.Status(http.StatusOK)
+		return
+	}
 	c.Status(http.StatusOK)
 	_, _ = c.Writer.Write(body)
 }
@@ -160,34 +238,45 @@ func blogServeWebP(c *gin.Context, body []byte) {
 // 所有路由都在博客组里，因此访问记录器能看到它们；它们都受博客开关约束，
 // 关闭博客也就关闭了动画的可取性。
 func registerBlogFlightRoutes(r *gin.RouterGroup, appContainer *app.App) {
-	r.GET(blogWarpFlightURL, func(c *gin.Context) {
-		if _, ok := blogEnabled(c, appContainer); !ok {
-			return
-		}
-		blogServeJSScript(c, blogWarpFlightJS, blogWarpFlightGzip())
-	})
-
-	r.GET(blogThreeOceanURL, func(c *gin.Context) {
-		if _, ok := blogEnabled(c, appContainer); !ok {
-			return
-		}
-		blogServeJSScript(c, blogThreeOceanJS, blogThreeOceanGzip())
-	})
-
-	for _, asset := range []struct {
-		path string
-		body []byte
+	jsAssets := []struct {
+		path       string
+		body       []byte
+		compressed []byte
+		ver        string
 	}{
-		{blogOceanCloudsURL, blogOceanClouds},
-		{blogOceanSeaURL, blogOceanSea},
-		{blogOceanRaysURL, blogOceanRays},
-	} {
+		{blogWarpFlightURL, blogWarpFlightJS, blogWarpFlightGzip(), blogWarpFlightVer},
+		{blogThreeOceanURL, blogThreeOceanJS, blogThreeOceanGzip(), blogThreeOceanVer},
+	}
+	for _, asset := range jsAssets {
 		asset := asset
-		r.GET(asset.path, func(c *gin.Context) {
+		handler := func(c *gin.Context) {
 			if _, ok := blogEnabled(c, appContainer); !ok {
 				return
 			}
-			blogServeWebP(c, asset.body)
-		})
+			blogServeJSScript(c, asset.body, asset.compressed, asset.ver)
+		}
+		r.GET(asset.path, handler)
+		r.HEAD(asset.path, handler)
+	}
+
+	webpAssets := []struct {
+		path string
+		body []byte
+		ver  string
+	}{
+		{blogOceanCloudsURL, blogOceanClouds, blogOceanCloudsVer},
+		{blogOceanSeaURL, blogOceanSea, blogOceanSeaVer},
+		{blogOceanRaysURL, blogOceanRays, blogOceanRaysVer},
+	}
+	for _, asset := range webpAssets {
+		asset := asset
+		handler := func(c *gin.Context) {
+			if _, ok := blogEnabled(c, appContainer); !ok {
+				return
+			}
+			blogServeWebP(c, asset.body, asset.ver)
+		}
+		r.GET(asset.path, handler)
+		r.HEAD(asset.path, handler)
 	}
 }

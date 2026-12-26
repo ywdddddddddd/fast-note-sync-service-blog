@@ -148,6 +148,17 @@ var blogAssetFuncs = template.FuncMap{
 	"mailjs": func() template.JS {
 		return template.JS(blogMailPillJS())
 	},
+	// 友链 3D 动画五份资产的内容哈希版本号与完整 URL。
+	"warpFlightVer":       func() string { return blogWarpFlightVer },
+	"threeOceanVer":       func() string { return blogThreeOceanVer },
+	"oceanCloudsVer":      func() string { return blogOceanCloudsVer },
+	"oceanSeaVer":         func() string { return blogOceanSeaVer },
+	"oceanRaysVer":        func() string { return blogOceanRaysVer },
+	"warpFlightAssetURL":  func() template.JS { return template.JS(strconv.Quote(blogWarpFlightURL + "?v=" + blogWarpFlightVer)) },
+	"threeOceanAssetURL":  func() template.JS { return template.JS(strconv.Quote(blogThreeOceanURL + "?v=" + blogThreeOceanVer)) },
+	"oceanCloudsAssetURL": func() template.JS { return template.JS(strconv.Quote(blogOceanCloudsURL + "?v=" + blogOceanCloudsVer)) },
+	"oceanSeaAssetURL":    func() template.JS { return template.JS(strconv.Quote(blogOceanSeaURL + "?v=" + blogOceanSeaVer)) },
+	"oceanRaysAssetURL":   func() template.JS { return template.JS(strconv.Quote(blogOceanRaysURL + "?v=" + blogOceanRaysVer)) },
 }
 
 // Blog templates. Everything is rendered on the server, so the pages work with JavaScript
@@ -2056,6 +2067,8 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
            否则它自己去 location.href，这一页就会被覆盖。 */
         (function () {
           var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+          var saveData = !!(navigator.connection && navigator.connection.saveData);
+          var noPreload = still || saveData;
           var overlay = document.getElementById('warp-flight');
           var stage = document.getElementById('warp-flight-stage');
           var skipBtn = document.getElementById('warp-flight-skip');
@@ -2063,16 +2076,20 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
           var cards = document.querySelectorAll('.friend-card');
           if (!overlay || !stage || !cards.length) return;
 
-          var ASSET_VER = '{{assetVer}}';
-          var FLIGHT_SRC = '/blog/assets/warp-flight.js?v=' + ASSET_VER;
-          var THREE_SRC = '/blog/assets/three-ocean.min.js?v=' + ASSET_VER;
+          var ASSET_VER = '{{warpFlightVer}}';
+          var FLIGHT_SRC = {{warpFlightAssetURL}};
+          var THREE_SRC = {{threeOceanAssetURL}};
           var TEX_SRCS = [
-            '/blog/assets/ocean/clouds.webp?v=' + ASSET_VER,
-            '/blog/assets/ocean/sea.webp?v=' + ASSET_VER,
-            '/blog/assets/ocean/rays.webp?v=' + ASSET_VER
+            {{oceanCloudsAssetURL}},
+            {{oceanSeaAssetURL}},
+            {{oceanRaysAssetURL}}
           ];
           var loading = false, failed = false, current = null, flying = false;
           var loadTimer = null;
+          var flightWaiters = [];
+          var texPromises = null;
+          var threeP = null;
+          var warmTimer = 0, warmed = false;
           function clearLoadTimer() {
             if (loadTimer) { window.clearTimeout(loadTimer); loadTimer = null; }
           }
@@ -2115,6 +2132,7 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
             overlay.style.backgroundColor = '';
             lock(false);
             flying = false;
+            seq++;
           }
 
           /* 跳过。飞行中交给动画脚本自己收尾（它会触发 onDone），
@@ -2126,16 +2144,72 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
             go(url);
           }
 
+          /* 同轮并行：三张贴图通过 <img> 立即并发拉取并解码，结果作为 texPromises 交给动画脚本复用。 */
+          function startTexLoad() {
+            if (texPromises) return texPromises;
+            texPromises = TEX_SRCS.map(function (src) {
+              return new Promise(function (resolve, reject) {
+                var img = new Image();
+                img.decoding = 'async';
+                img.onload = function () {
+                  if (img.decode) {
+                    img.decode().then(function () { resolve(img); }, function () { resolve(img); });
+                  } else {
+                    resolve(img);
+                  }
+                };
+                img.onerror = function () { reject(new Error('texture load failed')); };
+                img.src = src;
+              });
+            });
+            for (var i = 0; i < texPromises.length; i++) {
+              texPromises[i].catch(function () {});
+            }
+            return texPromises;
+          }
+
+          /* 同轮并行：three-ocean.min.js 与 warp-flight.js、三张 WebP 同时发起请求。 */
+          function ensureThree() {
+            if (window.__OCEAN_THREE) return Promise.resolve(true);
+            if (threeP) return threeP;
+            threeP = new Promise(function (resolve) {
+              var s = document.createElement('script');
+              s.src = THREE_SRC;
+              s.async = true;
+              s.onload = function () {
+                if (!window.__OCEAN_THREE) threeP = null;
+                resolve(!!window.__OCEAN_THREE);
+              };
+              s.onerror = function () {
+                threeP = null;
+                resolve(false);
+              };
+              document.head.appendChild(s);
+            });
+            threeP.catch(function () {});
+            return threeP;
+          }
+
           function ensureFlight(cb) {
             if (window.__WFLIGHT) { cb(true); return; }
             if (failed) { cb(false); return; }
+            flightWaiters.push(cb);
             if (loading) return;
             loading = true;
             var s = document.createElement('script');
             s.src = FLIGHT_SRC;
             s.async = true;
-            s.onload = function () { loading = false; cb(!!window.__WFLIGHT); };
-            s.onerror = function () { failed = true; loading = false; cb(false); };
+            s.onload = function () {
+              loading = false;
+              var ok = !!window.__WFLIGHT;
+              var ws = flightWaiters; flightWaiters = [];
+              for (var i = 0; i < ws.length; i++) { try { ws[i](ok); } catch (e) {} }
+            };
+            s.onerror = function () {
+              failed = true; loading = false;
+              var ws = flightWaiters; flightWaiters = [];
+              for (var i = 0; i < ws.length; i++) { try { ws[i](false); } catch (e) {} }
+            };
             document.head.appendChild(s);
           }
 
@@ -2182,10 +2256,14 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
             /* 4 秒安全超时：脚本或 3D 场景迟迟不就绪时，不让读者卡在加载遮罩上。 */
             loadTimer = window.setTimeout(function () {
               if (flying && flightSeq === seq) {
+                if (window.__WFLIGHT && window.__WFLIGHT.skip) { try { window.__WFLIGHT.skip(); } catch (e) {} }
                 reset();
                 go(url);
               }
             }, 4000);
+            // 同轮全并行发起：warp-flight.js、three-ocean.min.js 与三张 WebP 同时开始加载。
+            var texP = startTexLoad();
+            var threeReady = ensureThree();
             ensureFlight(function (ok) {
               // Skipped, or a newer flight took over while this one was loading: do nothing at all.
               // 已跳过，或加载期间已有新一趟飞行接手：什么都不做。
@@ -2201,6 +2279,10 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
                 window.__WFLIGHT.start({
                   name: name, url: url,
                   theme: currentTheme(), assetVer: ASSET_VER,
+                  threeSrc: THREE_SRC,
+                  threePromise: threeReady,
+                  texUrls: TEX_SRCS,
+                  texPromises: texP,
                   onReady: function () {
                     if (flying && flightSeq === seq) {
                       clearLoadTimer();
@@ -2231,6 +2313,16 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
               ev.preventDefault();
               fly(card);
             });
+            card.addEventListener('pointerenter', function (ev) {
+              if (ev && ev.pointerType === 'touch') return;
+              scheduleWarmup();
+            });
+            card.addEventListener('pointerleave', function () { cancelWarmup(); });
+            card.addEventListener('pointercancel', function () { cancelWarmup(); });
+            card.addEventListener('touchstart', function () {
+              cancelWarmup();
+              warmup();
+            }, { passive: true });
           });
 
           /* 右上角那枚显式按钮：按下它不能被遮罩的点击处理器再算一次，因此截住传播。 */
@@ -2257,12 +2349,9 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
             if (ev && ev.persisted) { reset(); }
           });
 
-          /* 轻量预加载：读者还在读友链列表时就把运行时与贴图拉进 HTTP 缓存，
-             点卡片几乎没有网络等待。用 prefetch 而不是直接把脚本挂上去执行：
-             没点卡片的人不该为这段动画付解析与初始化的代价。
-             运行时与贴图分开预取，是因为 three.js 那份 175 KB（gzip）才是大头，
-             而三张 WebP 加起来 372 KB——两者都在空闲时段发，不抢首屏。
-             reduced-motion 的读者永远不会飞，因此不为他们下载。 */
+          /* 克制意图预热：桌面端悬停 150ms 防抖（离开取消），移动端 touchstart 立即预热。
+             仅预热 HTTP 缓存与图片解码，不执行脚本、不建 WebGL 上下文；
+             prefers-reduced-motion 与 saveData 省流模式绝不预拉。 */
           function prefetch(as, href) {
             var link = document.createElement('link');
             link.rel = 'prefetch';
@@ -2270,15 +2359,23 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
             link.href = href;
             document.head.appendChild(link);
           }
-          function preload() {
-            if (window.__WFLIGHT || failed) return;
+          function warmup() {
+            if (noPreload || warmed || window.__WFLIGHT || failed) return;
+            warmed = true;
             prefetch('script', FLIGHT_SRC);
             prefetch('script', THREE_SRC);
-            for (var i = 0; i < TEX_SRCS.length; i++) prefetch('image', TEX_SRCS[i]);
+            startTexLoad();
           }
-          if (!still) {
-            if (window.requestIdleCallback) { window.requestIdleCallback(preload, { timeout: 2000 }); }
-            else { window.setTimeout(preload, 500); }
+          function scheduleWarmup() {
+            if (noPreload || warmed || flying) return;
+            if (warmTimer) return;
+            warmTimer = window.setTimeout(function () {
+              warmTimer = 0;
+              warmup();
+            }, 150);
+          }
+          function cancelWarmup() {
+            if (warmTimer) { window.clearTimeout(warmTimer); warmTimer = 0; }
           }
         })();
         </script>
