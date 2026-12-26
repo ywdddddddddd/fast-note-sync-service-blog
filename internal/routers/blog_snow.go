@@ -49,10 +49,6 @@ func registerBlogSnowRoutes(r gin.IRouter, appContainer *app.App) {
 const blogSnowScript = `(function () {
   'use strict';
 
-  var path = '';
-  try { path = (window.location && window.location.pathname) || ''; } catch (e) {}
-  if (path === '/blog/christmas' || path.indexOf('/blog/christmas/') === 0) return;
-
   var KEY = 'fns:snow';
   var BTN_ID = 'fns-snow';
   var CANVAS_ID = 'fns-snow-canvas';

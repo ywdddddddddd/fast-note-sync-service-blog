@@ -287,7 +287,6 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 	// 因此必须注册在 "/blog/:slug" 通配之前——否则 "search" 会被当成一篇 slug 恰好叫 search 的笔记。
 	registerBlogSearchRoutes(blog, appContainer)
 	registerBlogChangelogRoutes(blog, appContainer, shareSvc)
-	registerBlogChristmasRoutes(blog, appContainer)
 	registerBlogSnowRoutes(blog, appContainer)
 	// Reading audio. Registered before "/blog/:slug" for the same literal-segment reason as
 	// the feed: /blog/audio.js and /blog/audio/<file> are endpoints, not notes.

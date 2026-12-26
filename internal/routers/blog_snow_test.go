@@ -103,7 +103,6 @@ func TestBlogSnowScriptContractAndSafe(t *testing.T) {
 		"fns:snow",
 		"#dbeafe",
 		"#7c98b6",
-		"/blog/christmas",
 		"fns-snow-canvas",
 		"is-burst",
 		"requestAnimationFrame",

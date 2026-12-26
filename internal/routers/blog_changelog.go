@@ -20,15 +20,15 @@ import (
 // 更新记录页（/blog/changelog）与三天内自动更新弹窗脚本（/blog/changelog.js）。
 
 const (
-	blogChangelogAssetVer   = "c4"
+	blogChangelogAssetVer   = "c5"
 	blogChangelogLatestDate = "2026-12-24"
 	blogChangelogFirstDate  = "2026-10-19"
 )
 
-// Temporarily pause the 3-day update popup while the Christmas card popup takes priority.
-// Flip back to false to restore the 3-day update popup.
-// 圣诞卡片弹窗优先展示期间，暂时暂停三天内更新弹窗；改回 false 即可恢复三天内更新弹窗。
-var blogChangelogPopupPaused = true
+// The 3-day update popup is active again after the holiday card popup was taken down.
+// Set to true to temporarily pause the 3-day update popup.
+// 下线圣诞卡片弹窗后恢复三天内更新弹窗；改为 true 可临时暂停三天内更新弹窗。
+var blogChangelogPopupPaused = false
 
 // blogChangelogEntry is one timeline row.
 // blogChangelogEntry 是时间轴上的一条记录。

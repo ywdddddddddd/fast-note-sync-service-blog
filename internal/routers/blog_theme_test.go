@@ -657,7 +657,7 @@ func TestBlogThemeBtnInPostAndPageTemplates(t *testing.T) {
 }
 
 // TestBlogSnowBtnWiring 验证飘雪开关按钮与脚本接入全站：共享外壳、文章页、页面笔记都包含
-// #fns-snow 与 christmas-popup.js / snow.js，且样式表包含 .snow-btn 规则。
+// #fns-snow 与 snow.js，且样式表包含 .snow-btn 规则。
 func TestBlogSnowBtnWiring(t *testing.T) {
 	if !strings.Contains(blogChromePartials, blogSnowBtnPartial) {
 		t.Error("blogChromePartials must embed blogSnowBtnPartial")
@@ -669,7 +669,6 @@ func TestBlogSnowBtnWiring(t *testing.T) {
 		t.Error("blogThemeBtnPartial must include #fns-snow next to #fns-theme")
 	}
 	for _, want := range []string{
-		`src="/blog/christmas-popup.js?v={{christmasAssetVer}}"`,
 		`src="/blog/snow.js?v={{snowAssetVer}}"`,
 	} {
 		if !strings.Contains(blogChromePartials, want) {
@@ -690,7 +689,6 @@ func TestBlogSnowBtnWiring(t *testing.T) {
 	} {
 		for _, want := range []string{
 			`id="fns-snow"`,
-			"/blog/christmas-popup.js?v=" + blogChristmasAssetVer,
 			"/blog/snow.js?v=" + blogSnowAssetVer,
 		} {
 			if !strings.Contains(out, want) {

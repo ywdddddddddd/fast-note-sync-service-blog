@@ -426,15 +426,15 @@ func TestBlogChangelogEntriesIntegrity(t *testing.T) {
 }
 
 func TestBlogChangelogPopupPausedFlag(t *testing.T) {
-	if blogChangelogAssetVer != "c4" {
-		t.Errorf("blogChangelogAssetVer = %q, want c4", blogChangelogAssetVer)
+	if blogChangelogAssetVer != "c5" {
+		t.Errorf("blogChangelogAssetVer = %q, want c5", blogChangelogAssetVer)
 	}
-	if !blogChangelogPopupPaused {
-		t.Fatal("blogChangelogPopupPaused = false, want true")
+	if blogChangelogPopupPaused {
+		t.Fatal("blogChangelogPopupPaused = true, want false")
 	}
 	src := blogChangelogPopupScript()
 	for _, want := range []string{
-		"var PAUSED = true;",
+		"var PAUSED = false;",
 		"if (PAUSED) return;",
 	} {
 		if !strings.Contains(src, want) {
@@ -447,9 +447,9 @@ func TestBlogChangelogPopupPausedFlag(t *testing.T) {
 
 	orig := blogChangelogPopupPaused
 	defer func() { blogChangelogPopupPaused = orig }()
-	blogChangelogPopupPaused = false
-	if got := blogChangelogPopupScript(); !strings.Contains(got, "var PAUSED = false;") {
-		t.Error("popup script should emit var PAUSED = false; when paused is false")
+	blogChangelogPopupPaused = true
+	if got := blogChangelogPopupScript(); !strings.Contains(got, "var PAUSED = true;") {
+		t.Error("popup script should emit var PAUSED = true; when paused is true")
 	}
 }
 

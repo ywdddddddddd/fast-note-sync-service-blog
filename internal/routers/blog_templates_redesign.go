@@ -65,7 +65,6 @@ var blogChromePartials = `
      constant to bump, and every page's URL changes with it. -->
 <script defer src="/blog/search.js?v={{searchAssetVer}}"></script>
 <script defer src="/blog/changelog.js?v={{changelogAssetVer}}"></script>
-<script defer src="/blog/christmas-popup.js?v={{christmasAssetVer}}"></script>
 <script defer src="/blog/snow.js?v={{snowAssetVer}}"></script>
 <style>{{.CSS}}</style>
 </head>
