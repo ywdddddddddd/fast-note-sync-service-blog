@@ -20,8 +20,8 @@ import (
 // 更新记录页（/blog/changelog）与三天内自动更新弹窗脚本（/blog/changelog.js）。
 
 const (
-	blogChangelogAssetVer   = "c6"
-	blogChangelogLatestDate = "2026-12-27"
+	blogChangelogAssetVer   = "c7"
+	blogChangelogLatestDate = "2026-12-31"
 	blogChangelogFirstDate  = "2026-10-19"
 )
 
@@ -60,8 +60,8 @@ type blogChangelogView struct {
 	AskEnabled  bool
 }
 
-// blogChangelogEntries is the full changelog history, from 2026-10-19 to 2026-12-27.
-// blogChangelogEntries 是 2026-10-19 至 2026-12-27 的完整更新记录。
+// blogChangelogEntries is the full changelog history, from 2026-10-19 to 2026-12-31.
+// blogChangelogEntries 是 2026-10-19 至 2026-12-31 的完整更新记录。
 var blogChangelogEntries = []blogChangelogEntry{
 	{
 		Date: "2026-10-19", Month: "2026-10", Tags: []string{"site", "fix"}, Major: true,
@@ -183,15 +183,19 @@ var blogChangelogEntries = []blogChangelogEntry{
 		Date: "2026-12-27", Month: "2026-12", Tags: []string{"quiz", "site", "fix"}, Major: true,
 		Text: "全面优化刷题读写、缓存与前端渲染速度，拆出刷题样式表预压缩并修复游客做题顶栏遮挡；主站波浪线改为仅双波浪线划线（不再误伤 1~2mm 数值范围）；精简友链 3D 列车脚本并改并行加载与显存回收；下线圣诞贺卡，保留飘雪开关。",
 	},
+	{
+		Date: "2026-12-31", Month: "2026-12", Tags: []string{"site", "fix"}, Major: true,
+		Text: "同步内核跟进上游最新稳定版（服务端 3.7.2、Obsidian 插件 2.5.3），保留全部博客与刷题定制并修补了几处双端同步细节；顶栏飘雪旁新增 2027 跨年烟花彩蛋（仅暗色模式生效，点开自动切黑夜）。",
+	},
 }
 
 // blogChangelogPopupItems is the compact summary shown in the 3-day update popup.
 // blogChangelogPopupItems 是三天内更新弹窗展示的精简摘要。
 var blogChangelogPopupItems = []blogChangelogPopupItem{
+	{Date: "12-31", Text: "顶栏飘雪旁新增 2027 跨年烟花彩蛋（开启自动切黑夜）"},
+	{Date: "12-31", Text: "服务端与 Obsidian 插件跟进上游 3.7.2 / 2.5.3，修补多处双端同步细节"},
 	{Date: "12-27", Text: "全面优化刷题前后端与游客模式速度，修了游客做题顶栏遮挡"},
-	{Date: "12-27", Text: "主站改为仅双波浪线触发删除线，1~2mm 这类范围不再被误划"},
-	{Date: "12-27", Text: "优化友链 3D 列车加载与显存占用，下线圣诞贺卡、保留飘雪开关"},
-	{Date: "12-24", Text: "上线五科期末考点题库、更新记录页与新域名直连"},
+	{Date: "12-27", Text: "主站改为仅双波浪线触发删除线，优化友链 3D 列车加载与显存"},
 }
 
 // blogChangelogAssetCacheControl returns the cache header for one script request.

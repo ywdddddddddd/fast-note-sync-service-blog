@@ -71,8 +71,8 @@ func TestBlogChangelogPageRenders(t *testing.T) {
 	for _, want := range []string{
 		"更新记录",
 		"2026-10-19",
-		"2026-12-27",
-		"30 条",
+		"2026-12-31",
+		"31 条",
 		"记一下这个站从 2026 年 10 月开始改过什么。",
 		"始于",
 		"最近更新",
@@ -112,7 +112,7 @@ func TestBlogChangelogPageRenders(t *testing.T) {
 		t.Errorf("changelog page has %d theme buttons, want exactly 1 (from blogtopbar)", n)
 	}
 
-	// Extract the embedded ENTRIES JSON and confirm all 30 entries survived intact.
+	// Extract the embedded ENTRIES JSON and confirm all 31 entries survived intact.
 	const marker = "var ENTRIES = "
 	start := strings.Index(body, marker)
 	if start < 0 {
@@ -127,8 +127,8 @@ func TestBlogChangelogPageRenders(t *testing.T) {
 	if err := json.Unmarshal([]byte(body[start:start+end]), &got); err != nil {
 		t.Fatalf("embedded ENTRIES is not valid JSON: %v", err)
 	}
-	if len(got) != 30 {
-		t.Fatalf("embedded ENTRIES has %d entries, want 30", len(got))
+	if len(got) != 31 {
+		t.Fatalf("embedded ENTRIES has %d entries, want 31", len(got))
 	}
 	if !reflect.DeepEqual(got, blogChangelogEntries) {
 		t.Errorf("embedded ENTRIES differs from blogChangelogEntries")
@@ -175,7 +175,9 @@ func TestBlogChangelogScriptServesAndCaches(t *testing.T) {
 
 	for _, want := range []string{
 		"最近有更新",
-		"2026-12-27",
+		"2026-12-31",
+		"顶栏飘雪旁新增 2027 跨年烟花彩蛋（开启自动切黑夜）",
+		"服务端与 Obsidian 插件跟进上游 3.7.2 / 2.5.3，修补多处双端同步细节",
 		"3 天内",
 		"知道了",
 		"查看完整记录",
@@ -387,8 +389,8 @@ func TestBlogChangelogDayDiffBoundaries(t *testing.T) {
 }
 
 func TestBlogChangelogEntriesIntegrity(t *testing.T) {
-	if len(blogChangelogEntries) != 30 {
-		t.Fatalf("len(blogChangelogEntries) = %d, want 30", len(blogChangelogEntries))
+	if len(blogChangelogEntries) != 31 {
+		t.Fatalf("len(blogChangelogEntries) = %d, want 31", len(blogChangelogEntries))
 	}
 	if len(blogChangelogPopupItems) != 4 {
 		t.Fatalf("len(blogChangelogPopupItems) = %d, want 4", len(blogChangelogPopupItems))
@@ -426,8 +428,8 @@ func TestBlogChangelogEntriesIntegrity(t *testing.T) {
 }
 
 func TestBlogChangelogPopupPausedFlag(t *testing.T) {
-	if blogChangelogAssetVer != "c6" {
-		t.Errorf("blogChangelogAssetVer = %q, want c6", blogChangelogAssetVer)
+	if blogChangelogAssetVer != "c7" {
+		t.Errorf("blogChangelogAssetVer = %q, want c7", blogChangelogAssetVer)
 	}
 	if blogChangelogPopupPaused {
 		t.Fatal("blogChangelogPopupPaused = true, want false")

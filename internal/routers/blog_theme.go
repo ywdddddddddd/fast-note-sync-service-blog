@@ -1153,11 +1153,11 @@ html.table-full-open{overflow:hidden}
         换行的页脚链接上下留了 0.35rem 行距，外扩后最高处相接而不交叉；
      3. 不吞掉别的控件 —— 每个 ::after 只挂在自身链接上，z-index 不提升，
         因此顶栏主题键、下拉触发器的命中区不受影响。 */
-.topnav a,.topnav-feed,.dd-sum,.theme-btn,.snow-btn,.footer a,.sec-more,.pill,.brand-mark,
+.topnav a,.topnav-feed,.dd-sum,.theme-btn,.snow-btn,.fw-btn,.footer a,.sec-more,.pill,.brand-mark,
 .nav-search-btn{
   position:relative;
 }
-.topnav a::after,.topnav-feed::after,.dd-sum::after,.theme-btn::after,.snow-btn::after,
+.topnav a::after,.topnav-feed::after,.dd-sum::after,.theme-btn::after,.snow-btn::after,.fw-btn::after,
 .footer a::after,.sec-more::after,.pill::after,.brand-mark::after,
 .nav-search-btn::after{
   content:"";position:absolute;
@@ -4439,6 +4439,49 @@ html.dark .snow-btn[data-snow="on"]{
   .snow-btn .snow-ico{transition:none;animation:none}
   .snow-btn.is-burst .snow-ico{animation:none}
 }
+/* 跨年烟花开关：紧贴飘雪按钮右侧，与 .theme-btn / .snow-btn 同尺寸、同圆角、同悬停语汇。
+   开启时图标染上暖金辉光，光芒与星火交替闪烁呼吸，点击瞬间播放一次绽放弹跳。 */
+.fw-btn{
+  display:inline-flex;align-items:center;justify-content:center;
+  width:32px;height:32px;flex:0 0 32px;border:1px solid transparent;border-radius:8px;
+  background:transparent;color:var(--muted-foreground);cursor:pointer;
+  transition:background .18s ease,color .18s ease,border-color .18s ease,box-shadow .18s ease;
+}
+.fw-btn:hover{background:var(--muted);color:var(--foreground)}
+.fw-ico{
+  width:18px;height:18px;display:block;
+  transition:transform .28s cubic-bezier(.22,1,.36,1),color .2s ease;
+}
+.fw-btn:hover .fw-ico{transform:scale(1.1) rotate(12deg)}
+.fw-btn[data-fireworks="on"]{
+  color:#ffd54f;
+  background:color-mix(in srgb,#ffd54f 14%,transparent);
+  border-color:color-mix(in srgb,#ffd54f 32%,transparent);
+  box-shadow:0 0 0 1px color-mix(in srgb,#ffd54f 14%,transparent),0 0 10px color-mix(in srgb,#ffd54f 22%,transparent);
+}
+.fw-btn[data-fireworks="on"] .fw-rays{animation:fns-fw-pulse 2.6s ease-in-out infinite}
+.fw-btn[data-fireworks="on"] .fw-sparks{animation:fns-fw-sparkle 2.2s ease-in-out infinite}
+.fw-btn.is-burst .fw-ico{animation:fns-fw-pop .52s cubic-bezier(.22,1,.36,1)}
+@keyframes fns-fw-pulse{
+  0%,100%{opacity:.45}
+  50%{opacity:1}
+}
+@keyframes fns-fw-sparkle{
+  0%,100%{opacity:1}
+  50%{opacity:.25}
+}
+@keyframes fns-fw-pop{
+  0%{transform:scale(1) rotate(0)}
+  45%{transform:scale(1.28) rotate(-14deg)}
+  100%{transform:scale(1) rotate(0)}
+}
+@media (prefers-reduced-motion:reduce){
+  .fw-btn,.fw-ico{transition:none;animation:none}
+  .fw-btn:hover .fw-ico{transform:none}
+  .fw-btn[data-fireworks="on"] .fw-rays,
+  .fw-btn[data-fireworks="on"] .fw-sparks,
+  .fw-btn.is-burst .fw-ico{animation:none}
+}
 /* 基线图标与动画层共用一个 19px 盒子。静态 SVG 的 viewBox 是 16 单位满幅，
    图案铺到 19px 之后墨迹约 14px，与下面缩放过的三份动画同一个视觉尺寸。 */
 .theme-btn .ti{display:none;width:19px;height:19px}
@@ -5066,7 +5109,7 @@ body.is-post .rail.is-spring,.graph-panel.is-spring{transition:none!important}
   .dock-thumb{width:44px;height:44px}
   .dock-b svg{width:22px;height:22px}
   .pg{min-width:44px;height:44px}
-  .theme-btn,.snow-btn,.burger{width:44px;height:44px}
+  .theme-btn,.snow-btn,.fw-btn,.burger{width:44px;height:44px}
   /* 抽屉里的关闭钮：两类抽屉（目录/大纲）共用 .fns-tab，右侧那一枚是关闭入口。 */
   .fns-tab{min-width:44px;min-height:44px}
   /* 图谱面板与全屏层的关闭钮。 */

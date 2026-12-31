@@ -711,6 +711,62 @@ func TestBlogSnowBtnWiring(t *testing.T) {
 	}
 }
 
+// TestBlogFireworksBtnWiring 验证跨年烟花开关按钮与脚本接入全站：共享外壳、文章页、页面笔记都包含
+// #fns-fireworks 与 fireworks.js，且样式表包含 .fw-btn 规则。
+func TestBlogFireworksBtnWiring(t *testing.T) {
+	if !strings.Contains(blogChromePartials, blogFireworksBtnPartial) {
+		t.Error("blogChromePartials must embed blogFireworksBtnPartial")
+	}
+	if n := strings.Count(blogThemeBtnPartial, `id="fns-theme"`); n != 1 {
+		t.Errorf("blogThemeBtnPartial has %d #fns-theme buttons, want 1", n)
+	}
+	if !strings.Contains(blogThemeBtnPartial, `id="fns-fireworks"`) {
+		t.Error("blogThemeBtnPartial must include #fns-fireworks next to #fns-snow")
+	}
+	for _, want := range []string{
+		`src="/blog/fireworks.js?v={{fireworksAssetVer}}"`,
+	} {
+		if !strings.Contains(blogChromePartials, want) {
+			t.Errorf("blogChromePartials missing %q", want)
+		}
+	}
+
+	var postBuf, pageBuf bytes.Buffer
+	if err := blogPostTmpl.Execute(&postBuf, blogPostView{Title: "t · s", SiteName: "s", PostTitle: "标题", ActiveSlug: "slug"}); err != nil {
+		t.Fatalf("execute blogPostTmpl: %v", err)
+	}
+	if err := blogPageTmpl.Execute(&pageBuf, blogPageView{PageTitle: "友链", SiteName: "s", PageAlias: "friends"}); err != nil {
+		t.Fatalf("execute blogPageTmpl: %v", err)
+	}
+	for name, out := range map[string]string{
+		"article page": postBuf.String(),
+		"page note":    pageBuf.String(),
+	} {
+		for _, want := range []string{
+			`id="fns-fireworks"`,
+			"/blog/fireworks.js?v=" + blogFireworksAssetVer,
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s missing %q", name, want)
+			}
+		}
+	}
+
+	for _, want := range []string{
+		".fw-btn{",
+		".fw-ico{",
+		`.fw-btn[data-fireworks="on"]`,
+		"@keyframes fns-fw-sparkle",
+		"@keyframes fns-fw-pulse",
+		"@keyframes fns-fw-pop",
+		"prefers-reduced-motion:reduce",
+	} {
+		if !strings.Contains(blogCSS, want) {
+			t.Errorf("blogCSS missing %q", want)
+		}
+	}
+}
+
 // TestBlogRailPanelNotInRiseOrReveal 验证右侧 .rail>.panel 不再参与 fns-rise 延迟入场，
 // 也不在 .reveal 选择器中（首屏立即可见，不闪烁）。
 func TestBlogRailPanelNotInRiseOrReveal(t *testing.T) {

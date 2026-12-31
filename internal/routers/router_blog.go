@@ -288,6 +288,7 @@ func registerBlogRoutes(r *gin.Engine, appContainer *app.App) {
 	registerBlogSearchRoutes(blog, appContainer)
 	registerBlogChangelogRoutes(blog, appContainer, shareSvc)
 	registerBlogSnowRoutes(blog, appContainer)
+	registerBlogFireworksRoutes(blog, appContainer)
 	// Reading audio. Registered before "/blog/:slug" for the same literal-segment reason as
 	// the feed: /blog/audio.js and /blog/audio/<file> are endpoints, not notes.
 	//

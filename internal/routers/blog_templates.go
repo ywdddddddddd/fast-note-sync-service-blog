@@ -50,6 +50,7 @@ var blogAssetFuncs = template.FuncMap{
 	"searchAssetVer":    func() string { return blogSearchAssetVer },
 	"changelogAssetVer": func() string { return blogChangelogAssetVer },
 	"snowAssetVer":      func() string { return blogSnowAssetVer },
+	"fireworksAssetVer": func() string { return blogFireworksAssetVer },
 	// The theme script is a template function rather than a field on every view: there are six
 	// separate <head> blocks across four files, and adding a field would have meant touching six
 	// view structs — every one of which could be forgotten, leaving that page stuck in light mode
@@ -1294,6 +1295,7 @@ var blogPostTmpl = template.Must(template.New("blog-post").Funcs(blogAssetFuncs)
 <script defer src="/blog/search.js?v={{searchAssetVer}}"></script>
 <script defer src="/blog/changelog.js?v={{changelogAssetVer}}"></script>
 <script defer src="/blog/snow.js?v={{snowAssetVer}}"></script>
+<script defer src="/blog/fireworks.js?v={{fireworksAssetVer}}"></script>
 
   <!-- Mobile edge tabs and their drawers.
        Only rendered on reading pages: the home page has no in-page outline, and its side columns
@@ -2540,6 +2542,7 @@ var blogPageTmpl = template.Must(template.New("blog-page").Funcs(blogAssetFuncs)
 <script defer src="/blog/search.js?v={{searchAssetVer}}"></script>
 <script defer src="/blog/changelog.js?v={{changelogAssetVer}}"></script>
 <script defer src="/blog/snow.js?v={{snowAssetVer}}"></script>
+<script defer src="/blog/fireworks.js?v={{fireworksAssetVer}}"></script>
 
   <!-- Mobile edge tabs and their drawers.
        Only rendered on reading pages: the home page has no in-page outline, and its side columns
