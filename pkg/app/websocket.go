@@ -28,13 +28,13 @@ import (
 type LogType string
 
 const (
-	WSPingInterval         = 25
-	WSPingWait             = 60
-	WSPingWriteTimeout     = 10      // WritePing write timeout (seconds), must < PingInterval // WritePing 写超时（秒），需小于 PingInterval
-	LogInfo        LogType = "info"
-	LogError       LogType = "error"
-	LogWarn        LogType = "warn"
-	LogDebug       LogType = "debug"
+	WSPingInterval             = 25
+	WSPingWait                 = 60
+	WSPingWriteTimeout         = 10 // WritePing write timeout (seconds), must < PingInterval // WritePing 写超时（秒），需小于 PingInterval
+	LogInfo            LogType = "info"
+	LogError           LogType = "error"
+	LogWarn            LogType = "warn"
+	LogDebug           LogType = "debug"
 )
 
 // traceIDKeyType used to store Trace ID in context
@@ -284,13 +284,14 @@ type WebsocketClient struct {
 	clientPlatform      map[string]bool           // Client platform details; access via ClientPlatform() // 客户端平台详情；请通过 ClientPlatform() 访问
 	clientVersion       string                    // Client version number (e.g., "1.2.4"); access via ClientVersion() // 客户端版本号；请通过 ClientVersion() 访问
 	offlineSyncStrategy string                    // Offline device sync strategy "newTimeMerge" | "ignoreTimeMerge"; access via OfflineSyncStrategy() // 离线设备同步策略；请通过 OfflineSyncStrategy() 访问
+	acceptProtobuf      bool                      // pv2 inbound negotiation, guarded by infoMu // pv2 入站协商结果，由 infoMu 保护
 	useProtobuf         bool                      // Whether to use protobuf protocol; access via UseProtobuf() // 是否使用 protobuf 协议；请通过 UseProtobuf() 访问
 	StartTime           timex.Time                // Connection start time // 连接开始时间
 	IsFirstSync         bool                      // Whether it's the first sync // 是否是第一次同步过
 	DiffMergePaths      map[string]DiffMergeEntry // File paths needing merging // 需要合并的文件路径，包含创建时间用于超时清理
 	DiffMergePathsMu    sync.RWMutex              // Mutex lock to prevent concurrency conflicts // 互斥锁，防止并发冲突
 	failCount           atomic.Int32              // Consecutive broadcast failure counter; connection closed when exceeding threshold // 连续广播失败计数器，超过阈值时主动关闭连接
-	lastPongAt          atomic.Int64                    // Unix timestamp of last received pong; used to detect zombie connections // 最后一次收到 pong 的 Unix 时间戳，用于检测僵尸连接
+	lastPongAt          atomic.Int64              // Unix timestamp of last received pong; used to detect zombie connections // 最后一次收到 pong 的 Unix 时间戳，用于检测僵尸连接
 	TokenID             int64                     // Bound Token ID // 绑定的令牌 ID
 	Scope               string                    // Token Scope // 令牌权限范围
 	Vaults              string                    // Restrict Vaults // 限制笔记库
@@ -347,12 +348,26 @@ func (c *WebsocketClient) OfflineSyncStrategy() string {
 	return c.offlineSyncStrategy
 }
 
-// UseProtobuf reports whether this connection negotiated the protobuf protocol.
-// UseProtobuf 返回该连接是否已协商使用 protobuf 协议。
+// UseProtobuf reports whether outbound messages use the protobuf protocol.
+// UseProtobuf 返回出站消息是否使用 protobuf 协议。
 func (c *WebsocketClient) UseProtobuf() bool {
 	c.infoMu.RLock()
 	defer c.infoMu.RUnlock()
 	return c.useProtobuf
+}
+
+// acceptsProtobuf also accepts the legacy ClientInfo upgrade's outbound state.
+// acceptsProtobuf 同时兼容旧客户端通过 ClientInfo 设置的协议状态。
+func (c *WebsocketClient) acceptsProtobuf() bool {
+	c.infoMu.RLock()
+	defer c.infoMu.RUnlock()
+	return c.acceptProtobuf || c.useProtobuf
+}
+
+func (c *WebsocketClient) setAcceptProtobuf(accept bool) {
+	c.infoMu.Lock()
+	defer c.infoMu.Unlock()
+	c.acceptProtobuf = accept
 }
 
 // setClientInfo atomically updates all client-reported connection metadata under infoMu,
@@ -370,6 +385,9 @@ func (c *WebsocketClient) setClientInfo(name, clientType, version string, platfo
 	c.clientPlatform = platform
 	c.offlineSyncStrategy = offlineSyncStrategy
 	c.useProtobuf = useProtobuf
+	// ClientInfo completes negotiation; subsequent inbound frames follow its final state.
+	// ClientInfo 完成协商，后续入站帧遵循它最终设置的协议状态。
+	c.acceptProtobuf = false
 }
 
 // setUseProtobuf sets only the useProtobuf field, guarded by the same infoMu as setClientInfo.
@@ -476,7 +494,7 @@ func (c *WebsocketClient) BindAndValid(data []byte, obj any) (bool, ValidErrors)
 func (c *WebsocketClient) BindAndValidWithAction(action string, data []byte, obj any) (bool, ValidErrors) {
 	var errs ValidErrors
 
-	if c.UseProtobuf() && c.Server.ProtobufDecoder != nil {
+	if c.acceptsProtobuf() && c.Server.ProtobufDecoder != nil {
 		decoded, err := c.Server.ProtobufDecoder(action, data, obj)
 		if err != nil {
 			errs = append(errs, &ValidError{
@@ -665,7 +683,9 @@ func (c *WebsocketClient) ToResponse(code *code.Code, action ...string) {
 	}
 
 	if c.app.IsReturnSuccess() || actionType != "" || code.Code() > 200 || code.HaveData() || code.HaveDetails() {
-		if c.UseProtobuf() && c.Server.ProtobufEncoder != nil && actionType != "" {
+		// Authorization must stay JSON even if parallel ClientInfo has enabled outbound pb.
+		// 即使并行 ClientInfo 已开启出站 pb，鉴权应答也必须保持 JSON 文本帧。
+		if actionType != "Authorization" && c.UseProtobuf() && c.Server.ProtobufEncoder != nil && actionType != "" {
 			pbBytes, err := c.Server.ProtobufEncoder(actionType, &content)
 			if err == nil {
 				c.writeMessage(gws.OpcodeBinary, pbBytes)
@@ -909,19 +929,19 @@ type ValidatorInterface interface {
 }
 
 type WebsocketServer struct {
-	app               AppContainer // App Container (Required) // App Container（必须）
+	app                AppContainer // App Container (Required) // App Container（必须）
 	handlers           map[string]func(*WebsocketClient, *WebSocketMessage)
 	noAuthHandlers     map[string]func(*WebsocketClient, *WebSocketMessage) // Handlers that do not require user authentication // 免登录鉴权消息处理器集合
 	interceptors       []func(*WebsocketClient, *WebSocketMessage) bool     // Pre-handler interceptor chain // 消息前置拦截器链
 	userVerifyHandler  func(*WebsocketClient, int64) (*UserSelectEntity, error)
 	tokenVerifyHandler func(ctx context.Context, uid int64, tokenID int64, nonce string, reqClientType, reqClientName, reqClientVersion, reqUserAgent, reqIP string) (string, string, error)
-	binaryHandlers    map[string]func(*WebsocketClient, []byte) // Binary message handler map: prefix -> handler // 二进制消息处理器映射 prefix -> handler
-	clients           ConnStorage
-	userClients       map[string]ConnStorage
-	connWg            sync.WaitGroup
-	mu                sync.RWMutex
-	up                *gws.Upgrader
-	config            *WSConfig
+	binaryHandlers     map[string]func(*WebsocketClient, []byte) // Binary message handler map: prefix -> handler // 二进制消息处理器映射 prefix -> handler
+	clients            ConnStorage
+	userClients        map[string]ConnStorage
+	connWg             sync.WaitGroup
+	mu                 sync.RWMutex
+	up                 *gws.Upgrader
+	config             *WSConfig
 	// Global session management (UID -> SessionID -> Session)
 	// 全局会话管理 (UID -> SessionID -> Session)
 	binaryChunkSessions map[string]map[string]any
@@ -1233,14 +1253,14 @@ func (w *WebsocketServer) Authorization(c *WebsocketClient, msg *WebSocketMessag
 
 		versionInfo := w.app.Version()
 
-		// Handshake merge (§2.3/§5.1): auth response is always JSON text (useProtobuf is only
-		// ever set by ClientInfo/pv2-early-upgrade, never before this point), so adding keys
-		// here is a plain JSON-object addition — old clients (no pv or pv<2) JSON.parse and
-		// ignore the unknown keys, producing byte-identical output to pre-3.6.0 since the base
-		// four keys never change. Only pv>=2 connections get the negotiation block.
-		// 握手合并（§2.3/§5.1）：auth 响应恒为 JSON 文本（useProtobuf 只会被 ClientInfo/pv2 提前升级设置，
-		// 在此之前绝不会被设置），因此这里加 key 只是普通的 JSON object 加字段——旧客户端（无 pv 或
-		// pv<2）JSON.parse 后忽略未知 key，因为基础四个 key 从不变化，输出与 3.6.0 前逐字节相同。
+		// Handshake merge (§2.3/§5.1): auth response is always JSON text (ToResponse keeps the
+		// Authorization frame as JSON even when a parallel ClientInfo already enabled outbound pb),
+		// so adding keys here is a plain JSON-object addition — old clients (no pv or pv<2)
+		// JSON.parse and ignore the unknown keys, producing byte-identical output to pre-3.6.0
+		// since the base four keys never change. Only pv>=2 connections get the negotiation block.
+		// 握手合并（§2.3/§5.1）：auth 响应恒为 JSON 文本（即使并行处理的 ClientInfo 已开启出站 pb，
+		// ToResponse 也保证鉴权帧为 JSON），因此这里加 key 只是普通的 JSON object 加字段——旧客户端
+		// （无 pv 或 pv<2）JSON.parse 后忽略未知 key，因为基础四个 key 从不变化，输出与 3.6.0 前逐字节相同。
 		// 只有 pv>=2 的连接才会拿到协商块。
 		authData := map[string]interface{}{
 			"version":   versionInfo.Version,
@@ -1259,13 +1279,17 @@ func (w *WebsocketServer) Authorization(c *WebsocketClient, msg *WebSocketMessag
 			authData["pipelineWindowUp"] = pipelineWindowUp
 			authData["pipelineWindowDown"] = pipelineWindowDown
 			authData["protobufAck"] = protobufAck
+			// Publish inbound acceptance before the peer can see protobufAck.
+			// 在客户端能看到 protobufAck 前发布入站接受状态，关闭并行处理窗口。
+			c.setAcceptProtobuf(protobufAck)
 		}
 
 		c.ToResponse(code.Success.WithData(authData), "Authorization")
 
-		// pb 提前升级：必须在 auth 响应发出之后才切换，确保该响应本身仍以 JSON 文本帧发送
-		// (early pb upgrade must happen strictly after the auth response is sent, so that
-		// response itself is always transmitted as a JSON text frame).
+		// Auth's outbound switch follows the response write; parallel ClientInfo may already
+		// have enabled pb. ToResponse explicitly keeps the auth frame as JSON in either case.
+		// 鉴权流程在应答写完后切换出站协议；并行 ClientInfo 可能已开启 pb，
+		// 两种情况下 ToResponse 都显式保证鉴权帧为 JSON。
 		if c.ProtoVersion >= 2 {
 			c.setUseProtobuf(protobufAck)
 		}
@@ -1538,6 +1562,7 @@ func (w *WebsocketServer) GetSession(uid string, sessionID string) any {
 
 // GetSessionByPathHash gets global binary upload session by path hash
 // GetSessionByPathHash 通过路径哈希获取全局二进制上传会话
+//
 //go:noinline
 func (w *WebsocketServer) GetSessionByPathHash(uid string, pathHash string) any {
 	w.sessionsMu.RLock()
@@ -1712,6 +1737,18 @@ func (w *WebsocketServer) OnMessage(conn *gws.Conn, message *gws.Message) {
 		return
 	}
 
+	uid := "Guest"
+	if c.User != nil {
+		uid = c.User.ID
+	}
+
+	// Any inbound frame proves the peer is alive. On a slow uplink the browser's pong
+	// queues behind buffered upload chunks and can arrive later than WSPingWait, which made
+	// PingLoop kill clients that were actively streaming attachments. Treat data as liveness.
+	// 收到任何数据帧都说明对端活着。慢上行时浏览器的 pong 会排在待发送的附件分片后面，
+	// 晚于 WSPingWait 才到，导致 PingLoop 误杀正在上传附件的客户端。数据帧同样刷新存活时间。
+	c.lastPongAt.Store(time.Now().Unix())
+
 	// Set deadline
 	// 设置延时
 	_ = conn.SetDeadline(time.Now().Add(w.config.PingWait * time.Second))
@@ -1719,7 +1756,7 @@ func (w *WebsocketServer) OnMessage(conn *gws.Conn, message *gws.Message) {
 	if message.Opcode == gws.OpcodeBinary {
 		data := message.Data.Bytes()
 		if len(data) < 2 {
-			log(LogError, "WS OnMessage Binary too short", zap.String("uid", c.User.ID))
+			log(LogError, "WS OnMessage Binary too short", zap.String("uid", uid))
 			return
 		}
 		prefix := string(data[:2])
@@ -1731,6 +1768,11 @@ func (w *WebsocketServer) OnMessage(conn *gws.Conn, message *gws.Message) {
 		copy(payloadCopy, payload)
 
 		if handler, ok := w.binaryHandlers[prefix]; ok {
+			// Binary upload handlers bypass the text/protobuf authentication interceptor.
+			if c.User == nil {
+				c.ToResponse(code.ErrorNotUserAuthToken)
+				return
+			}
 			// Submit task through Worker Pool
 			// 通过 Worker Pool 提交任务
 			err := w.app.SubmitTaskAsync(c.Context(), func(ctx context.Context) error {
@@ -1743,7 +1785,7 @@ func (w *WebsocketServer) OnMessage(conn *gws.Conn, message *gws.Message) {
 				}
 				// Verify binary message permission (currently only "00" for file chunk upload)
 				if !VerifyPermissions(c.Scope, "ws", c.ClientType(), "file_w") {
-					log(LogWarn, "WS OnMessage Binary Permission Denied", zap.String("prefix", prefix), zap.String("uid", c.User.ID))
+					log(LogWarn, "WS OnMessage Binary Permission Denied", zap.String("prefix", prefix), zap.String("uid", uid))
 					c.ToResponse(code.ErrorAuthTokenScopeRestricted.WithDetails("Permission denied: binary " + prefix))
 					return nil
 				}
@@ -1755,24 +1797,24 @@ func (w *WebsocketServer) OnMessage(conn *gws.Conn, message *gws.Message) {
 				// Worker Pool 满载或已关闭，记录错误并返回错误响应
 				log(LogError, "WS OnMessage Worker Pool error",
 					zap.String("prefix", prefix),
-					zap.String("uid", c.User.ID),
+					zap.String("uid", uid),
 					zap.Error(err))
 				c.ToResponse(code.ErrorServerBusy)
 				return
 			}
 		} else if prefix == "pb" {
-			if !c.UseProtobuf() {
-				log(LogWarn, "WS OnMessage received Protobuf but UseProtobuf is false", zap.String("uid", c.User.ID))
+			if c.User == nil || !c.acceptsProtobuf() {
+				log(LogWarn, "WS OnMessage received Protobuf without authenticated negotiation", zap.String("uid", uid))
 				return
 			}
 			if w.EnvelopeDecoder == nil {
-				log(LogError, "WS OnMessage EnvelopeDecoder is nil", zap.String("uid", c.User.ID))
+				log(LogError, "WS OnMessage EnvelopeDecoder is nil", zap.String("uid", uid))
 				return
 			}
 
 			action, innerPayload, err := w.EnvelopeDecoder(payloadCopy)
 			if err != nil {
-				log(LogError, "WS OnMessage Protobuf Envelope decode failed", zap.Error(err), zap.String("uid", c.User.ID))
+				log(LogError, "WS OnMessage Protobuf Envelope decode failed", zap.Error(err), zap.String("uid", uid))
 				return
 			}
 
@@ -1821,7 +1863,7 @@ func (w *WebsocketServer) OnMessage(conn *gws.Conn, message *gws.Message) {
 		msg.Type = messageStr[:index]           // Extract the part before the separator // 提取分隔符之前的部分
 		msg.Data = []byte(messageStr[index+1:]) // Extract the part after the separator // 提取分隔符之后的部分
 	} else {
-		log(LogError, "WS OnMessage", zap.String("type", "Illegal message type"), zap.String("uid", c.User.ID))
+		log(LogError, "WS OnMessage", zap.String("type", "Illegal message type"), zap.String("uid", uid))
 		return
 	}
 
@@ -1896,12 +1938,18 @@ func (w *WebsocketServer) BroadcastToUser(uid int64, code *code.Code, action str
 		if uc.conn == nil {
 			continue
 		}
-		if err := b.Broadcast(uc.conn); err != nil {
-			if uc.failCount.Add(1) == 4 {
-				uc.conn.WriteClose(1000, []byte("broadcast failed"))
+		client := uc
+		handleResult := func(err error) {
+			if err != nil {
+				if client.failCount.Add(1) == 4 {
+					client.conn.WriteClose(1000, []byte("broadcast failed"))
+				}
+			} else {
+				client.failCount.Store(0)
 			}
-		} else {
-			uc.failCount.Store(0)
+		}
+		if err := b.Broadcast(client.conn, handleResult); err != nil {
+			handleResult(err)
 		}
 	}
 }
@@ -1943,4 +1991,3 @@ func (w *WebsocketServer) cleanupStaleSessions(uid string, maxAge time.Duration)
 		delete(w.binaryChunkSessions, uid)
 	}
 }
-

@@ -203,7 +203,7 @@ docker compose up -d
 1.  **관리 패널 액세스**:
     브라우저에서 `http://{서버 IP}:9000`을 엽니다.
 2.  **초기 설정**:
-    최초 방문 시 계정을 등록해야 합니다. *(등록 기능을 비활성화하려면 구성 파일에서 `user.register-is-enable: false`로 설정하세요)*
+    최초 방문 시 계정을 등록해야 합니다. *(보안 안내: 서비스가 공용 인터넷에 노출된 경우, 첫 계정 생성 직후 `config.yaml`에서 `user.register-is-enable: false`로 설정해 공개 회원가입을 비활성화하고 `user.admin-uid`를 관리자 UID(예: `1`)로 지정하세요. `admin-uid > 0`으로 설정하면 로컬 파일 시스템 백업 `localfs`도 관리자에게만 허용됩니다.)*
 3.  **클라이언트 구성**:
     관리 패널에 로그인하고 **"API 구성 복사"**를 클릭합니다.
 4.  **Obsidian에 연결**:
@@ -215,6 +215,8 @@ docker compose up -d
 기본 구성 파일은 `config.yaml`입니다. 프로그램은 **루트 디렉터리** 또는 **config/** 디렉터리에서 자동으로 검색합니다.
 
 전체 구성 예 보기: [config/config.yaml](https://github.com/haierkeys/fast-note-sync-service/blob/master/config/config.yaml)
+
+배포 및 운영 가이드: [구성 참고](runbook/configuration.en.md) · [역방향 프록시와 사설 네트워크 접근](runbook/reverse-proxy.en.md) · [업그레이드 가이드](runbook/upgrade.en.md) · [문제 해결](runbook/troubleshooting.en.md)
 
 ## 🌐 Nginx 역방향 프록시 예
 

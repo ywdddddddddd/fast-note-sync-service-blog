@@ -64,6 +64,14 @@ var (
 	// wikiBlockIDRegex 匹配 Obsidian 块引用的主体：即 Obsidian 允许出现在块 id 里的字符。
 	// "^" 之后的其他内容不是引用，保持原样。
 	wikiBlockIDRegex = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	// excalidrawEmbeddedFileRegex matches Obsidian Excalidraw's
+	// "## Embedded Files" entries (`12345678: [[assets/photo.png]]`). They use
+	// a plain wiki link (no leading `!`), so attachmentRegex misses them and
+	// shared drawings would lose their images.
+	// excalidrawEmbeddedFileRegex 匹配 Obsidian Excalidraw 的
+	// "## Embedded Files" 条目（`12345678: [[assets/photo.png]]`）。这类链接
+	// 没有 `!` 前缀，attachmentRegex 无法命中，导致分享绘图时图片丢失。
+	excalidrawEmbeddedFileRegex = regexp.MustCompile(`(?m)^[A-Za-z0-9_-]{8}:\s*\[\[([^\]]+)\]\]`)
 	// markdownImageRegex regular expression for markdown images
 	// markdownImageRegex markdown 图片正则表达式
 	markdownImageRegex = regexp.MustCompile(`!\[([^\]]*)\]\(([^)]+)\)`)
@@ -257,16 +265,23 @@ type ShareService interface {
 	// CreateShortLink 为分享生成短链
 	CreateShortLink(ctx context.Context, uid int64, vaultName string, path string, pathHash string, baseURL string, longURL string, isForce bool) (string, error)
 
-	// ListShares lists all shares of a user with sorting and pagination
-	// ListShares 列出用户的所有分享（支持排序和分页）
-	//
+	// ListShares lists all shares of a user with sorting and pagination.
 	// vault and includeRevoked are the optional management filters: vault keeps only shares
 	// whose resource lives in that vault, includeRevoked also returns cancelled shares. Both
 	// zero values reproduce the original behaviour byte for byte.
 	//
+	// allowedVaults is the token's vault allowlist ("" means unrestricted); shares of
+	// other vaults are filtered out so a restricted token cannot read them (#458).
+	//
 	// vault 与 includeRevoked 是可选的管理过滤：vault 只保留资源位于该仓库的分享，
 	// includeRevoked 一并返回已撤销的分享。两者取零值时与原有行为逐字节一致。
-	ListShares(ctx context.Context, uid int64, sortBy string, sortOrder string, vault string, includeRevoked bool, pager *pkgapp.Pager) ([]*dto.ShareListItem, int, error)
+	// allowedVaults 为令牌的笔记库白名单（"" 表示不限制），其它库的分享会被过滤，
+	// 受限令牌无法读到（#458）。
+	ListShares(ctx context.Context, uid int64, sortBy string, sortOrder string, vault string, includeRevoked bool, pager *pkgapp.Pager, allowedVaults string) ([]*dto.ShareListItem, int, error)
+
+	// GetShareVaultName resolves the vault name a share's main resource belongs to.
+	// GetShareVaultName 解析分享主资源所属的笔记库名称。
+	GetShareVaultName(ctx context.Context, uid int64, id int64) (string, error)
 
 	// GetShareByPath retrieves share info by path
 	// GetShareByPath 根据路径获取分享信息
@@ -1412,9 +1427,13 @@ func (s *shareService) UpdateSharePassword(ctx context.Context, uid int64, vault
 	return nil
 }
 
-// ListShares lists all shares of a user with sorting, pagination and fills in resource titles
-// ListShares 列出用户的所有分享，支持排序、分页，并填充资源标题
-func (s *shareService) ListShares(ctx context.Context, uid int64, sortBy string, sortOrder string, vault string, includeRevoked bool, pager *pkgapp.Pager) ([]*dto.ShareListItem, int, error) {
+// ListShares lists all shares of a user with sorting, pagination and fills in resource titles.
+// allowedVaults is the token's vault allowlist ("" means unrestricted); shares of other
+// vaults are filtered out so a restricted token cannot read them (#458).
+// ListShares 列出用户的所有分享，支持排序、分页，并填充资源标题。
+// allowedVaults 为令牌的笔记库白名单（"" 表示不限制），其它库的分享会被过滤，
+// 受限令牌无法读到（#458）。
+func (s *shareService) ListShares(ctx context.Context, uid int64, sortBy string, sortOrder string, vault string, includeRevoked bool, pager *pkgapp.Pager, allowedVaults string) ([]*dto.ShareListItem, int, error) {
 	// The filtered list is a different query, not a post-filter: paging a filtered view by
 	// fetching a page of unfiltered rows and then dropping some would return short pages and a
 	// total that does not match the list.
@@ -1454,6 +1473,24 @@ func (s *shareService) ListShares(ctx context.Context, uid int64, sortBy string,
 		if err != nil {
 			return nil, 0, err
 		}
+	}
+
+	// 3. 受限令牌：先解析每条分享所属的笔记库，过滤掉白名单之外的分享（#458）
+	// 3. Restricted token: resolve each share's vault first, drop shares outside the allowlist (#458)
+	if allowedVaults != "" {
+		kept := make([]*domain.UserShare, 0, len(shares))
+		for _, share := range shares {
+			vaultName, err := s.shareVaultName(ctx, uid, share)
+			if err != nil {
+				s.logger.Warn("ListShares: resolve share vault failed", zap.Int64("shareId", share.ID), zap.Error(err))
+				continue
+			}
+			if util.VerifyVaultAccess(allowedVaults, vaultName) {
+				kept = append(kept, share)
+			}
+		}
+		shares = kept
+		count = len(shares)
 	}
 
 	items := make([]*dto.ShareListItem, 0, len(shares))
@@ -1559,6 +1596,60 @@ func (s *shareService) ListShares(ctx context.Context, uid int64, sortBy string,
 	return items, count, nil
 }
 
+// GetShareVaultName resolves the vault name a share's main resource belongs to
+// GetShareVaultName 解析分享主资源所属的笔记库名称
+func (s *shareService) GetShareVaultName(ctx context.Context, uid int64, id int64) (string, error) {
+	share, err := s.repo.GetByID(ctx, uid, id)
+	if err != nil {
+		return "", err
+	}
+	if share == nil {
+		return "", code.ErrorShareNotFound
+	}
+	return s.shareVaultName(ctx, uid, share)
+}
+
+// shareVaultName resolves which vault a share's main resource (note or file) belongs to
+// shareVaultName 解析分享主资源（笔记或文件）所属的笔记库
+func (s *shareService) shareVaultName(ctx context.Context, uid int64, share *domain.UserShare) (string, error) {
+	switch share.ResType {
+	case "note":
+		note, err := s.noteRepo.GetByID(ctx, share.ResID, uid)
+		if err != nil {
+			return "", err
+		}
+		if note == nil {
+			return "", code.ErrorNoteNotFound
+		}
+		vault, err := s.vaultRepo.GetByID(ctx, note.VaultID, uid)
+		if err != nil {
+			return "", err
+		}
+		if vault == nil {
+			return "", code.ErrorVaultNotFound
+		}
+		return vault.Name, nil
+	case "file":
+		file, err := s.fileRepo.GetByID(ctx, share.ResID, uid)
+		if err != nil {
+			return "", err
+		}
+		if file == nil {
+			return "", code.ErrorFileNotFound
+		}
+		vault, err := s.vaultRepo.GetByID(ctx, file.VaultID, uid)
+		if err != nil {
+			return "", err
+		}
+		if vault == nil {
+			return "", code.ErrorVaultNotFound
+		}
+		return vault.Name, nil
+	default:
+		return "", code.ErrorInvalidParams.WithDetails("unknown share res type: " + share.ResType)
+	}
+}
+
 // GetShareByPath retrieves share info by path
 // GetShareByPath 根据路径获取分享信息
 func (s *shareService) GetShareByPath(ctx context.Context, uid int64, vaultName string, pathHash string) (*domain.UserShare, error) {
@@ -1606,7 +1697,10 @@ func (s *shareService) GetShareByPath(ctx context.Context, uid int64, vaultName 
 // localShortLinkSecret 派生内置短链的 HMAC 签名密钥，来源为 security.share-token-key，
 // 因此无需新增配置；注意修改 share-token-key 会使既有短链失效（与分享 Token 行为一致）。
 func (s *shareService) localShortLinkSecret() []byte {
-	key := s.config.App.ShortLink.SigKey
+	key := ""
+	if s.config != nil {
+		key = s.config.App.ShortLink.SigKey
+	}
 	if key == "" {
 		key = "fns"
 	}
@@ -3015,9 +3109,117 @@ func (s *shareService) getSharedNote(ctx context.Context, shareToken string, not
 	newContent = rewriteHTMLMediaSources(newContent, htmlVideoRegex, "video", fileRefs, shareToken, password)
 	newContent = rewriteHTMLMediaSources(newContent, htmlAudioRegex, "audio", fileRefs, shareToken, password)
 	newContent = rewriteHTMLMediaSources(newContent, htmlSourceRegex, "source", fileRefs, shareToken, password)
+	newContent = rewriteExcalidrawEmbeddedFiles(newContent, fileRefs, shareToken, password)
 	noteDTO.Content = newContent
 
 	return noteDTO, nil
+}
+
+// rewriteExcalidrawEmbeddedFiles replaces the [[vault/path]] targets in an
+// Excalidraw note's "## Embedded Files" section with authorized share URLs.
+// The web viewer accepts both raw vault paths (private notes) and these URLs
+// (shared notes), so the same drawing parser works in both modes.
+//
+// Only the Embedded Files section is touched. Matching the whole note would
+// allow prose or code samples like `12345678: [[secret.png]]` to add unrelated
+// files to the share resources.
+//
+// rewriteExcalidrawEmbeddedFiles 将 Excalidraw 笔记 "## Embedded Files" 段中的
+// [[vault/path]] 替换为带授权信息的分享 URL；只处理该段，避免正文/代码块中的
+// 相似行被误认为嵌入文件而扩大分享范围。
+func rewriteExcalidrawEmbeddedFiles(content string, fileRefs map[string]*domain.File, shareToken, password string) string {
+	start, end, ok := findExcalidrawEmbeddedFilesSection(content)
+	if !ok || start >= end {
+		return content
+	}
+
+	body := content[start:end]
+	rewritten := excalidrawEmbeddedFileRegex.ReplaceAllStringFunc(body, func(match string) string {
+		sub := excalidrawEmbeddedFileRegex.FindStringSubmatch(match)
+		if len(sub) < 2 {
+			return match
+		}
+
+		ref := extractObsidianEmbedPath(sub[1])
+		file := fileRefs[ref]
+		if file == nil {
+			return match
+		}
+
+		id := strings.TrimSpace(strings.SplitN(match, ":", 2)[0])
+		return id + ": " + buildSharedFileAPIURL(file.ID, shareToken, password)
+	})
+	if rewritten == body {
+		return content
+	}
+	return content[:start] + rewritten + content[end:]
+}
+
+// findExcalidrawEmbeddedFilesSection returns the byte range of the body of the
+// first "Embedded Files" heading, excluding the heading line itself.
+func findExcalidrawEmbeddedFilesSection(content string) (start, end int, ok bool) {
+	offset := 0
+	inSection := false
+
+	for _, line := range strings.SplitAfter(content, "\n") {
+		lineStart := offset
+		offset += len(line)
+
+		text, isHeading := excalidrawHeadingText(line)
+		if !isHeading {
+			continue
+		}
+
+		if !inSection {
+			if strings.EqualFold(text, "Embedded Files") {
+				inSection = true
+				start = offset
+			}
+			continue
+		}
+
+		return start, lineStart, true
+	}
+
+	if inSection {
+		return start, len(content), true
+	}
+	return 0, 0, false
+}
+
+func excalidrawHeadingText(line string) (string, bool) {
+	text := strings.TrimSpace(line)
+	level := 0
+	for level < len(text) && text[level] == '#' {
+		level++
+	}
+	if level < 1 || level > 3 {
+		return "", false
+	}
+	if level < len(text) && text[level] != ' ' && text[level] != '\t' {
+		return "", false
+	}
+	return strings.TrimSpace(text[level:]), true
+}
+
+func extractExcalidrawEmbeddedFileRefs(content string) []string {
+	start, end, ok := findExcalidrawEmbeddedFilesSection(content)
+	if !ok || start >= end {
+		return nil
+	}
+
+	body := content[start:end]
+	refs := make([]string, 0)
+	for _, match := range excalidrawEmbeddedFileRegex.FindAllStringSubmatch(body, -1) {
+		if len(match) < 2 {
+			continue
+		}
+		ref := extractObsidianEmbedPath(match[1])
+		if ref != "" {
+			refs = append(refs, ref)
+		}
+	}
+	return refs
 }
 
 func (s *shareService) resolveSharedNoteFiles(ctx context.Context, uid int64, vaultID int64, notePath string, content string) (map[string]*domain.File, error) {
@@ -3052,6 +3254,16 @@ func (s *shareService) resolveSharedFileReference(ctx context.Context, uid int64
 		}
 	}
 
+	// The basename fallback must search with the same percent-decoded name
+	// that buildSharePathCandidates already applies to the exact-path
+	// lookups; otherwise an encoded ref such as "Pasted%20image%201.png"
+	// never matches the literal Obsidian path stored in the file table (#501).
+	// 按文件名回退查找时，须先对引用做与精确路径候选相同的百分号解码，
+	// 否则 "Pasted%20image%201.png" 这类编码引用永远匹配不上文件表中保存的
+	// Obsidian 原始字面路径（#501）。
+	if decoded, err := url.PathUnescape(ref); err == nil && decoded != "" {
+		ref = decoded
+	}
 	normalizedRef := normalizeShareVaultPath(ref)
 	if normalizedRef != "" && !strings.Contains(normalizedRef, "/") {
 		file, err := s.fileRepo.GetByPathLike(ctx, normalizedRef, vaultID, uid)
@@ -3089,6 +3301,17 @@ func extractSharedNoteFileRefs(content string) []string {
 			continue
 		}
 		ref := extractObsidianEmbedPath(match[1])
+		if ref == "" || !isLocalSharePath(ref) {
+			continue
+		}
+		if _, ok := seen[ref]; ok {
+			continue
+		}
+		seen[ref] = struct{}{}
+		refs = append(refs, ref)
+	}
+
+	for _, ref := range extractExcalidrawEmbeddedFileRefs(content) {
 		if ref == "" || !isLocalSharePath(ref) {
 			continue
 		}
@@ -3555,6 +3778,24 @@ func rewriteMarkdownImageLinks(content string, fileRefs map[string]*domain.File,
 			return `<audio src="` + apiURL + `" controls></audio>`
 		case "pdf":
 			return renderPDFReference(apiURL, file.Path, file.Size, alt)
+		case "":
+			// Non-media attachment (e.g. `![](notes.txt)`): render a download
+			// link instead of a broken <img>, matching the wiki-style `![[]]`
+			// rewriter above. The alt text (or file path) becomes the label and
+			// is HTML-escaped because it is user-authored note content (#501).
+			// A file record without a path cannot be classified, so leave it
+			// on the image default below to keep the previous behaviour.
+			// 普通附件（如 `![](notes.txt)`）：输出下载链接而不是坏掉的 <img>，
+			// 与上方 wiki 风格 `![[]]` 重写器一致。链接文字取 alt（为空时取
+			// 文件路径），因其来自用户笔记内容，须做 HTML 转义（#501）。
+			// 没有路径的文件记录无法判定类型，交由下方图片默认分支维持原行为。
+			if file.Path != "" {
+				label := alt
+				if label == "" {
+					label = file.Path
+				}
+				return `<a href="` + apiURL + `" target="_blank">📎 ` + stdhtml.EscapeString(label) + `</a>`
+			}
 		}
 
 		// originAttr is empty on the share page, and on the blog it is what the lightbox swaps
@@ -3687,11 +3928,13 @@ func rewriteHTMLMediaSources(content string, re *regexp.Regexp, tagName string, 
 }
 
 func buildSharedFileAPIURL(fileID int64, shareToken string, password string) string {
-	apiURL := "/api/share/file?id=" + strconv.FormatInt(fileID, 10) + "&share_token=" + shareToken
+	params := url.Values{}
+	params.Set("id", strconv.FormatInt(fileID, 10))
+	params.Set("share_token", shareToken)
 	if password != "" {
-		apiURL += "&password=" + password
+		params.Set("password", password)
 	}
-	return apiURL
+	return "/api/share/file?" + params.Encode()
 }
 
 func mergeShareFileResources(resources map[string][]string, fileRefs map[string]*domain.File) (map[string][]string, bool) {

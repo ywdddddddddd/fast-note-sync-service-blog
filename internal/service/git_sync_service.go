@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	stdpath "path"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -28,6 +29,7 @@ import (
 	"github.com/haierkeys/fast-note-sync-service/pkg/code"
 	"github.com/haierkeys/fast-note-sync-service/pkg/safego"
 	"github.com/haierkeys/fast-note-sync-service/pkg/timex"
+	"github.com/haierkeys/fast-note-sync-service/pkg/util"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -181,7 +183,7 @@ func (s *gitSyncService) GetConfig(ctx context.Context, uid int64, vaultID int64
 func (s *gitSyncService) UpdateConfig(ctx context.Context, uid int64, params *dto.GitSyncConfigRequest) (*dto.GitSyncConfigDTO, error) {
 	// Validate Repository URL security and format
 	// 验证仓库 URL 的安全性和格式
-	if err := validateRepoURL(params.RepoURL); err != nil {
+	if err := validateRepoURL(params.RepoURL, s.gitConf.AllowedPrivateHosts); err != nil {
 		return nil, err
 	}
 
@@ -269,7 +271,7 @@ func (s *gitSyncService) DeleteConfig(ctx context.Context, uid int64, id int64) 
 func (s *gitSyncService) Validate(ctx context.Context, params *dto.GitSyncValidateRequest) error {
 	// Validate Repository URL security and format
 	// 验证仓库 URL 的安全性和格式
-	if err := validateRepoURL(params.RepoURL); err != nil {
+	if err := validateRepoURL(params.RepoURL, s.gitConf.AllowedPrivateHosts); err != nil {
 		return err
 	}
 
@@ -321,7 +323,9 @@ func (s *gitSyncService) Validate(ctx context.Context, params *dto.GitSyncValida
 
 // validateRepoURL validates git repository URL format and protocols to prevent file:// and SSRF
 // validateRepoURL 校验 git 仓库 URL 格式和协议，防止 file:// 及 SSRF 漏洞
-func validateRepoURL(rawURL string) error {
+// allowedPrivateHosts lists private hosts (hostname, IP or CIDR) that http/https URLs may use
+// allowedPrivateHosts 为允许 http/https URL 使用的内网地址（主机名、IP 或 CIDR）
+func validateRepoURL(rawURL string, allowedPrivateHosts []string) error {
 	if rawURL == "" {
 		return code.ErrorGitSyncValidateFailed.WithDetails("repository URL is empty")
 	}
@@ -362,23 +366,29 @@ func validateRepoURL(rawURL string) error {
 		if host == "" {
 			return code.ErrorGitSyncValidateFailed.WithDetails("invalid hostname in repository URL")
 		}
-		if isPrivateOrLocalHost(host) {
-			return code.ErrorGitSyncValidateFailed.WithDetails("private network access not allowed for repository URL")
+		if isBlockedPrivateHost(host, allowedPrivateHosts) {
+			return code.ErrorGitSyncValidateFailed.WithDetails("private network access not allowed for repository URL, an admin can allow the host with git.allowed-private-hosts in the server config")
 		}
 	}
 
 	return nil
 }
 
-// isPrivateOrLocalHost checks if hostname resolves to loopback or private ranges
-// isPrivateOrLocalHost 检查主机名是否解析为回环或私有 IP 网段
-func isPrivateOrLocalHost(host string) bool {
+// isBlockedPrivateHost checks if hostname is or resolves to a loopback or private IP that is not in allowed
+// isBlockedPrivateHost 检查主机名是否为（或解析为）未被 allowed 放行的回环或私有 IP
+func isBlockedPrivateHost(host string, allowed []string) bool {
+	for _, entry := range allowed {
+		if strings.EqualFold(strings.TrimSpace(entry), host) {
+			return false
+		}
+	}
+
 	if strings.ToLower(host) == "localhost" {
 		return true
 	}
 
 	if ip := net.ParseIP(host); ip != nil {
-		return isPrivateOrLocalIP(ip)
+		return isPrivateOrLocalIP(ip) && !isAllowedIP(ip, allowed)
 	}
 
 	ips, err := net.LookupIP(host)
@@ -387,7 +397,25 @@ func isPrivateOrLocalHost(host string) bool {
 	}
 
 	for _, ip := range ips {
-		if isPrivateOrLocalIP(ip) {
+		if isPrivateOrLocalIP(ip) && !isAllowedIP(ip, allowed) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAllowedIP checks if ip matches an IP or CIDR entry in allowed
+// isAllowedIP 检查 ip 是否匹配 allowed 中的 IP 或 CIDR
+func isAllowedIP(ip net.IP, allowed []string) bool {
+	for _, entry := range allowed {
+		entry = strings.TrimSpace(entry)
+		if allowedIP := net.ParseIP(entry); allowedIP != nil {
+			if allowedIP.Equal(ip) {
+				return true
+			}
+			continue
+		}
+		if _, network, err := net.ParseCIDR(entry); err == nil && network.Contains(ip) {
 			return true
 		}
 	}
@@ -586,6 +614,12 @@ func (s *gitSyncService) getUserWorkspacePath(uid int64) string {
 	return filepath.Join("storage", "git_workspace", fmt.Sprintf("%d", uid))
 }
 
+// The repository uses a strict millisecond comparison. Replay the first
+// millisecond so an edit made while reading a page is not skipped.
+func gitSyncCursor(start time.Time) time.Time {
+	return start.Truncate(time.Millisecond).Add(-time.Millisecond)
+}
+
 func (s *gitSyncService) syncTask(ctx context.Context, conf *domain.GitSyncConfig) {
 	startTime := time.Now()
 	s.logger.Info("Starting Git sync task", zap.Int64("configId", conf.ID), zap.Int64("uid", conf.UID))
@@ -629,7 +663,8 @@ func (s *gitSyncService) syncTask(ctx context.Context, conf *domain.GitSyncConfi
 		s.logger.Info("Git sync task success", zap.Int64("configId", conf.ID))
 		finalStatus = domain.GitSyncStatusSuccess
 		message = "Sync completed at " + endTime.Format("2006-01-02 15:04:05")
-		conf.LastSyncTime = &endTime
+		cursor := gitSyncCursor(startTime)
+		conf.LastSyncTime = &cursor
 	}
 
 	// Update Config Final Status
@@ -933,6 +968,21 @@ func (s *gitSyncService) mirrorSettingsToWorkspace(ctx context.Context, conf *do
 	return actuallyChanged, nil
 }
 
+// safeWorkspacePath ensures relPath resolves strictly inside wsPath and never touches .git metadata/hooks.
+// safeWorkspacePath 确保 relPath 严格解析在 wsPath 目录内，且禁止写入或删除 .git 元数据/钩子目录。
+func safeWorkspacePath(wsPath, relPath string) (string, error) {
+	fullPath, err := util.SafeJoin(wsPath, relPath)
+	if err != nil {
+		return "", fmt.Errorf("unsafe workspace path %q: %w", relPath, err)
+	}
+	cleaned := stdpath.Clean(relPath)
+	firstSeg := strings.SplitN(cleaned, "/", 2)[0]
+	if strings.EqualFold(firstSeg, ".git") {
+		return "", fmt.Errorf("refusing to access .git path %q", relPath)
+	}
+	return fullPath, nil
+}
+
 func (s *gitSyncService) processSettingsBatch(settings []*domain.Setting, conf *domain.GitSyncConfig, wsPath string) (bool, error) {
 	var actuallyChanged bool
 
@@ -954,7 +1004,10 @@ func (s *gitSyncService) processSettingsBatch(settings []*domain.Setting, conf *
 			continue
 		}
 
-		fullPath := filepath.Join(wsPath, st.Path)
+		fullPath, err := safeWorkspacePath(wsPath, st.Path)
+		if err != nil {
+			return false, err
+		}
 
 		if st.Action == domain.SettingActionDelete {
 			if _, err := os.Stat(fullPath); err == nil {
@@ -998,7 +1051,10 @@ func (s *gitSyncService) processNotesBatch(notes []*domain.Note, wsPath string) 
 		if filepath.Ext(targetPath) == "" {
 			targetPath += ".md"
 		}
-		fullPath := filepath.Join(wsPath, targetPath)
+		fullPath, err := safeWorkspacePath(wsPath, targetPath)
+		if err != nil {
+			return false, err
+		}
 
 		if n.Action == domain.NoteActionDelete {
 			if _, err := os.Stat(fullPath); err == nil {
@@ -1040,7 +1096,10 @@ func (s *gitSyncService) processFilesBatch(files []*domain.File, conf *domain.Gi
 	var actuallyChanged bool
 
 	for _, f := range files {
-		fullPath := filepath.Join(wsPath, f.Path)
+		fullPath, err := safeWorkspacePath(wsPath, f.Path)
+		if err != nil {
+			return false, err
+		}
 
 		if f.Action == domain.FileActionDelete {
 			if _, err := os.Stat(fullPath); err == nil {

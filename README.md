@@ -600,6 +600,8 @@ storage/
 
 ## 与上游的关系
 
+当前基线：上游 `3.7.2`（已合入 `note_tag` 回填迁移修复 PR #568）。上游部署与运维文档见 `docs/runbook/`。
+
 ```bash
 git remote add upstream https://github.com/haierkeys/fast-note-sync-service
 git fetch upstream

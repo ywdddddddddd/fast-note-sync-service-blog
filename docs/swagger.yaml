@@ -503,6 +503,9 @@ definitions:
       ftsBleveEnabled:
         description: Whether Bleve FTS is enabled // 是否启用 Bleve 全文搜索
         type: boolean
+      passwordLoginIsEnable:
+        description: Local password login // 本地密码登录
+        type: boolean
       registerIsEnable:
         description: Registration enablement // 是否开启注册
         type: boolean
@@ -1041,6 +1044,11 @@ definitions:
         description: Path hash // 路径哈希
         example: hash123
         type: string
+      revision:
+        description: Expected revision for conditional writes (optional); omit for
+          a legacy unconditional write // 条件写入所需的期望版本号（可选），省略即为旧式无条件写入
+        example: 7
+        type: integer
       vault:
         description: Vault name // 保险库名称
         example: MyVault
@@ -1088,6 +1096,9 @@ definitions:
       pathHash:
         description: Path hash // 路径哈希
         type: string
+      revision:
+        description: Concurrency revision for conditional writes // 条件写入使用的版本号
+        type: integer
       size:
         description: Note size // 笔记大小
         type: integer
@@ -1198,6 +1209,10 @@ definitions:
         description: Creation timestamp // 创建时间戳
         example: 1700000000
         type: integer
+      isConflictResolved:
+        description: Marks if conflict is resolved manually // 标记是否为手动解决冲突
+        example: false
+        type: boolean
       mtime:
         description: Modification timestamp // 修改时间戳
         example: 1700000000
@@ -1210,6 +1225,11 @@ definitions:
         description: Path hash // 路径哈希
         example: hash123
         type: string
+      revision:
+        description: Expected revision for conditional writes (optional); omit for
+          a legacy unconditional write // 条件写入所需的期望版本号（可选），省略即为旧式无条件写入
+        example: 7
+        type: integer
       vault:
         description: Vault name // 保险库名称
         example: MyVault
@@ -1250,6 +1270,9 @@ definitions:
       pathHash:
         description: Path hash // 路径哈希
         type: string
+      revision:
+        description: Concurrency revision for conditional writes // 条件写入使用的版本号
+        type: integer
       size:
         description: Note size // 笔记大小
         type: integer
@@ -1277,6 +1300,11 @@ definitions:
         items:
           type: string
         type: array
+      revision:
+        description: Expected revision for conditional writes (optional); omit for
+          a legacy unconditional write // 条件写入所需的期望版本号（可选），省略即为旧式无条件写入
+        example: 7
+        type: integer
       updates:
         additionalProperties:
           items:
@@ -1307,6 +1335,11 @@ definitions:
         description: Path hash // 路径哈希
         example: hash123
         type: string
+      revision:
+        description: Expected revision for conditional writes (optional); omit for
+          a legacy unconditional write // 条件写入所需的期望版本号（可选），省略即为旧式无条件写入
+        example: 7
+        type: integer
       vault:
         description: Vault name // 保险库名称
         example: MyVault
@@ -1355,6 +1388,11 @@ definitions:
         description: New path hash // 新路径哈希
         example: nhash123
         type: string
+      revision:
+        description: Expected revision for conditional writes (optional); omit for
+          a legacy unconditional write // 条件写入所需的期望版本号（可选），省略即为旧式无条件写入
+        example: 7
+        type: integer
       vault:
         description: Vault name // 保险库名称
         example: MyVault
@@ -1394,6 +1432,11 @@ definitions:
         description: String to replace with // 替换内容
         example: new text
         type: string
+      revision:
+        description: Expected revision for conditional writes (optional); omit for
+          a legacy unconditional write // 条件写入所需的期望版本号（可选），省略即为旧式无条件写入
+        example: 7
+        type: integer
       vault:
         description: Vault name // 保险库名称
         example: MyVault
@@ -1423,6 +1466,11 @@ definitions:
         description: Path hash // 路径哈希
         example: hash123
         type: string
+      revision:
+        description: Expected revision for conditional writes (optional); omit for
+          a legacy unconditional write // 条件写入所需的期望版本号（可选），省略即为旧式无条件写入
+        example: 7
+        type: integer
       vault:
         description: Vault name // 保险库名称
         example: MyVault
@@ -1461,6 +1509,9 @@ definitions:
       pathHash:
         description: Path hash // 路径哈希
         type: string
+      revision:
+        description: Concurrency revision for conditional writes // 条件写入使用的版本号
+        type: integer
       updatedAt:
         description: Updated at time // 更新时间
       version:
@@ -3772,6 +3823,12 @@ paths:
         in: query
         name: pathHash
         type: string
+      - description: Expected revision for conditional writes (optional); omit for
+          a legacy unconditional write // 条件写入所需的期望版本号（可选），省略即为旧式无条件写入
+        example: 7
+        in: query
+        name: revision
+        type: integer
       - description: Vault name // 保险库名称
         example: MyVault
         in: query

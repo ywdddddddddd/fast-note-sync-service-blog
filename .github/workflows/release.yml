@@ -92,24 +92,40 @@ jobs:
 
       - name: Prepare Commit Message
         id: trans
+        env:
+          TRANSLATE_API: ${{ vars.TRANSLATE_API }}
+          TRANSLATE_MODEL: ${{ vars.TRANSLATE_MODEL }}
+          TRANSLATE_TOKEN: ${{ secrets.TRANSLATE_TOKEN }}
         run: |
-          # 获取提交文本信息
-          msg=$(git log -1 --pretty=%B)
+          set -euo pipefail
 
-          # 设置 Python 进行翻译
-          pip install deep-translator > /dev/null 2>&1 || true
+          # 获取提交文本信息 / Get commit message
+          export COMMIT_MSG="$(git log -1 --pretty=%B)"
 
-          # 运行翻译脚本
-          export COMMIT_MSG="$msg"
-
-          echo "commit_msg<<EOF" >> $GITHUB_OUTPUT
-          if [ -f "scripts/translate_commit.py" ]; then
-             python3 scripts/translate_commit.py >> $GITHUB_OUTPUT
-          else
-             echo "未找到翻译脚本，使用原始消息"
-             echo "$msg" >> $GITHUB_OUTPUT
+          if [ ! -f "scripts/translate_commit.mjs" ]; then
+            echo "::error title=Release 翻译失败::未找到翻译脚本 scripts/translate_commit.mjs"
+            exit 1
           fi
-          echo "EOF" >> $GITHUB_OUTPUT
+
+          OUT_FILE="$(mktemp)"
+          trap 'rm -f "$OUT_FILE"' EXIT
+
+          # 执行大模型翻译脚本（失败时直接非零退出并中断发布）
+          # Run LLM translation script (exits non-zero on failure to abort release)
+          node scripts/translate_commit.mjs > "$OUT_FILE"
+
+          if [ ! -s "$OUT_FILE" ]; then
+            echo "::error title=Release 翻译失败::翻译脚本输出为空，中断发布"
+            exit 1
+          fi
+
+          EOF_MARKER="COMMIT_MSG_EOF_$(date +%s%N)"
+          {
+            echo "commit_msg<<${EOF_MARKER}"
+            cat "$OUT_FILE"
+            echo ""
+            echo "${EOF_MARKER}"
+          } >> "$GITHUB_OUTPUT"
 
   create-release:
     needs: [check-version, prepare-message]
@@ -122,9 +138,8 @@ jobs:
       - name: Create Release
         id: create_release
         uses: softprops/action-gh-release@v3
-        env:
-          token: ${{ secrets.RELEASE_PAT }}
         with:
+          token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: ${{ needs.check-version.outputs.release_tag }}
           name: ${{ needs.check-version.outputs.release_tag }}
           draft: false
@@ -461,11 +476,43 @@ jobs:
 
   trigger-fnos-build:
     needs: [check-version, push-release-files, push-cnb-release]
-    if: needs.check-version.outputs.should_release == 'true' && github.actor == 'haierkeys' && always() && !cancelled()
+    if: always() && !cancelled() && needs.check-version.outputs.should_release == 'true' && github.actor == 'haierkeys' && (needs.push-release-files.result == 'success' || needs.push-cnb-release.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Trigger fnOS fpk build
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh workflow run build-fnos-fpk.yml -f tag_name="${{ needs.check-version.outputs.release_tag }}"
+          gh workflow run build-fnos-fpk.yml -R "${{ github.repository }}" --ref "${{ github.ref_name }}" -f tag_name="${{ needs.check-version.outputs.release_tag }}"
+
+  tag-webgui:
+    needs: [check-version, create-release]
+    if: needs.check-version.outputs.should_release == 'true' && github.actor == 'haierkeys'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tag fast-note-sync-webgui
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_WEBGUI_PAT }}
+          WEBGUI_REPO: haierkeys/fast-note-sync-webgui
+          TAG_NAME: ${{ needs.check-version.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+
+          # Verify PAT secret is configured / 检查 PAT Secret 是否已配置
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::error::RELEASE_WEBGUI_PAT is not set; please add a Fine-grained PAT with Contents: write on ${WEBGUI_REPO}."
+            exit 1
+          fi
+
+          # Skip if tag already exists for idempotency / 若同名 Tag 已存在则跳过（保证幂等）
+          if gh api "repos/${WEBGUI_REPO}/git/ref/tags/${TAG_NAME}" >/dev/null 2>&1; then
+            echo "Tag ${TAG_NAME} already exists on ${WEBGUI_REPO}, skipping."
+            exit 0
+          fi
+
+          # Fetch latest master HEAD SHA and create matching tag / 获取 master 最新提交 SHA 并创建同名 Tag
+          SHA=$(gh api "repos/${WEBGUI_REPO}/git/ref/heads/master" --jq '.object.sha')
+          gh api "repos/${WEBGUI_REPO}/git/refs" \
+            -f ref="refs/tags/${TAG_NAME}" \
+            -f sha="${SHA}"
+          echo "Created tag ${TAG_NAME} -> ${SHA} on ${WEBGUI_REPO}"

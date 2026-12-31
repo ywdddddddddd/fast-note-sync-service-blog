@@ -201,6 +201,9 @@ func (s *settingService) ModifyCheck(ctx context.Context, uid int64, params *dto
 // ModifyOrCreate creates or modifies configuration
 // ModifyOrCreate 创建或修改配置
 func (s *settingService) ModifyOrCreate(ctx context.Context, uid int64, params *dto.SettingModifyOrCreateRequest, mtimeCheck bool) (bool, *dto.SettingDTO, error) {
+	if !util.ValidateSafeRelPath(params.Path) {
+		return false, nil, code.ErrorInvalidPath
+	}
 	// Use VaultService.MustGetID to retrieve VaultID
 	// 使用 VaultService.MustGetID 获取 VaultID
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
@@ -323,12 +326,24 @@ func (s *settingService) Delete(ctx context.Context, uid int64, params *dto.Sett
 		return nil, err
 	}
 
+	if params.PathHash == "" {
+		params.PathHash = util.EncodeHash32(params.Path)
+	}
+
 	setting, err := s.settingRepo.GetByPathHash(ctx, params.PathHash, vaultID, uid)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, code.ErrorSettingNotFound
+			// 幂等：记录不存在 → 用请求参数构造成功 DTO（调用方据此只回 Ack、不广播）
+			return &dto.SettingDTO{Path: params.Path, PathHash: params.PathHash, Unchanged: true}, nil
 		}
 		return nil, code.ErrorDBQuery.WithDetails(err.Error())
+	}
+
+	if setting.Action == domain.SettingActionDelete {
+		// 幂等：已是删除状态 → 不重复写库，直接返回
+		res := s.domainToDTO(setting)
+		res.Unchanged = true
+		return res, nil
 	}
 
 	// Update to deleted status
@@ -433,6 +448,12 @@ func (s *settingService) List(ctx context.Context, uid int64, params *dto.Settin
 }
 
 func (s *settingService) Rename(ctx context.Context, uid int64, params *dto.SettingRenameRequest) (*dto.SettingDTO, error) {
+	if !util.ValidateSafeRelPath(params.NewPath) {
+		return nil, code.ErrorInvalidPath
+	}
+	if params.OldPath != "" && !util.ValidateSafeRelPath(params.OldPath) {
+		return nil, code.ErrorInvalidPath
+	}
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
 	if err != nil {
 		return nil, err

@@ -1,3 +1,13 @@
+# Enforce LF line endings for Go sources, generated files, and shell/build scripts across Windows, WSL, and Linux
+# 统一 Go 源码、生成文件及脚本/构建文件在 Windows、WSL、Linux 下的换行符为 LF
+*.go text eol=lf
+*.sql text eol=lf
+*.proto text eol=lf
+*.sh text eol=lf
+Makefile text eol=lf
+go.mod text eol=lf
+go.sum text eol=lf
+
 # Embedded site assets are byte-exact inputs to go:embed, not source files.
 #
 # Git's default core.autocrlf on Windows rewrites line endings on checkout, which would change the

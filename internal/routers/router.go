@@ -2,6 +2,7 @@ package routers
 
 import (
 	"embed"
+	"net"
 	"net/http"
 	"time"
 
@@ -26,6 +27,7 @@ var methodLimiters = limiter.NewMethodLimiter().AddBuckets(
 	},
 	limiter.BucketRule{
 		Key:          "/api/user/login",
+		PerClient:    true,
 		FillInterval: time.Second,
 		Capacity:     5,
 		Quantum:      1,
@@ -44,47 +46,17 @@ var methodLimiters = limiter.NewMethodLimiter().AddBuckets(
 	},
 )
 
-// applyTrustedProxies tells gin which peers may supply the client address.
-//
-// gin ships with trustedProxies = ["0.0.0.0/0", "::/0"] (gin.go), i.e. every peer is trusted,
-// and Context.ClientIP walks X-Forwarded-For from the right, skipping trusted hops. With
-// everything trusted it lands on the left-most entry — the one the client wrote. So without
-// this call every reader of c.ClientIP() (login, token BoundIP checks, the recovery log) is
-// reading a value an attacker chooses.
-//
-// The default here mirrors middleware.Proxy and clientIdentityResolver: an empty list means
-// loopback only. Keeping the three in agreement matters more than which rule is chosen — if
-// Proxy rewrites RemoteAddr from a peer that this engine then refuses to trust, the address
-// ends up in a state no single rule predicts.
-//
-// applyTrustedProxies 告诉 gin 哪些对端可以提供客户端地址。
-//
-// gin 的内置值是信任 0.0.0.0/0（即全部），Context.ClientIP 从右往左跳过可信跳，于是在全信
-// 的情况下落到最左项——那是客户端自己写的。不调这一行，每个 c.ClientIP() 的调用方
-//（登录、Token 的 BoundIP 校验、panic 日志）读到的都是攻击者可选的值。
-//
-// 这里的默认值与 middleware.Proxy、clientIdentityResolver 一致：空列表＝只信回环。
-// 三者保持一致比选了哪条规则更重要——若 Proxy 采信了某个本引擎拒绝信任的对端改写的
-// RemoteAddr，地址就会落进任何单一规则都预测不了的状态。
-func applyTrustedProxies(r *gin.Engine, trusted []string, appContainer *app.App) {
-	if len(trusted) == 0 {
-		trusted = []string{"127.0.0.1", "::1"}
-	}
-	if err := r.SetTrustedProxies(trusted); err != nil {
-		// Configuration that cannot be parsed is not a reason to serve traffic with a wrong
-		// client identity: every limit and every BoundIP check downstream would be keyed on
-		// something nobody intended. Reported loudly; SetTrustedProxies has already cleared
-		// the CIDRs, so the engine falls back to refusing to trust anything.
-		//
-		// 配置解析失败不能成为「带着错误的客户端身份继续服务」的理由：下游每个限流与
-		// BoundIP 校验都会键在没人预期的值上。这里大声记录；SetTrustedProxies 已经把
-		// CIDR 清空，因此引擎退化为谁都不信。
-		if appContainer != nil {
-			appContainer.Logger().Error("SetTrustedProxies failed; client address will be the TCP peer only",
-				zap.Error(err), zap.Strings("trusted", trusted))
-		}
-	}
-}
+// globalLimiters 全局兜底桶：不区分客户端，限制登录接口失败总速率（每秒 50 次），
+// 防止大量来源地址各自不超单客户端限额时的分布式撞库。在 methodLimiters 之后检查，
+// 已被单客户端桶拒绝的请求不消耗全局额度；只有失败登录消耗额度（见 middleware.FailureRateLimiter）。
+var globalLimiters = limiter.NewMethodLimiter().AddBuckets(
+	limiter.BucketRule{
+		Key:          "/api/user/login",
+		FillInterval: time.Second,
+		Capacity:     50,
+		Quantum:      50,
+	},
+)
 
 func NewRouter(frontendFiles embed.FS, appContainer *app.App, uni *ut.UniversalTranslator) *gin.Engine {
 	// Get configuration
@@ -131,8 +103,7 @@ func NewRouter(frontendFiles embed.FS, appContainer *app.App, uni *ut.UniversalT
 	// 初始化 WebSocket 路由
 	initWebSocketRoutes(wss, appContainer)
 
-	r := gin.New()
-	applyTrustedProxies(r, cfg.Server.TrustedProxies, appContainer)
+	r := newRouterEngine(cfg.Server.TrustedProxies, appContainer.Logger())
 	r.Use(middleware.Proxy(cfg.Server.TrustedProxies))
 	r.Use(middleware.Cors(cfg.Server.CORSAllowedOrigins, cfg.Server.ExtApiUrl))
 	if len(cfg.Server.CustomResponseHeaders) > 0 {
@@ -170,8 +141,7 @@ func NewRouter(frontendFiles embed.FS, appContainer *app.App, uni *ut.UniversalT
 
 func NewWebGuiRouter(frontendFiles embed.FS, appContainer *app.App) *gin.Engine {
 	cfg := appContainer.Config()
-	r := gin.New()
-	applyTrustedProxies(r, cfg.Server.TrustedProxies, appContainer)
+	r := newRouterEngine(cfg.Server.TrustedProxies, appContainer.Logger())
 	r.Use(middleware.Proxy(cfg.Server.TrustedProxies))
 	r.Use(middleware.Cors(cfg.Server.CORSAllowedOrigins, cfg.Server.ExtApiUrl))
 	if len(cfg.Server.CustomResponseHeaders) > 0 {
@@ -188,8 +158,7 @@ func NewWebGuiRouter(frontendFiles embed.FS, appContainer *app.App) *gin.Engine 
 
 func NewShareRouter(frontendFiles embed.FS, appContainer *app.App) *gin.Engine {
 	cfg := appContainer.Config()
-	r := gin.New()
-	applyTrustedProxies(r, cfg.Server.TrustedProxies, appContainer)
+	r := newRouterEngine(cfg.Server.TrustedProxies, appContainer.Logger())
 	r.Use(middleware.Proxy(cfg.Server.TrustedProxies))
 	r.Use(middleware.Cors(cfg.Server.CORSAllowedOrigins, cfg.Server.ExtApiUrl))
 	if len(cfg.Server.CustomResponseHeaders) > 0 {
@@ -200,5 +169,31 @@ func NewShareRouter(frontendFiles embed.FS, appContainer *app.App) *gin.Engine {
 	registerShareRoutes(r, frontendFiles, appContainer)
 
 	r.NoRoute(middleware.NoFound())
+	return r
+}
+
+// newRouterEngine trusts forwarding headers only from the configured reverse proxies.
+// Invalid entries (neither IP nor CIDR) are skipped with a warning instead of aborting startup.
+// newRouterEngine 只信任配置的反向代理转发头；非法项（非 IP/CIDR）跳过并打 warn 日志，不中止启动。
+func newRouterEngine(trustedProxies []string, logger *zap.Logger) *gin.Engine {
+	if len(trustedProxies) == 0 {
+		trustedProxies = []string{"127.0.0.1", "::1"}
+	}
+	valid := make([]string, 0, len(trustedProxies))
+	for _, proxy := range trustedProxies {
+		if net.ParseIP(proxy) == nil {
+			if _, _, err := net.ParseCIDR(proxy); err != nil {
+				if logger != nil {
+					logger.Warn("server.trusted-proxies: invalid entry ignored (expect IP or CIDR)", zap.String("entry", proxy))
+				}
+				continue
+			}
+		}
+		valid = append(valid, proxy)
+	}
+	r := gin.New()
+	if err := r.SetTrustedProxies(valid); err != nil {
+		panic(err)
+	}
 	return r
 }

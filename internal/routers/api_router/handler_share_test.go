@@ -186,7 +186,7 @@ func TestShareHandler_List_Success(t *testing.T) {
 
 	// No filters: the call must look exactly like the one every existing client makes.
 	// 不带过滤：这次调用必须与每个既有客户端所发的完全一致。
-	mockSvc.On("ListShares", mock.Anything, int64(1), "created_at", "desc", "", false, mock.AnythingOfType("*app.Pager")).
+	mockSvc.On("ListShares", mock.Anything, int64(1), "created_at", "desc", "", false, mock.AnythingOfType("*app.Pager"), "").
 		Return(mockData, 1, nil)
 
 	handler := newTestShareHandler(mockSvc, nil)
@@ -208,7 +208,7 @@ func TestShareHandler_List_Success(t *testing.T) {
 func TestShareHandler_List_ForwardsFilters(t *testing.T) {
 	mockSvc := new(svcmocks.MockShareService)
 
-	mockSvc.On("ListShares", mock.Anything, int64(1), "", "", "main", true, mock.AnythingOfType("*app.Pager")).
+	mockSvc.On("ListShares", mock.Anything, int64(1), "", "", "main", true, mock.AnythingOfType("*app.Pager"), "").
 		Return([]*dto.ShareListItem{}, 0, nil)
 
 	handler := newTestShareHandler(mockSvc, nil)
@@ -217,6 +217,30 @@ func TestShareHandler_List_ForwardsFilters(t *testing.T) {
 	handler.List(c)
 
 	assert.Equal(t, http.StatusOK, w.Code)
+	assertResponseCode(t, w, code.Success.Code())
+	mockSvc.AssertExpectations(t)
+}
+
+// #458：受限令牌（只允许 B 库）请求分享列表，服务层必须收到白名单参数，
+// 由服务层过滤掉其它库的分享，不能整库返回。
+func TestShareHandler_List_RestrictedTokenPassesAllowlist(t *testing.T) {
+	mockSvc := new(svcmocks.MockShareService)
+
+	mockData := []*dto.ShareListItem{
+		{ID: 1, VaultName: "B", NotePath: "b.md"},
+	}
+
+	mockSvc.On("ListShares", mock.Anything, int64(1), "created_at", "desc", "", false, mock.AnythingOfType("*app.Pager"), "B").
+		Return(mockData, 1, nil)
+
+	handler := newTestShareHandler(mockSvc, nil)
+	c, w := newShareTestContext("GET", "/api/shares?sort_by=created_at&sort_order=desc", "", 1)
+	c.Set("vaults", "B")
+
+	handler.List(c)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assertResponseCode(t, w, code.Success.Code())
 	mockSvc.AssertExpectations(t)
 }
 
@@ -232,7 +256,7 @@ func TestShareHandler_List_BlogURLIsAbsolute(t *testing.T) {
 		{ID: 1, BlogSlug: "1.135-abcdef0123"},
 		{ID: 2, IsPassword: true},
 	}
-	mockSvc.On("ListShares", mock.Anything, int64(1), "", "", "", false, mock.AnythingOfType("*app.Pager")).
+	mockSvc.On("ListShares", mock.Anything, int64(1), "", "", "", false, mock.AnythingOfType("*app.Pager"), "").
 		Return(mockData, 2, nil)
 
 	handler := newTestShareHandler(mockSvc, nil)
@@ -270,4 +294,46 @@ func TestIsStableBlogFileToken(t *testing.T) {
 	assert.False(t, isStableBlogFileToken(""))
 	assert.False(t, isStableBlogFileToken("bf2.42.7.3388.sig"))
 	assert.False(t, isStableBlogFileToken("AAAAALAAAAAAAAAAAQAAAABrCSdop1vbgRtM14RAaPWRq7m5Cw"))
+}
+
+// #458：受限令牌（只允许 B 库）按 ID 撤销 A 库的分享，必须先校验分享所属库，拒绝且不执行撤销。
+func TestShareHandler_Cancel_RestrictedTokenOtherVaultRejected(t *testing.T) {
+	mockSvc := new(svcmocks.MockShareService)
+	vaultSvc := new(svcmocks.MockVaultService)
+
+	// A 库的分享（share id=10）
+	mockSvc.On("GetShareVaultName", mock.Anything, int64(1), int64(10)).
+		Return("A", nil)
+
+	testApp := app.NewTestApp(&app.Services{ShareService: mockSvc, VaultService: vaultSvc})
+	handler := NewShareHandler(testApp, pkgapp.NewWebsocketServer(pkgapp.WSConfig{}, testApp))
+	body := `{"id":10, "vault":"B"}`
+	c, w := newShareTestContext("DELETE", "/api/share", body, 1)
+	c.Set("vaults", "B")
+
+	handler.Cancel(c)
+
+	assertResponseCode(t, w, code.ErrorAuthTokenScopeRestricted.Code())
+	mockSvc.AssertNotCalled(t, "StopShare", mock.Anything, mock.Anything, mock.Anything)
+}
+
+// #458：受限令牌按 ID 撤销自己允许库（B 库）的分享，放行。
+func TestShareHandler_Cancel_RestrictedTokenAllowedVaultAccepted(t *testing.T) {
+	mockSvc := new(svcmocks.MockShareService)
+	vaultSvc := new(svcmocks.MockVaultService)
+
+	mockSvc.On("GetShareVaultName", mock.Anything, int64(1), int64(10)).
+		Return("B", nil)
+	mockSvc.On("StopShare", mock.Anything, int64(1), int64(10)).Return(nil)
+
+	testApp := app.NewTestApp(&app.Services{ShareService: mockSvc, VaultService: vaultSvc})
+	handler := NewShareHandler(testApp, pkgapp.NewWebsocketServer(pkgapp.WSConfig{}, testApp))
+	body := `{"id":10, "vault":"B"}`
+	c, w := newShareTestContext("DELETE", "/api/share", body, 1)
+	c.Set("vaults", "B")
+
+	handler.Cancel(c)
+
+	assertResponseCode(t, w, code.Success.Code())
+	mockSvc.AssertExpectations(t)
 }

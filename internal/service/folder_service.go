@@ -33,6 +33,7 @@ type FolderService interface {
 	EnsurePathFID(ctx context.Context, uid int64, vaultID int64, path string) (int64, error)
 	CleanupEmptyAncestors(ctx context.Context, uid int64, vaultID int64, resourcePath string) error
 	SyncResourceFID(ctx context.Context, uid int64, vaultID int64, noteIDs []int64, fileIDs []int64) error
+	IsStaleRevive(ctx context.Context, uid int64, vault string, pathHash string, mtime int64) (bool, error)
 	GetTree(ctx context.Context, uid int64, params *dto.FolderTreeRequest) (*dto.FolderTreeResponse, error)
 	CleanDuplicateFolders(ctx context.Context, uid int64, vaultID int64) error
 	WithClient(clientType, clientName, clientVersion string) FolderService
@@ -164,6 +165,33 @@ func (s *folderService) UpdateOrCreate(ctx context.Context, uid int64, params *d
 	return s.domainToDTO(f), nil
 }
 
+// IsStaleRevive reports whether a client-reported folder would be a stale
+// revive of a soft-deleted (tombstone) record, using the same mtime/ctime rule
+// as notes and files (folders report no ctime). Missing or active records
+// return false. doFolderSync uses it to keep stale folder reports from
+// reviving server-side deletions while letting folders re-created after the
+// deletion through.
+//
+// IsStaleRevive 报告客户端上报的目录是否为对墓碑记录的陈旧复活：与笔记/文件同一
+// mtime/ctime 规则（目录上报不带 ctime）。记录不存在或未删除时返回 false。
+// 供 doFolderSync 拦截陈旧上报，同时放行删除之后重新创建的目录。
+func (s *folderService) IsStaleRevive(ctx context.Context, uid int64, vault string, pathHash string, mtime int64) (bool, error) {
+	vaultID, err := s.vaultService.MustGetID(ctx, uid, vault)
+	if err != nil {
+		return false, err
+	}
+
+	f, err := s.folderRepo.GetByPathHash(ctx, pathHash, vaultID, uid)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	return f.Action == domain.FolderActionDelete && isStaleRevive(mtime, 0, f.UpdatedTimestamp), nil
+}
+
 func (s *folderService) Delete(ctx context.Context, uid int64, params *dto.FolderDeleteRequest) (*dto.FolderDTO, error) {
 	// Use VaultService.MustGetID to retrieve VaultID // 使用 VaultService.MustGetID 获取 VaultID
 	vaultID, err := s.vaultService.MustGetID(ctx, uid, params.Vault)
@@ -179,12 +207,28 @@ func (s *folderService) Delete(ctx context.Context, uid int64, params *dto.Folde
 		params.PathHash = util.EncodeHash32(params.Path)
 	}
 
+	// 删除必须幂等（同 noteService.Delete / fileService.Delete）：客户端只在收到
+	// FolderDeleteAck 后才清理本地目录快照，对服务端从未登记过的目录返回 445 会让这次删除
+	// 永远拿不到确认，并在服务端日志里持续打 ERROR。该路径的常见来源是「目录在客户端未运行
+	// 期间被创建」或「创建-删除落在客户端延迟窗口内被合并」——客户端只发出了 delete，
+	// 服务端从未收到该路径的 create。
+	// Delete must be idempotent: return success for folders the server never knew about,
+	// otherwise the client never receives FolderDeleteAck. path/pathHash 必须取自请求参数
+	// （客户端按 path 匹配 pending 集合并清理快照）。
 	f, err := s.folderRepo.GetByPathHash(ctx, params.PathHash, vaultID, uid)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, code.ErrorFolderNotFound
+			// 幂等：记录不存在 → 用请求参数构造成功 DTO（调用方据此只回 Ack、不广播）
+			return &dto.FolderDTO{Path: params.Path, PathHash: params.PathHash, Unchanged: true}, nil
 		}
 		return nil, code.ErrorFolderGetFailed.WithDetails(err.Error())
+	}
+
+	if f.Action == domain.FolderActionDelete {
+		// 幂等：已是删除状态 → 不重复写库，直接返回
+		res := s.domainToDTO(f)
+		res.Unchanged = true
+		return res, nil
 	}
 
 	// Update to deleted status
@@ -557,6 +601,7 @@ func (s *folderService) ListFiles(ctx context.Context, uid int64, params *dto.Fo
 // A proper fix would be to either:
 //   - Use singleflight keyed by (vaultID, path) to coalesce concurrent creates
 //   - Add a UNIQUE constraint on (vault_id, path_hash) and handle conflict
+
 // ensurePathFIDSingle performs the underlying lookup or creation of a folder.
 // ensurePathFIDSingle 执行底层的文件夹查询或创建。
 func (s *folderService) ensurePathFIDSingle(ctx context.Context, uid int64, vaultID int64, pathHash string, currentPath string, currentFID int64, level int) (any, error) {

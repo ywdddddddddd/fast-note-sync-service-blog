@@ -176,6 +176,15 @@ services:
     image: haierkeys/fast-note-sync-service:latest
     container_name: fast-note-sync-service
     restart: always
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
+    # 1–2 GB 内存的 VPS 可选用以下配置
+    # mem_limit: 512m
+    # environment:
+    #   - GOMEMLIMIT=384MiB
     ports:
       - "9000:9000"  # RESTful API & WebSocket 端口 其中 /api/user/sync 为 WebSocket 接口地址
     volumes:
@@ -204,7 +213,7 @@ docker compose up -d
 1.  **访问管理面板**：
     在浏览器打开 `http://{服务器IP}:9000`。
 2.  **初始化设置**：
-    首次访问需注册账号。*(如需关闭注册功能，请在配置文件中设置 `user.register-is-enable: false`)*
+    首次访问需注册账号。*(安全提示：若服务暴露在公网，请在完成首个账号注册后，立即在配置文件 `config.yaml` 中设置 `user.register-is-enable: false` 关闭公开注册，并将 `user.admin-uid` 设置为您的管理员 UID（例如 `1`）；设置 `admin-uid > 0` 后，本地文件系统备份 `localfs` 也将仅限管理员使用。)*
 3.  **配置客户端**：
     登录管理面板，点击 **“复制 API 配置”**。
 4.  **连接 Obsidian**：
@@ -216,6 +225,8 @@ docker compose up -d
 默认配置文件为 `config.yaml`，程序会自动在 **根目录** 或 **config/** 目录下查找。
 
 查看完整配置示例：[config/config.yaml](https://github.com/haierkeys/fast-note-sync-service/blob/master/config/config.yaml)
+
+部署与运维手册：[配置项参考](runbook/configuration.zh-CN.md) · [反向代理与内网访问](runbook/reverse-proxy.zh-CN.md) · [升级指南](runbook/upgrade.zh-CN.md) · [排错与常见问题](runbook/troubleshooting.zh-CN.md)
 
 ## 🌐 Nginx 反代配置示例
 

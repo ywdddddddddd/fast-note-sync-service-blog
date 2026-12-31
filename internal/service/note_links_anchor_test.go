@@ -100,6 +100,23 @@ func (r *inMemoryNoteLinkRepo) ListSourceNoteIDsWithAnchorLinks(_ context.Contex
 	return ids, nil
 }
 
+func (r *inMemoryNoteLinkRepo) ListByVault(_ context.Context, vaultID, _ int64, limit int) ([]*domain.NoteLink, error) {
+	var out []*domain.NoteLink
+	for _, list := range r.bySource {
+		for _, l := range list {
+			if l.VaultID != vaultID {
+				continue
+			}
+			cp := *l
+			out = append(out, &cp)
+			if limit > 0 && len(out) >= limit {
+				return out, nil
+			}
+		}
+	}
+	return out, nil
+}
+
 func TestUpdateNoteLinks_NormalizesAnchorsAndDeduplicates(t *testing.T) {
 	repo := newInMemoryNoteLinkRepo()
 	svc := &noteService{noteLinkRepo: repo}

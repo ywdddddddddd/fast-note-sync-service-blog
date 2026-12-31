@@ -204,7 +204,7 @@ docker compose up -d
 1.  **存取管理面板**：
     在瀏覽器開啟 `http://{伺服器IP}:9000`。
 2.  **初始化設定**：
-    首次存取需註冊帳號。*(如需關閉註冊功能，請在設定檔中設定 `user.register-is-enable: false`)*
+    首次存取需註冊帳號。*(安全提示：若服務暴露在公網，請在完成首個帳號註冊後，立即在設定檔 `config.yaml` 中設定 `user.register-is-enable: false` 關閉公開註冊，並將 `user.admin-uid` 設定為您的管理員 UID（例如 `1`）；設定 `admin-uid > 0` 後，本地檔案系統備份 `localfs` 也將僅限管理員使用。)*
 3.  **配置用戶端**：
     登入管理面板，點擊 **「複製 API 組態」**。
 4.  **連線 Obsidian**：
@@ -216,6 +216,8 @@ docker compose up -d
 預設設定檔為 `config.yaml`，程式會自動在 **根目錄** 或 **config/** 目錄下尋找。
 
 查看完整組態範例：[config/config.yaml](https://github.com/haierkeys/fast-note-sync-service/blob/master/config/config.yaml)
+
+部署與維運手冊：[設定參考](runbook/configuration.zh-CN.md) · [反向代理與內網存取](runbook/reverse-proxy.zh-CN.md) · [升級指南](runbook/upgrade.zh-CN.md) · [排錯與常見問題](runbook/troubleshooting.zh-CN.md)
 
 ## 🌐 Nginx 反向代理組態範例
 

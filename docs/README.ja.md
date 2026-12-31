@@ -203,7 +203,7 @@ docker compose up -d
 1.  **管理パネルにアクセス**:
     ブラウザで `http://{サーバーIP}:9000` を開きます。
 2.  **初期設定**:
-    初回アクセス時はアカウント登録が必要です。（登録機能を無効にする場合は、設定ファイルで `user.register-is-enable: false` と設定してください）
+    初回アクセス時はアカウント登録が必要です。*（セキュリティ上の注意：インターネットに公開して運用する場合は、最初のアカウント作成後すぐに `config.yaml` で `user.register-is-enable: false` を設定して新規登録を無効化し、`user.admin-uid` に管理者の UID（例：`1`）を設定してください。`admin-uid > 0` が設定されている場合、ローカルファイルシステムバックアップ `localfs` も管理者のみに制限されます。）*
 3.  **クライアントの設定**:
     管理パネルにログインし、「API設定をコピー」をクリックします。
 4.  **Obsidianへの接続**:
@@ -215,6 +215,8 @@ docker compose up -d
 デフォルトの設定ファイルは `config.yaml` です。プログラムは自動的に**ルートディレクトリ**または **config/** ディレクトリ内を検索します。
 
 完全な設定例を表示：[config/config.yaml](https://github.com/haierkeys/fast-note-sync-service/blob/master/config/config.yaml)
+
+デプロイ・運用ガイド：[設定リファレンス](runbook/configuration.en.md) · [リバースプロキシとプライベートネットワークアクセス](runbook/reverse-proxy.en.md) · [アップグレードガイド](runbook/upgrade.en.md) · [トラブルシューティング](runbook/troubleshooting.en.md)
 
 ## 🌐 Nginx リバースプロキシ設定例
 
